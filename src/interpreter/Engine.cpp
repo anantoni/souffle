@@ -306,8 +306,14 @@ Engine::Engine(ram::TranslationUnit& tUnit, const std::size_t numberOfThreadsOrZ
         : tUnit(tUnit), global(tUnit.global()), profileEnabled(global.config().has("profile")),
           frequencyCounterEnabled(global.config().has("profile-frequency")),
           numOfThreads(number_of_threads(numberOfThreadsOrZero)),
-          isa(tUnit.getAnalysis<ram::analysis::IndexAnalysis>()), recordTable(numOfThreads),
-          symbolTable(numOfThreads), regexCache(numOfThreads) {}
+          numOfIOJobs(AsyncIO::resolveJobs(
+                  global.config().has("io-jobs") && !global.config().get("io-jobs").empty()
+                          ? std::stoul(global.config().get("io-jobs"))
+                          : 0)),
+          isa(tUnit.getAnalysis<ram::analysis::IndexAnalysis>()),
+          // IO threads use their own symbol/record table lanes after the evaluation threads' lanes
+          recordTable(numOfThreads + (numOfIOJobs > 1 ? numOfIOJobs : 0)),
+          symbolTable(numOfThreads + (numOfIOJobs > 1 ? numOfIOJobs : 0)), regexCache(numOfThreads) {}
 
 Engine::RelationHandle& Engine::getRelationHandle(const std::size_t idx) {
     return *relations[idx];
@@ -433,6 +439,48 @@ void Engine::resetIterationNumber() {
     iteration = 0;
 }
 
+void Engine::prefetchLoads() {
+    const ram::Program& program = tUnit.getProgram();
+    // files written by the program are not prefetched
+    visit(program, [&](const ram::IO& io) {
+        if (io.get("operation") == "output") {
+            asyncIO.addStoreTarget(io.getDirectives());
+        }
+    });
+    // program order: strata in the order main calls them
+    auto queueLoads = [&](const ram::Node& node) {
+        visit(node, [&](const ram::IO& io) {
+            auto it = loadStatements.find(&io);
+            if (it == loadStatements.end()) {
+                return;
+            }
+            RelationWrapper* rel = it->second;
+            const auto directives = io.getDirectives();
+            asyncIO.prefetch(
+                    reinterpret_cast<std::size_t>(&io), rel, directives,
+                    [this, rel, directives]() {
+                        IOSystem::getInstance()
+                                .getReader(directives, getSymbolTable(), getRecordTable())
+                                ->readAll(*rel);
+                    },
+                    rel->getName());
+        });
+    };
+    const auto subroutines = program.getSubroutines();
+    visit(program.getMain(), [&](const ram::Call& call) {
+        std::string name = call.getName();
+        const std::string prefix = "stratum_";
+        if (name.compare(0, prefix.size(), prefix) == 0) {
+            name = name.substr(prefix.size());
+        }
+        auto it = subroutines.find(name);
+        if (it != subroutines.end()) {
+            queueLoads(*it->second);
+        }
+    });
+    queueLoads(program.getMain());
+}
+
 void Engine::executeMain() {
     SignalHandler::instance()->set();
     if (global.config().has("verbose")) {
@@ -446,9 +494,15 @@ void Engine::executeMain() {
     generateIR();
     assert(main != nullptr && "Executing an empty program");
 
+    asyncIO.start(numOfIOJobs, numOfThreads);
+    if (asyncIO.enabled()) {
+        prefetchLoads();
+    }
+
     if (!profileEnabled) {
         Context ctxt;
         execute(main.get(), ctxt);
+        asyncIO.waitAll();
     } else {
         ProfileEventSingleton::instance().setOutputFile(global.config().get("profile"));
         // Prepare the frequency table for threaded use
@@ -486,6 +540,7 @@ void Engine::executeMain() {
 
         Context ctxt;
         execute(main.get(), ctxt);
+        asyncIO.waitAll();
         ProfileEventSingleton::instance().stopTimer();
         for (auto const& cur : frequencies) {
             for (std::size_t i = 0; i < cur.second.size(); ++i) {
@@ -1381,6 +1436,7 @@ RamDomain Engine::execute(const Node* node, Context& ctxt) {
 
         CASE(Clear)
             auto* rel = shadow.getRelation();
+            asyncIO.waitRelation(rel);
             rel->purge();
             return true;
         ESAC(Clear)
@@ -1412,20 +1468,41 @@ RamDomain Engine::execute(const Node* node, Context& ctxt) {
             auto& rel = *shadow.getRelation();
 
             if (op == "input") {
+                const auto loadId = reinterpret_cast<std::size_t>(&cur);
+                if (asyncIO.isPrefetched(loadId)) {
+                    asyncIO.finishLoad(loadId);
+                    return true;
+                }
+                asyncIO.waitRelation(&rel);
                 try {
-                    IOSystem::getInstance()
-                            .getReader(directive, getSymbolTable(), getRecordTable())
-                            ->readAll(rel);
+                    asyncIO.runSync(true, [&]() {
+                        IOSystem::getInstance()
+                                .getReader(directive, getSymbolTable(), getRecordTable())
+                                ->readAll(rel);
+                    });
                 } catch (std::exception& e) {
                     std::cerr << "Error loading " << rel.getName() << " data: " << e.what() << "\n";
                     exit(EXIT_FAILURE);
                 }
                 return true;
             } else if (op == "output" || op == "printsize") {
+                if (op == "output" && asyncIO.enabled() && AsyncIO::deferrable(directive)) {
+                    // write on the IO pool; evaluation goes on
+                    auto* relPtr = &rel;
+                    asyncIO.submitStore(relPtr, directive, [this, relPtr, directive]() {
+                        IOSystem::getInstance()
+                                .getWriter(directive, getSymbolTable(), getRecordTable())
+                                ->writeAll(*relPtr);
+                    });
+                    return true;
+                }
+                asyncIO.checkErrors();
                 try {
-                    IOSystem::getInstance()
-                            .getWriter(directive, getSymbolTable(), getRecordTable())
-                            ->writeAll(rel);
+                    asyncIO.runSync(false, [&]() {
+                        IOSystem::getInstance()
+                                .getWriter(directive, getSymbolTable(), getRecordTable())
+                                ->writeAll(rel);
+                    });
                 } catch (std::exception& e) {
                     std::cerr << e.what();
                     exit(EXIT_FAILURE);
@@ -1483,6 +1560,8 @@ RamDomain Engine::execute(const Node* node, Context& ctxt) {
         ESAC(MergeExtend)
 
         CASE(Swap)
+            asyncIO.waitRelation(getRelationHandle(shadow.getSourceId()).get());
+            asyncIO.waitRelation(getRelationHandle(shadow.getTargetId()).get());
             swapRelation(shadow.getSourceId(), shadow.getTargetId());
             return true;
         ESAC(Swap)

@@ -730,6 +730,11 @@ protected:
     std::size_t numThreads = 1;
 
     /**
+     * The number of IO threads (--io-jobs); 0 = SOUFFLE_IO_JOBS environment variable, else 1
+     */
+    std::size_t numIOJobs = 0;
+
+    /**
      * Enable I/O
      */
     bool performIO = false;
@@ -834,6 +839,20 @@ public:
      */
     std::size_t getNumThreads() {
         return numThreads;
+    }
+
+    /**
+     * Set the number of IO threads used to load and write relations (0 = default)
+     */
+    virtual void setNumIOJobs(std::size_t numIOJobsValue) {
+        this->numIOJobs = numIOJobsValue;
+    }
+
+    /**
+     * Get the number of IO threads (0 = default)
+     */
+    std::size_t getNumIOJobs() const {
+        return numIOJobs;
     }
 
     /**

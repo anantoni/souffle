@@ -94,6 +94,9 @@ private:
     /** Output relations */
     std::set<std::string> storeRelations;
 
+    /** Ids of load statements, for parallel IO (prefetched loads) */
+    std::map<const ram::IO*, std::size_t> loadIds;
+
 protected:
     /** Convert RAM identifier */
     const std::string convertRamIdent(const std::string& name);

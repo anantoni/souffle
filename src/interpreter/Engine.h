@@ -30,6 +30,7 @@
 #include "souffle/datastructure/ConcurrentCache.h"
 #include "souffle/datastructure/RecordTableImpl.h"
 #include "souffle/datastructure/SymbolTableImpl.h"
+#include "souffle/io/AsyncIO.h"
 #include "souffle/utility/ContainerUtil.h"
 #include <atomic>
 #include <cstddef>
@@ -184,6 +185,8 @@ private:
     Own<Node> main;
     /** Number of threads enabled for this program */
     std::size_t numOfThreads;
+    /** Number of IO threads (--io-jobs); 1 = IO runs on the evaluation thread */
+    std::size_t numOfIOJobs;
     /** Profile counter */
     std::atomic<RamDomain> counter{0};
     /** Loop iteration counter */
@@ -204,6 +207,13 @@ private:
     SymbolTableImpl symbolTable;
     /** A cache for regexes */
     ConcurrentCache<std::string, std::regex> regexCache;
+    /** Load statements (RAM nodes) in generated code, with their relation */
+    std::map<const ram::IO*, RelationWrapper*> loadStatements;
+    /** Parallel IO; declared last so that its threads stop before the tables are destroyed */
+    AsyncIO asyncIO;
+
+    /** Queue all eligible loads on the IO pool, in program order */
+    void prefetchLoads();
 };
 
 }  // namespace souffle::interpreter

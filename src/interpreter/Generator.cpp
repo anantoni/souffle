@@ -596,6 +596,9 @@ NodePtr NodeGenerator::visit_(type_identity<ram::LogSize>, const ram::LogSize& s
 NodePtr NodeGenerator::visit_(type_identity<ram::IO>, const ram::IO& io) {
     std::size_t relId = encodeRelation(io.getRelation());
     auto rel = getRelationHandle(relId);
+    if (io.get("operation") == "input") {
+        engine.loadStatements[&io] = rel->get();
+    }
     return mk<IO>(I_IO, &io, rel);
 }
 

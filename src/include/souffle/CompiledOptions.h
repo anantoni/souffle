@@ -67,10 +67,17 @@ protected:
      */
     std::size_t num_jobs;
 
+    /**
+     * number of IO threads (0 = SOUFFLE_IO_JOBS environment variable, else 1)
+     */
+    std::size_t num_io_jobs;
+
 public:
     // all argument constructor
-    CmdOptions(const char* s, const char* id, const char* od, bool pe, const char* pfn, std::size_t nj)
-            : src(s), input_dir(id), output_dir(od), profiling(pe), profile_name(pfn), num_jobs(nj) {}
+    CmdOptions(const char* s, const char* id, const char* od, bool pe, const char* pfn, std::size_t nj,
+            std::size_t nioj = 0)
+            : src(s), input_dir(id), output_dir(od), profiling(pe), profile_name(pfn), num_jobs(nj),
+              num_io_jobs(nioj) {}
 
     /**
      * get source code name
@@ -115,6 +122,13 @@ public:
     }
 
     /**
+     * get number of IO threads (0 = default)
+     */
+    std::size_t getNumIOJobs() const {
+        return num_io_jobs;
+    }
+
+    /**
      * Parses the given command line parameters, handles -h help requests or errors
      * and returns whether the parsing was successful or not.
      */
@@ -132,6 +146,7 @@ public:
         // long options
         option longOptions[] = {{"facts", true, nullptr, 'F'}, {"output", true, nullptr, 'D'},
                 {"profile", true, nullptr, 'p'}, {"jobs", true, nullptr, 'j'}, {"index", true, nullptr, 'i'},
+                {"io-jobs", true, nullptr, 'J'},
                 // the terminal option -- needs to be null
                 {nullptr, false, nullptr, 0}};
 
@@ -165,6 +180,16 @@ public:
                     }
                     profile_name = optarg;
                     break;
+                case 'J': {
+                    int num = atoi(optarg);
+                    if (num > 0) {
+                        num_io_jobs = static_cast<std::size_t>(num);
+                    } else {
+                        std::cerr << "Invalid number of IO jobs [--io-jobs]: " << optarg << "\n";
+                        ok = false;
+                    }
+                    break;
+                }
                 case 'j':
 #ifdef _OPENMP
                     if (std::string(optarg) == "auto") {
@@ -220,6 +245,8 @@ private:
             std::cerr << "                                    (default: auto)\n";
         }
 #endif
+        std::cerr << "    --io-jobs=<NUM>              -- Load and write relations with NUM IO threads\n";
+        std::cerr << "                                    (default: SOUFFLE_IO_JOBS or 1)\n";
         std::cerr << "    -h                           -- prints this help page.\n";
         std::cerr << "--------------------------------------------------------------------\n";
 #ifdef SOUFFLE_GENERATOR_VERSION

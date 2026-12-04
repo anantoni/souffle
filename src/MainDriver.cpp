@@ -694,6 +694,9 @@ std::vector<MainOption> getMainOptions() {
       {"jobs", 'j', "N", "1", false,
           "Run interpreter/compiler in parallel using N threads, N=auto for system "
           "default."},
+      {"io-jobs", nextOptChar++, "N", "", false,
+          "Load and write relations in parallel using N IO threads (separate from -j). "
+          "Default: the SOUFFLE_IO_JOBS environment variable, else 1."},
       {"legacy", nextOptChar++, "", "", false,
           "Enable legacy support."},
       {"libraries", 'l', "FILE", "", true,
@@ -802,6 +805,18 @@ int main(Global& glb, const char* souffle_executable) {
         /* check that datalog program exists */
         if (!existFile(glb.config().get(""))) {
             throw std::runtime_error("cannot open file " + std::string(glb.config().get("")));
+        }
+
+        if (glb.config().has("io-jobs") && !glb.config().get("io-jobs").empty()) {
+            const std::string& n = glb.config().get("io-jobs");
+            if (!isNumber(n.c_str()) || std::stoi(n) < 1) {
+                throw std::runtime_error("--io-jobs must be an integer greater than 0.");
+            }
+#ifndef _OPENMP
+            if (std::stoi(n) > 1) {
+                std::cerr << "\nThis installation of Souffle does not support parallel IO.\n";
+            }
+#endif
         }
 
         /* for the jobs option, to determine the number of threads used */

@@ -375,7 +375,13 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             out << "if (performIO) {\n";
 
             // get some table details
+            const std::string relName = synthesiser.getRelationName(synthesiser.lookup(io.getRelation()));
             if (op == "input") {
+                const std::size_t loadId = synthesiser.loadIds.at(&io);
+                out << "if (asyncIO.isPrefetched(" << loadId << ")) {\n";
+                out << "asyncIO.finishLoad(" << loadId << ");\n";
+                out << "} else {\n";
+                out << "asyncIO.waitRelation(&*" << relName << ");\n";
                 out << "try {";
                 out << "std::map<std::string, std::string> directiveMap(";
                 printDirectives(directives);
@@ -383,14 +389,17 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 out << R"_(if (!inputDirectory.empty()) {)_";
                 out << R"_(directiveMap["fact-dir"] = inputDirectory;)_";
                 out << "}\n";
+                out << "asyncIO.runSync(true, [&]() {\n";
                 out << "IOSystem::getInstance().getReader(";
                 out << "directiveMap, symTable, recordTable";
-                out << ")->readAll(*" << synthesiser.getRelationName(synthesiser.lookup(io.getRelation()));
+                out << ")->readAll(*" << relName;
                 out << ");\n";
+                out << "});\n";
                 out << "} catch (std::exception& e) {std::cerr << \"Error loading " << io.getRelation()
                     << " data: \" << e.what() "
                        "<< "
                        "'\\n';\nexit(1);\n}\n";
+                out << "}\n";
             } else if (op == "output" || op == "printsize") {
                 out << "try {";
                 out << "std::map<std::string, std::string> directiveMap(";
@@ -402,10 +411,20 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 out << R"_(else if (!outputDirectory.empty()) {)_";
                 out << R"_(directiveMap["output-dir"] = outputDirectory;)_";
                 out << "}\n";
+                out << "if (asyncIO.enabled() && AsyncIO::deferrable(directiveMap)) {\n";
+                out << "auto* relPtr = &*" << relName << ";\n";
+                out << "asyncIO.submitStore(relPtr, directiveMap, [this, relPtr, directiveMap]() {\n";
+                out << "IOSystem::getInstance().getWriter(directiveMap, symTable, recordTable)"
+                       "->writeAll(*relPtr);\n";
+                out << "});\n";
+                out << "} else {\n";
+                out << "asyncIO.checkErrors();\n";
+                out << "asyncIO.runSync(false, [&]() {\n";
                 out << "IOSystem::getInstance().getWriter(";
                 out << "directiveMap, symTable, recordTable";
-                out << ")->writeAll(*" << synthesiser.getRelationName(synthesiser.lookup(io.getRelation()))
-                    << ");\n";
+                out << ")->writeAll(*" << relName << ");\n";
+                out << "});\n";
+                out << "}\n";
                 out << "} catch (std::exception& e) {std::cerr << e.what();exit(1);}\n";
             } else {
                 assert("Wrong i/o operation");
@@ -2580,6 +2599,7 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
     }
 
     db.addGlobalInclude("\"souffle/utility/MiscUtil.h\"");
+    db.addGlobalInclude("\"souffle/io/AsyncIO.h\"");
     if (glb.config().has("profile") || glb.config().has("live-profile")) {
         db.addGlobalInclude("\"souffle/profile/Logger.h\"");
         db.addGlobalInclude("\"souffle/profile/ProfileEvent.h\"");
@@ -2699,6 +2719,7 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
         if (op == "input") {
             loadRelations.insert(io.getRelation());
             loadIOs.insert(&io);
+            loadIds.emplace(&io, loadIds.size());
         } else if (op == "printsize" || op == "output") {
             storeRelations.insert(io.getRelation());
             storeIOs.insert(&io);
@@ -2737,6 +2758,7 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
         args.push_back(std::make_tuple(Reference, "ctr", "std::atomic<RamDomain>"));
         args.push_back(std::make_tuple(Reference, "inputDirectory", "std::string"));
         args.push_back(std::make_tuple(Reference, "outputDirectory", "std::string"));
+        args.push_back(std::make_tuple(Reference, "asyncIO", "AsyncIO"));
         for (std::string rel : accessedRels) {
             std::string name = getRelationName(lookup(rel));
             std::string tyname = relationTypes[name];
@@ -2933,6 +2955,9 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
         }
     }
 
+    // parallel IO; declared after the relations so that its threads stop first
+    mainClass.addField("AsyncIO", "asyncIO", Visibility::Private);
+
     for (auto [name, value] : subroutineInits) {
         std::string clName = convertStratumIdent("Stratum_" + name);
         std::string fName = convertStratumIdent("stratum_" + name);
@@ -2989,6 +3014,87 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
         runFunction.body() << "signalHandler->enableLogging();\n";
     }
 
+    // parallel IO (--io-jobs): start the IO threads and queue all loads
+    {
+        auto printDirectives = [&](std::ostream& out, const std::map<std::string, std::string>& registry) {
+            out << "{";
+            bool first = true;
+            for (const auto& [key, value] : registry) {
+                out << (first ? "" : ",") << "{" << raw_str(key) << "," << raw_str(value) << "}";
+                first = false;
+            }
+            out << "}";
+        };
+        auto& body = runFunction.body();
+        body << "{\n";
+        body << "const std::size_t ioJobs = performIO ? AsyncIO::resolveJobs(getNumIOJobs()) : 1;\n";
+        body << "const std::size_t evalLanes = AsyncIO::evaluationLanes(getNumThreads());\n";
+        body << "if (ioJobs > 1) {\n";
+        body << "symTable.setNumLanes(evalLanes + ioJobs);\n";
+        body << "recordTable.setNumLanes(evalLanes + ioJobs);\n";
+        body << "}\n";
+        body << "asyncIO.start(ioJobs, evalLanes);\n";
+        body << "if (asyncIO.enabled()) {\n";
+        for (const IO* io : storeIOs) {
+            if (io->get("operation") != "output") {
+                continue;
+            }
+            body << "{std::map<std::string, std::string> directiveMap(";
+            printDirectives(body, io->getDirectives());
+            body << ");\n";
+            body << R"_(if (outputDirectory == "-"){)_";
+            body << R"_(directiveMap["IO"] = "stdout"; directiveMap["headers"] = "true";)_";
+            body << "}\n";
+            body << R"_(else if (!outputDirectory.empty()) {)_";
+            body << R"_(directiveMap["output-dir"] = outputDirectory;)_";
+            body << "}\n";
+            body << "asyncIO.addStoreTarget(directiveMap);}\n";
+        }
+        // loads in program order: strata in the order main calls them
+        std::vector<const IO*> orderedLoads;
+        std::set<const IO*> seenLoads;
+        auto collectLoads = [&](const Node& node) {
+            visit(node, [&](const IO& io) {
+                if (io.get("operation") == "input" && seenLoads.insert(&io).second) {
+                    orderedLoads.push_back(&io);
+                }
+            });
+        };
+        const auto subroutines = prog.getSubroutines();
+        visit(prog.getMain(), [&](const Call& call) {
+            std::string name = call.getName();
+            const std::string prefix = "stratum_";
+            if (name.compare(0, prefix.size(), prefix) == 0) {
+                name = name.substr(prefix.size());
+            }
+            auto it = subroutines.find(name);
+            if (it != subroutines.end()) {
+                collectLoads(*it->second);
+            }
+        });
+        collectLoads(prog);
+        if (!orderedLoads.empty()) {
+            mainClass.addInclude("\"souffle/io/IOSystem.h\"", true);
+        }
+        for (const IO* io : orderedLoads) {
+            const std::string relName = getRelationName(lookup(io->getRelation()));
+            body << "{std::map<std::string, std::string> directiveMap(";
+            printDirectives(body, io->getDirectives());
+            body << ");\n";
+            body << R"_(if (!inputDirectory.empty()) {)_";
+            body << R"_(directiveMap["fact-dir"] = inputDirectory;)_";
+            body << "}\n";
+            body << "auto* relPtr = &*" << relName << ";\n";
+            body << "asyncIO.prefetch(" << loadIds.at(io) << ", relPtr, directiveMap, "
+                 << "[this, relPtr, directiveMap]() {\n"
+                 << "IOSystem::getInstance().getReader(directiveMap, symTable, recordTable)"
+                 << "->readAll(*relPtr);\n"
+                 << "}, " << raw_str(io->getRelation()) << ");}\n";
+        }
+        body << "}\n";
+        body << "}\n";
+    }
+
     // add actual program body
     runFunction.body() << "// -- query evaluation --\n";
     if (glb.config().has("profile")) {
@@ -3013,6 +3119,8 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
     // emit code
     currentClass = &mainClass;
     emitCode(runFunction.body(), prog.getMain());
+    // join pending parallel IO (stores still being written)
+    runFunction.body() << "asyncIO.waitAll();\n";
 
     if (glb.config().has("profile")) {
         runFunction.body() << "}\n"
@@ -3032,6 +3140,7 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
         }
     }
 
+    runFunction.body() << "asyncIO.stop();\n";
     runFunction.body() << "signalHandler->reset();\n";
 
     // add methods to run with and without performing IO (mainly for the interface)
@@ -3260,6 +3369,9 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
         hook << raw_str("") << ",\n";
     }
     hook << std::stoi(glb.config().get("jobs"));
+    if (glb.config().has("io-jobs") && !glb.config().get("io-jobs").empty()) {
+        hook << ", " << std::stoi(glb.config().get("io-jobs"));
+    }
     hook << ");\n";
 
     hook << "if (!opt.parse(argc,argv)) return 1;\n";
@@ -3276,6 +3388,7 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
     hook << "#if defined(_OPENMP) \n";
     hook << "obj.setNumThreads(opt.getNumJobs());\n";
     hook << "\n#endif\n";
+    hook << "obj.setNumIOJobs(opt.getNumIOJobs());\n";
 
     if (glb.config().has("profile")) {
         hook << R"_(souffle::ProfileEventSingleton::instance().makeConfigRecord("", opt.getSourceFileName());)_"
