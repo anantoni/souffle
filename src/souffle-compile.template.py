@@ -102,6 +102,19 @@ elif (scriptdir / ".." / "include" / "souffle").exists():
 elif SOURCE_INCLUDE_DIR and (pathlib.Path(SOURCE_INCLUDE_DIR) / "souffle").exists():
     souffle_include_dir = (pathlib.Path(SOURCE_INCLUDE_DIR) / "souffle")
 
+# Search for the Parquet IO library (only when Souffle was built with SOUFFLE_USE_PARQUET)
+parquet_link = ""
+if conf.get('parquet_lib'):
+    candidates = [scriptdir / conf['parquet_lib'],
+                  scriptdir / ".." / "lib" / conf['parquet_lib'],
+                  scriptdir / ".." / "lib64" / conf['parquet_lib']]
+    if conf.get('parquet_build_lib'):
+        candidates.append(pathlib.Path(conf['parquet_build_lib']))
+    found = [c for c in candidates if c.exists()]
+    if not found:
+        raise RuntimeError("Cannot find the Souffle Parquet IO library '{}'".format(conf['parquet_lib']))
+    parquet_link = '"{}"'.format(found[0].resolve())
+
 if args.swiglang:
     if not (souffle_include_dir and (souffle_include_dir / "swig").exists()):
         raise RuntimeError("Cannot find 'souffle/swig' include directory")
@@ -162,6 +175,7 @@ if args.swiglang:
             cmd.append(conf['debug_cxx_flags'])
         else:
             cmd.append(conf['release_cxx_flags'])
+        cmd.append(parquet_link)
         cmd.append(conf['link_options'])
         cmd.extend(list(map(lambda rpath: RPATH_FMT.format(rpath), RPATHS)))
         cmd.extend(list(map(lambda libdir: LIBDIR_FMT.format(libdir), args.lib_dirs)))
@@ -200,6 +214,7 @@ else:
     for f in args.source:
         cmd.append(str(f))
 
+    cmd.append(parquet_link)
     cmd.append(conf['link_options'])
     cmd.extend(list(map(lambda rpath: RPATH_FMT.format(rpath), RPATHS)))
     cmd.extend(list(map(lambda libdir: LIBDIR_FMT.format(libdir), args.lib_dirs)))

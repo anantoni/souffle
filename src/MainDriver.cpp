@@ -638,6 +638,9 @@ std::string versionFooter() {
 #ifdef USE_LIBZ
     footer << " zlib";
 #endif
+#ifdef USE_PARQUET
+    footer << " parquet";
+#endif
     footer << std::endl;
     footer << "----------------------------------------------------------------------------" << std::endl;
     footer << "Copyright (c) 2016-25 The Souffle Developers." << std::endl;

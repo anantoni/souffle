@@ -314,6 +314,24 @@ if (SOUFFLE_USE_SQLITE)
     target_include_directories(compiled PUBLIC ${SQLite3_INCLUDE_DIRS})
 endif()
 
+if (SOUFFLE_USE_PARQUET)
+    # All Arrow/Parquet code lives in one translation unit, compiled as C++20
+    # (required by Arrow). Soufflé and generated programs only see the C++17
+    # interface in souffle/io/ParquetIO.h and link this static library.
+    add_library(souffle_parquet STATIC parquet/ParquetIO.cpp)
+    target_include_directories(souffle_parquet PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    target_compile_features(souffle_parquet PRIVATE cxx_std_20)
+    set_target_properties(souffle_parquet PROPERTIES
+        CXX_EXTENSIONS OFF
+        POSITION_INDEPENDENT_CODE ON)
+    target_link_libraries(souffle_parquet PRIVATE Parquet::parquet_shared Arrow::arrow_shared)
+
+    target_compile_definitions(libsouffle PUBLIC USE_PARQUET)
+    target_compile_definitions(compiled PUBLIC USE_PARQUET)
+    target_link_libraries(libsouffle PUBLIC souffle_parquet)
+    install(TARGETS souffle_parquet ARCHIVE DESTINATION lib)
+endif()
+
 if (SOUFFLE_USE_LIBFFI)
     target_compile_definitions(libsouffle
       PUBLIC USE_LIBFFI)
@@ -512,6 +530,25 @@ if (SOUFFLE_USE_ZLIB)
   list(APPEND SOUFFLE_COMPILED_RPATHS ${ZLIB_RPATH})
 endif()
 
+set(SOUFFLE_COMPILED_PARQUET_LIB "")
+set(SOUFFLE_COMPILED_PARQUET_BUILD_LIB "")
+if (SOUFFLE_USE_PARQUET)
+  # The static libsouffle_parquet.a is located by souffle-compile.py (build tree
+  # or <prefix>/lib); Arrow/Parquet are linked as shared libraries with an rpath.
+  set(SOUFFLE_COMPILED_PARQUET_LIB "$<TARGET_FILE_NAME:souffle_parquet>")
+  set(SOUFFLE_COMPILED_PARQUET_BUILD_LIB "$<TARGET_FILE:souffle_parquet>")
+  foreach(PARQUET_DEP Parquet::parquet_shared Arrow::arrow_shared)
+    get_target_property(PARQUET_DEP_LOCATION ${PARQUET_DEP} LOCATION)
+    list(APPEND SOUFFLE_COMPILED_LIBS ${PARQUET_DEP_LOCATION})
+    if (COMMAND cmake_path)
+      cmake_path(GET PARQUET_DEP_LOCATION PARENT_PATH PARQUET_DEP_RPATH)
+    else ()
+      get_filename_component(PARQUET_DEP_RPATH ${PARQUET_DEP_LOCATION} DIRECTORY)
+    endif ()
+    list(APPEND SOUFFLE_COMPILED_RPATHS ${PARQUET_DEP_RPATH})
+  endforeach()
+endif()
+
 if (SOUFFLE_USE_CURSES)
   list(APPEND SOUFFLE_COMPILED_LIBS ${CURSES_NCURSES_LIBRARY})
   if (COMMAND cmake_path)
@@ -601,6 +638,8 @@ JSON_DATA_TEXT = \"\"\"{
   \"path_delimiter\": \"${OS_PATH_DELIMITER}\",
   \"exe_extension\": \"${EXE_EXTENSION}\",
   \"source_include_dir\": \"${CMAKE_CURRENT_SOURCE_DIR}/include\",
+  \"parquet_lib\": \"${SOUFFLE_COMPILED_PARQUET_LIB}\",
+  \"parquet_build_lib\": \"${SOUFFLE_COMPILED_PARQUET_BUILD_LIB}\",
   \"jni_includes\": \"${JAVA_INCLUDE_PATH}${OS_PATH_DELIMITER}${JAVA_INCLUDE_PATH2}\"
 }\"\"\"
 ${TEMPLATE}

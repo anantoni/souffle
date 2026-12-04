@@ -99,6 +99,7 @@ option(SOUFFLE_SWIG_PYTHON "Enable/Disable Python SWIG" OFF)
 option(SOUFFLE_SWIG_JAVA "Enable/Disable Java SWIG" OFF)
 option(SOUFFLE_USE_ZLIB "Enable/Disable use of libz file compression" ON)
 option(SOUFFLE_USE_SQLITE "Enable/Disable use sqlite IO" ON)
+option(SOUFFLE_USE_PARQUET "Enable/Disable Apache Parquet IO (needs Arrow C++ with Parquet)" OFF)
 option(SOUFFLE_USE_OPENMP "Enable/Disable use of openmp if available" ON)
 option(SOUFFLE_SANITISE_MEMORY "Enable/Disable memory sanitiser" OFF)
 option(SOUFFLE_SANITISE_THREAD "Enable/Disable thread sanitiser" OFF)
@@ -162,6 +163,7 @@ endif ()
 
 if(EMSCRIPTEN)
   set(SOUFFLE_USE_SQLITE off)
+  set(SOUFFLE_USE_PARQUET off)
   set(SOUFFLE_USE_OPENMP off)
   set(SOUFFLE_USE_ZLIB off)
   set(SOUFFLE_USE_LIBFFI off)
@@ -283,6 +285,17 @@ if (SOUFFLE_USE_SQLITE)
     if (SOUFFLE_ENABLE_TESTING)
         find_program(SQLITE3_BINARY sqlite3 REQUIRED)
     endif()
+endif()
+
+# --------------------------------------------------
+# Apache Parquet (via Arrow C++)
+# --------------------------------------------------
+if (SOUFFLE_USE_PARQUET)
+    # Point CMake at an Arrow install with -DArrow_DIR=<prefix>/lib/cmake/Arrow
+    # and -DParquet_DIR=<prefix>/lib/cmake/Parquet (or CMAKE_PREFIX_PATH).
+    find_package(Arrow CONFIG REQUIRED)
+    find_package(Parquet CONFIG REQUIRED)
+    message(STATUS "Parquet IO enabled (Arrow ${Arrow_VERSION})")
 endif()
 
 # --------------------------------------------------

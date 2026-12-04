@@ -48,11 +48,13 @@ public:
             if (relation.begin() != relation.end()) {
                 writeNullary();
             }
+            finish();
             return;
         }
         for (const auto& current : relation) {
             writeNext(current);
         }
+        finish();
     }
 
     template <typename T>
@@ -65,6 +67,8 @@ protected:
 
     virtual void writeNullary() = 0;
     virtual void writeNextTuple(const RamDomain* tuple) = 0;
+    /** Called once after the last tuple; formats that buffer output flush here so errors can be thrown. */
+    virtual void finish() {}
     virtual void writeSize(std::size_t) {
         fatal("attempting to print size of a write operation");
     }

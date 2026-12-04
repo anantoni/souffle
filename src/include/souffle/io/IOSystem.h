@@ -29,6 +29,11 @@
 #include "souffle/io/WriteStreamSQLite.h"
 #endif
 
+#ifdef USE_PARQUET
+#include "souffle/io/ReadStreamParquet.h"
+#include "souffle/io/WriteStreamParquet.h"
+#endif
+
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -89,6 +94,10 @@ private:
 #ifdef USE_SQLITE
         registerReadStreamFactory(std::make_shared<ReadSQLiteFactory>());
         registerWriteStreamFactory(std::make_shared<WriteSQLiteFactory>());
+#endif
+#ifdef USE_PARQUET
+        registerReadStreamFactory(std::make_shared<ReadParquetFactory>());
+        registerWriteStreamFactory(std::make_shared<WriteParquetFactory>());
 #endif
     };
     std::map<std::string, std::shared_ptr<WriteStreamFactory>> outputFactories;
