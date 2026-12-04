@@ -17,6 +17,7 @@
 #include "souffle/RamTypes.h"
 #include "souffle/RecordTable.h"
 #include "souffle/SymbolTable.h"
+#include "souffle/io/IOPool.h"
 #include "souffle/io/SerialisationStream.h"
 #include "souffle/utility/ContainerUtil.h"
 #include "souffle/utility/MiscUtil.h"
@@ -24,6 +25,7 @@
 #include "souffle/utility/json11.h"
 #include <cctype>
 #include <cstddef>
+#include <deque>
 #include <map>
 #include <memory>
 #include <ostream>
@@ -42,6 +44,10 @@ protected:
 public:
     template <typename T>
     void readAll(T& relation) {
+        if (IOPool* pool = IOPool::current(); pool != nullptr && IOPool::blocksEnabled() && supportsBlocks()) {
+            readAllBlocks(relation, *pool);
+            return;
+        }
         while (const auto next = readNextTuple()) {
             const RamDomain* ramDomain = next.get();
             relation.insert(ramDomain);
@@ -49,6 +55,77 @@ public:
     }
 
 protected:
+    /** A chunk of the input, parsed by parseBlock() into `rows` tuples of `width` values. */
+    struct Block {
+        std::string text;              // raw input (text formats)
+        std::size_t firstLine = 0;     // number of the first line in `text` (for messages)
+        std::vector<RamDomain> data;   // rows * width values, row-major
+        std::size_t rows = 0;
+        std::shared_ptr<void> payload;  // raw input (other formats)
+    };
+
+    /**
+     * True if this format can split its input into blocks that are parsed in parallel.
+     * Used only when readAll() runs on an IO pool thread (--io-jobs > 1).
+     */
+    virtual bool supportsBlocks() const {
+        return false;
+    }
+
+    /** Read the next block of input on the reading thread; false at end of input. */
+    virtual bool nextBlock(Block& /* block */) {
+        return false;
+    }
+
+    /** Parse a block. Called concurrently for different blocks; must not change the stream. */
+    virtual void parseBlock(Block& /* block */) const {}
+
+    /**
+     * Read blocks on this thread, parse them on the IO pool in parallel and insert
+     * the tuples in input order: the relation gets the same tuples in the same order
+     * as with tuple-by-tuple reading.
+     */
+    template <typename T>
+    void readAllBlocks(T& relation, IOPool& pool) {
+        const std::size_t width = typeAttributes.size();
+        const std::size_t maxInFlight = 2 * pool.size() + 2;
+        std::deque<std::pair<std::shared_ptr<Block>, IOPool::TaskPtr>> inFlight;
+        auto insertFront = [&]() {
+            auto [block, task] = std::move(inFlight.front());
+            inFlight.pop_front();
+            pool.wait(task);
+            if (task->error()) {
+                std::rethrow_exception(task->error());
+            }
+            for (std::size_t i = 0; i < block->rows; ++i) {
+                const RamDomain* ramDomain = block->data.data() + i * width;
+                relation.insert(ramDomain);
+            }
+        };
+        try {
+            while (true) {
+                auto block = std::make_shared<Block>();
+                if (!nextBlock(*block)) {
+                    break;
+                }
+                auto task = pool.submit([this, block]() { parseBlock(*block); }, true);
+                inFlight.emplace_back(std::move(block), std::move(task));
+                while (inFlight.size() > maxInFlight) {
+                    insertFront();
+                }
+            }
+            while (!inFlight.empty()) {
+                insertFront();
+            }
+        } catch (...) {
+            // block tasks refer to this stream: wait for them before unwinding
+            for (auto& entry : inFlight) {
+                pool.wait(entry.second);
+            }
+            throw;
+        }
+    }
+
     /**
      * Read a record from a string.
      *

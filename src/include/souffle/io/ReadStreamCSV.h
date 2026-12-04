@@ -170,6 +170,176 @@ protected:
         return value;
     }
 
+    /** Bytes read per block when parsing in parallel (--io-jobs > 1). */
+    static constexpr std::size_t BLOCK_BYTES = 4 << 20;
+
+    /**
+     * Read the next block of whole lines from the stream (on the reading thread).
+     * Only used without rfc4180, where a line is always a record.
+     */
+    bool nextLinesBlock(Block& block) {
+        std::string& text = block.text;
+        text.swap(carry);
+        carry.clear();
+        while (!file.eof() && file.good()) {
+            const std::size_t old = text.size();
+            text.resize(old + BLOCK_BYTES);
+            file.read(&text[old], static_cast<std::streamsize>(BLOCK_BYTES));
+            text.resize(old + static_cast<std::size_t>(file.gcount()));
+            const std::size_t lastNewline = text.rfind('\n');
+            if (lastNewline != std::string::npos && lastNewline >= old) {
+                carry.assign(text, lastNewline + 1, std::string::npos);
+                text.resize(lastNewline + 1);
+                break;
+            }
+            if (lastNewline != std::string::npos && file.eof()) {
+                break;
+            }
+        }
+        if (text.empty()) {
+            return false;
+        }
+        block.firstLine = lineNumber + 1;
+        std::size_t lines = static_cast<std::size_t>(std::count(text.begin(), text.end(), '\n'));
+        if (text.back() != '\n') {
+            ++lines;  // last line without newline
+        }
+        lineNumber += lines;
+        return true;
+    }
+
+    /** Parse the lines of a block into tuples, like readNextTuple() (no rfc4180). */
+    void parseLinesBlock(Block& block) const {
+        auto* self = const_cast<ReadStreamCSV*>(this);
+        const std::size_t width = typeAttributes.size();
+        const std::string& text = block.text;
+        std::size_t pos = 0;
+        std::size_t lineNo = block.firstLine;
+        std::string line;
+        while (pos < text.size()) {
+            std::size_t end = text.find('\n', pos);
+            if (end == std::string::npos) {
+                end = text.size();
+            }
+            line.assign(text, pos, end - pos);
+            pos = end + 1;
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            block.data.resize(block.data.size() + width, 0);
+            self->parseLine(line, block.data.data() + block.rows * width, lineNo);
+            ++block.rows;
+            ++lineNo;
+        }
+        std::string().swap(block.text);
+    }
+
+    /** Parse one line (no rfc4180) into `tuple`; like readNextTuple() for line number `lineNo`. */
+    void parseLine(const std::string& line, RamDomain* tuple, std::size_t lineNo) {
+        std::size_t start = 0;
+        std::size_t columnsFilled = 0;
+        for (uint32_t column = 0; columnsFilled < arity; column++) {
+            std::size_t charactersRead = 0;
+            std::string element = nextPlainElement(line, start, lineNo);
+            auto mapped = inputMap.find(column);
+            if (mapped == inputMap.end()) {
+                continue;
+            }
+            const int target = mapped->second;
+            ++columnsFilled;
+            try {
+                auto&& ty = typeAttributes.at(target);
+                switch (ty[0]) {
+                    case 's': {
+                        tuple[target] = symbolTable.encode(element);
+                        charactersRead = element.size();
+                        break;
+                    }
+                    case 'r': {
+                        tuple[target] = readRecord(element, ty, 0, &charactersRead);
+                        break;
+                    }
+                    case '+': {
+                        tuple[target] = readADT(element, ty, 0, &charactersRead);
+                        break;
+                    }
+                    case 'i': {
+                        tuple[target] = RamSignedFromString(element, &charactersRead);
+                        break;
+                    }
+                    case 'u': {
+                        tuple[target] = ramBitCast(readRamUnsigned(element, charactersRead));
+                        break;
+                    }
+                    case 'f': {
+                        tuple[target] = ramBitCast(RamFloatFromString(element, &charactersRead));
+                        break;
+                    }
+                    default: fatal("invalid type attribute: `%c`", ty[0]);
+                }
+                // Check if everything was read.
+                if (charactersRead != element.size()) {
+                    throw std::invalid_argument(
+                            "Expected: " + delimiter + " or \\n. Got: " + element[charactersRead]);
+                }
+            } catch (...) {
+                std::stringstream errorMessage;
+                errorMessage << "Error converting <" + element + "> in column " << column + 1 << " in line "
+                             << lineNo << "; ";
+                throw std::invalid_argument(errorMessage.str());
+            }
+        }
+    }
+
+    /** nextElement() without rfc4180, reporting errors for line `lineNo`. */
+    std::string nextPlainElement(const std::string& line, std::size_t& start, std::size_t lineNo) const {
+        std::size_t end = start;
+        // Handle record/tuple delimiter coincidence.
+        if (delimiter.find(',') != std::string::npos) {
+            int record_parens = 0;
+            std::size_t next_delimiter = line.find(delimiter, start);
+            // Find first delimiter after the record.
+            while (end < std::min(next_delimiter, line.length()) || record_parens != 0) {
+                // Track the number of parenthesis.
+                if (line[end] == '[') {
+                    ++record_parens;
+                } else if (line[end] == ']') {
+                    --record_parens;
+                }
+                // Check for unbalanced parenthesis.
+                if (record_parens < 0) {
+                    break;
+                };
+                ++end;
+                // Find a next delimiter if the old one is invalid.
+                // But only if inside the unbalance parenthesis.
+                if (end == next_delimiter && record_parens != 0) {
+                    next_delimiter = line.find(delimiter, end);
+                }
+            }
+            // Handle the end-of-the-line case where parenthesis are unbalanced.
+            if (record_parens != 0) {
+                std::stringstream errorMessage;
+                errorMessage << "Unbalanced record parenthesis in line " << lineNo << "; ";
+                throw std::invalid_argument(errorMessage.str());
+            }
+        } else {
+            end = std::min(line.find(delimiter, start), line.length());
+        }
+        // Check for missing value.
+        if (start > end) {
+            std::stringstream errorMessage;
+            errorMessage << "Values missing in line " << lineNo << "; ";
+            throw std::invalid_argument(errorMessage.str());
+        }
+        std::string element = line.substr(start, end - start);
+        start = end + delimiter.size();
+        return element;
+    }
+
+    /** Input not yet returned by nextLinesBlock() (an incomplete last line). */
+    std::string carry;
+
     std::string nextElement(std::string& line, std::size_t& start, bool& wasCRLF) {
         std::string element;
 
@@ -372,6 +542,26 @@ public:
     ~ReadFileCSV() override = default;
 
 protected:
+    bool supportsBlocks() const override {
+        // with rfc4180 a quoted field may span lines, so lines cannot be parsed independently
+        return !rfc4180;
+    }
+
+    bool nextBlock(Block& block) override {
+        return nextLinesBlock(block);
+    }
+
+    void parseBlock(Block& block) const override {
+        try {
+            parseLinesBlock(block);
+        } catch (std::exception& e) {
+            std::stringstream errorMessage;
+            errorMessage << e.what();
+            errorMessage << "cannot parse fact file " << baseName << "!\n";
+            throw std::invalid_argument(errorMessage.str());
+        }
+    }
+
     /**
      * Return given filename or construct from relation name.
      * Default name is [configured path]/[relation name].facts

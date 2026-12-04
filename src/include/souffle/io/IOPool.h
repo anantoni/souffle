@@ -29,6 +29,7 @@
 
 #include "souffle/utility/ParallelUtil.h"
 #include <cstddef>
+#include <cstdlib>
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -36,6 +37,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -135,6 +137,18 @@ public:
             }
             changed.wait(lock);
         }
+    }
+
+    /**
+     * True unless SOUFFLE_IO_BLOCKS=0: split one relation into blocks that are
+     * parsed/formatted in parallel (off: one thread per relation; for measurements).
+     */
+    static bool blocksEnabled() {
+        static const bool enabled = []() {
+            const char* v = std::getenv("SOUFFLE_IO_BLOCKS");
+            return v == nullptr || std::string(v) != "0";
+        }();
+        return enabled;
     }
 
     /** The pool of the calling thread if it is a worker thread, otherwise nullptr. */

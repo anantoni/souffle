@@ -55,7 +55,7 @@ public:
             finish();
             return;
         }
-        if (IOPool* pool = IOPool::current(); pool != nullptr && blockRows() > 0) {
+        if (IOPool* pool = IOPool::current(); pool != nullptr && IOPool::blocksEnabled() && blockRows() > 0) {
             writeAllBlocks(relation, *pool);
             finish();
             return;
