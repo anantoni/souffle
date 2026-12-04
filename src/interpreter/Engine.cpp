@@ -503,6 +503,7 @@ void Engine::executeMain() {
         Context ctxt;
         execute(main.get(), ctxt);
         asyncIO.waitAll();
+        asyncIO.stop();
     } else {
         ProfileEventSingleton::instance().setOutputFile(global.config().get("profile"));
         // Prepare the frequency table for threaded use
@@ -541,6 +542,7 @@ void Engine::executeMain() {
         Context ctxt;
         execute(main.get(), ctxt);
         asyncIO.waitAll();
+        asyncIO.stop();
         ProfileEventSingleton::instance().stopTimer();
         for (auto const& cur : frequencies) {
             for (std::size_t i = 0; i < cur.second.size(); ++i) {
@@ -1481,8 +1483,7 @@ RamDomain Engine::execute(const Node* node, Context& ctxt) {
                                 ->readAll(rel);
                     });
                 } catch (std::exception& e) {
-                    std::cerr << "Error loading " << rel.getName() << " data: " << e.what() << "\n";
-                    exit(EXIT_FAILURE);
+                    asyncIO.exitWithError("Error loading " + rel.getName() + " data: " + e.what() + "\n");
                 }
                 return true;
             } else if (op == "output" || op == "printsize") {
@@ -1504,8 +1505,7 @@ RamDomain Engine::execute(const Node* node, Context& ctxt) {
                                 ->writeAll(rel);
                     });
                 } catch (std::exception& e) {
-                    std::cerr << e.what();
-                    exit(EXIT_FAILURE);
+                    asyncIO.exitWithError(e.what());
                 }
                 return true;
             } else {

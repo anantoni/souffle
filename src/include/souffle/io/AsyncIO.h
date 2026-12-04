@@ -119,6 +119,8 @@ public:
     void start(std::size_t jobs, std::size_t firstLane) {
         startTime = Clock::now();
         ioJobs = jobs;
+        prefetchedIds.clear();
+        storeTargets.clear();
         if (jobs > 1 && !pool) {
             pool = std::make_unique<IOPool>(jobs, firstLane);
         }
@@ -363,6 +365,16 @@ private:
         }
     }
 
+public:
+    /**
+     * Print an error message and exit with EXIT_FAILURE, as a failed load or store
+     * did before parallel IO, after stopping queued IO tasks.
+     */
+    [[noreturn]] void exitWithError(const std::string& msg) {
+        fail(msg);
+    }
+
+private:
     [[noreturn]] void fail(const std::string& msg) {
         std::cerr << msg;
         std::cerr.flush();

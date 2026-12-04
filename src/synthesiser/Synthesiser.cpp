@@ -395,10 +395,8 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 out << ")->readAll(*" << relName;
                 out << ");\n";
                 out << "});\n";
-                out << "} catch (std::exception& e) {std::cerr << \"Error loading " << io.getRelation()
-                    << " data: \" << e.what() "
-                       "<< "
-                       "'\\n';\nexit(1);\n}\n";
+                out << "} catch (std::exception& e) {asyncIO.exitWithError(std::string(\"Error loading "
+                    << io.getRelation() << " data: \") + e.what() + \"\\n\");}\n";
                 out << "}\n";
             } else if (op == "output" || op == "printsize") {
                 out << "try {";
@@ -425,7 +423,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 out << ")->writeAll(*" << relName << ");\n";
                 out << "});\n";
                 out << "}\n";
-                out << "} catch (std::exception& e) {std::cerr << e.what();exit(1);}\n";
+                out << "} catch (std::exception& e) {asyncIO.exitWithError(e.what());}\n";
             } else {
                 assert("Wrong i/o operation");
             }
