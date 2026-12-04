@@ -1,0 +1,14 @@
+// Reads back the files of roundtrip_write.dl and writes them as CSV.
+#include "types.dl"
+
+#define IN(R) .input R(IO=parquet) \
+               .output R(IO=file)
+IN(Num)
+IN(Uns)
+IN(Flt)
+IN(Sym)
+IN(Mixed)
+IN(Sub)
+IN(Empty)
+IN(NullTrue)
+IN(NullFalse)

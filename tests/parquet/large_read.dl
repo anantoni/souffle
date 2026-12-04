@@ -1,0 +1,4 @@
+.decl Big(n:number, u:unsigned, s:symbol, f:float)
+.input Big(IO=parquet)
+.output Big(IO=file)
+.printsize Big

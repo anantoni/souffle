@@ -1,0 +1,5 @@
+// 1,000,000 tuples with all primitive types.
+.decl Big(n:number, u:unsigned, s:symbol, f:float)
+Big(i - 500000, to_unsigned(i) * 3u, cat("sym-", to_string(i % 5000)), to_float(i) / 7.0) :- i = range(0, 1000000).
+.output Big(IO=parquet, compression="@COMPRESSION@")
+.output Big(IO=file)

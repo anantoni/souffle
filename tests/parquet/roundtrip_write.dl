@@ -1,0 +1,39 @@
+// Writes every primitive attribute type to Parquet (and to CSV for comparison).
+// @COMPRESSION@ and @ROW_GROUP_SIZE@ are substituted by run_parquet_test.py.
+#include "types.dl"
+
+Num(0). Num(1). Num(-1). Num(-42). Num(2147483647). Num(-2147483648).
+#ifdef WIDE
+Num(9223372036854775807). Num(-9223372036854775807). Num(4294967296). Num(-4294967297).
+#endif
+Uns(0u). Uns(1u). Uns(4294967295u).
+#ifdef WIDE
+Uns(18446744073709551615u).
+#endif
+Flt(0.0). Flt(-1.5). Flt(3.25). Flt(1000000000000.0). Flt(-0.00000000025). Flt(0.1).
+Sym("").
+Sym("plain").
+Sym("unicode: ελληνικά 日本語 😀").
+Sym("comma, separated").
+Sym("tab\there").
+Sym("quote \" inside").
+Sym("backslash \\ inside").
+Sym(cat("long-", cat(to_string(1234567890), "-abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz-abcdefghijklmnopqrstuvwxyz"))).
+Mixed(-7, 7u, -0.5, "seven").
+Mixed(n, to_unsigned(n * n), to_float(n) / 4.0, cat("row-", to_string(n))) :- n = range(-50, 50).
+Sub("alice", 1). Sub("bob", -2). Sub("Ωmega", 3).
+Empty(n, s) :- Num(n), n = 123456, Sym(s).
+NullTrue().
+NullFalse() :- Num(123456).
+
+#define OUT(R) .output R(IO=parquet, compression="@COMPRESSION@", row_group_size=@ROW_GROUP_SIZE@) \
+                .output R(IO=file)
+OUT(Num)
+OUT(Uns)
+OUT(Flt)
+OUT(Sym)
+OUT(Mixed)
+OUT(Sub)
+OUT(Empty)
+OUT(NullTrue)
+OUT(NullFalse)

@@ -1,0 +1,13 @@
+// Relations shared by roundtrip_write.dl and roundtrip_read.dl.
+.type Name <: symbol
+.type Id <: number
+
+.decl Num(x:number)
+.decl Uns(x:unsigned)
+.decl Flt(x:float)
+.decl Sym(x:symbol)
+.decl Mixed(n:number, u:unsigned, f:float, s:symbol)
+.decl Sub(name:Name, id:Id)
+.decl Empty(n:number, s:symbol)
+.decl NullTrue()
+.decl NullFalse()
