@@ -317,20 +317,20 @@ public:
     /// yet indexed.
     template <class... Args>
     std::pair<index_type, bool> findOrInsert(const lane_id H, Args&&... Xs) {
-        const auto Lane = Lanes.guard(H);
-
         if constexpr (sizeof...(Args) == 1) {
             // Fast path for keys that are already present (the common case when
             // loading facts): a plain lookup does not write to shared memory. The
             // insertion path below writes the lane's reserved slot before the
             // lookup, and the reserved slots of different lanes are adjacent in
             // `Slots`, so concurrent lookups through that path keep invalidating
-            // each other's cache lines.
+            // each other's cache lines. The lookup does not touch `Slots`, so it
+            // only needs the map's lane (taken by weakFind), not this one.
             if (const auto* Found = Mapping.weakFind(H, Xs...)) {
                 return std::make_pair(Found->second, false);
             }
         }
 
+        const auto Lane = Lanes.guard(H);
         node_type Node;
 
         slot_type Slot = Handles[H].NextSlot;

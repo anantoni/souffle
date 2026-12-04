@@ -125,6 +125,9 @@ private:
 
         // Points to next element of the map that falls into the same bucket.
         BucketList* Next;
+
+        // Hash of the key: compared before the keys, and reused when the map grows.
+        std::size_t KeyHash = 0;
     };
 
 public:
@@ -203,7 +206,7 @@ public:
 
         BucketList* L = Buckets[Bucket].load(std::memory_order_acquire);
         while (L != nullptr) {
-            if (EqualTo(L->Value.first, X)) {
+            if (L->KeyHash == HashValue && EqualTo(L->Value.first, X)) {
                 // found the key
                 return &L->Value;
             }
@@ -339,7 +342,7 @@ public:
             // previous iteration.
             BucketList* L = LastKnownHead;
             while (L != SearchedFrom) {
-                if (EqualTo(L->Value.first, std::forward<Args>(Xs)...)) {
+                if (L->KeyHash == HashValue && EqualTo(L->Value.first, std::forward<Args>(Xs)...)) {
                     // 6)
                     // Found the key, no need to insert.
                     // Although it's not strictly necessary, clear the node
@@ -355,6 +358,7 @@ public:
             // 7)
             // Not found in bucket, prepare node chaining.
             Node->Next = LastKnownHead;
+            Node->KeyHash = HashValue;
             // The factory step could be done only once, but assuming bucket collisions are
             // rare this whole loop is not executed more than once.
             Factory.replace(const_cast<key_type&>(Node->Value.first), std::forward<Args>(Xs)...);
@@ -453,9 +457,7 @@ private:
                 BucketList* const Elem = L;
                 L = L->Next;
 
-                const auto& Value = Elem->Value;
-                std::size_t NewHash = Hasher(Value.first);
-                const std::size_t NewBucket = NewHash % NewBucketCount;
+                const std::size_t NewBucket = Elem->KeyHash % NewBucketCount;
                 Elem->Next = NewBuckets[NewBucket].load(std::memory_order_relaxed);
                 NewBuckets[NewBucket].store(Elem, std::memory_order_relaxed);
             }
