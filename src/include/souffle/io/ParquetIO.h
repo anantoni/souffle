@@ -67,9 +67,33 @@ struct WriterOptions {
 };
 
 /** Streaming reader; one instance per input file. */
+/** A batch read from the file but not yet converted to tuples (see Reader::nextRaw()). */
+class RawBatch {
+public:
+    virtual ~RawBatch() = default;
+};
+
 class Reader {
 public:
     virtual ~Reader() = default;
+
+    /** True if nextRaw()/convert() can be used (not for nullary relations). */
+    virtual bool supportsRaw() const = 0;
+
+    /**
+     * Read the next non-empty batch without converting it; nullptr at end of file.
+     * Not thread-safe (call from one thread), but may run while convert() runs.
+     */
+    virtual std::shared_ptr<RawBatch> nextRaw() = 0;
+
+    /**
+     * Convert a batch from nextRaw() into `out` as next() does and return its row count.
+     * Thread-safe: several batches may be converted at once if `encode` is thread-safe.
+     */
+    virtual std::size_t convert(const RawBatch& batch, std::vector<std::int32_t>& out, std::size_t stride,
+            const std::function<std::int32_t(const std::string&)>& encode) const = 0;
+    virtual std::size_t convert(const RawBatch& batch, std::vector<std::int64_t>& out, std::size_t stride,
+            const std::function<std::int64_t(const std::string&)>& encode) const = 0;
 
     /**
      * Decode the next batch into `out`, row-major with `stride` values per row

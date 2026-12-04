@@ -66,6 +66,26 @@ public:
     ~ReadStreamParquet() override = default;
 
 protected:
+    bool supportsBlocks() const override {
+        return reader != nullptr && reader->supportsRaw();
+    }
+
+    bool nextBlock(Block& block) override {
+        // the reader is kept until the stream is destroyed: blocks may still be converting
+        auto raw = reader->nextRaw();
+        if (!raw) {
+            return false;
+        }
+        block.payload = std::move(raw);
+        return true;
+    }
+
+    void parseBlock(Block& block) const override {
+        const auto raw = std::static_pointer_cast<parquetio::RawBatch>(block.payload);
+        block.rows = reader->convert(*raw, block.data, width, encoder);
+        block.payload.reset();
+    }
+
     Own<RamDomain[]> readNextTuple() override {
         while (position >= rows) {
             if (!reader) {

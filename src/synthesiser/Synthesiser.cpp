@@ -3032,6 +3032,7 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
         body << "if (ioJobs > 1) {\n";
         body << "symTable.setNumLanes(evalLanes + ioJobs);\n";
         body << "recordTable.setNumLanes(evalLanes + ioJobs);\n";
+        body << "if (const std::size_t n = AsyncIO::symbolReserveHint()) { symTable.reserve(n); }\n";
         body << "}\n";
         body << "asyncIO.start(ioJobs, evalLanes);\n";
         body << "if (asyncIO.enabled()) {\n";

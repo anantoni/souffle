@@ -32,6 +32,8 @@
 #include <bit>
 #include <cctype>
 #include <limits>
+#include <atomic>
+#include <map>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -146,6 +148,46 @@ struct DictionaryCache {
     }
 };
 
+/**
+ * Dictionary-index to symbol cache shared by threads converting batches of one file:
+ * a value is interned by the first thread that needs it (two threads may both intern
+ * it; the symbol table returns the same code to both).
+ */
+template <typename Dom>
+class SharedDictionaryCache {
+public:
+    struct Entry {
+        std::shared_ptr<arrow::Array> dictionary;
+        std::unique_ptr<std::atomic<Dom>[]> codes;
+        std::unique_ptr<std::atomic<std::uint8_t>[]> known;
+    };
+
+    std::shared_ptr<Entry> get(const std::shared_ptr<arrow::Array>& dictionary) {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto& entry = entries[dictionary.get()];
+        if (!entry) {
+            entry = std::make_shared<Entry>();
+            entry->dictionary = dictionary;
+            const auto n = static_cast<std::size_t>(dictionary->length());
+            entry->codes = std::make_unique<std::atomic<Dom>[]>(n);
+            entry->known = std::make_unique<std::atomic<std::uint8_t>[]>(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                entry->known[i].store(0, std::memory_order_relaxed);
+            }
+        }
+        return entry;
+    }
+
+private:
+    std::mutex mutex;
+    std::map<const arrow::Array*, std::shared_ptr<Entry>> entries;
+};
+
+struct RawBatchImpl final : public RawBatch {
+    std::shared_ptr<arrow::RecordBatch> batch;
+    std::int64_t firstRow = 0;  // rows read before this batch (for messages)
+};
+
 class ReaderImpl final : public Reader {
 public:
     ReaderImpl(const std::string& path, const std::vector<ColumnSpec>& columns, unsigned domainBits,
@@ -207,7 +249,111 @@ public:
         return nextImpl(out, stride, encode, dictCache64);
     }
 
+    bool supportsRaw() const override {
+        return !columns.empty();
+    }
+
+    std::shared_ptr<RawBatch> nextRaw() override {
+        if (columns.empty()) {
+            fail(path, "internal error: raw batches of a nullary relation");
+        }
+        std::shared_ptr<arrow::RecordBatch> batch;
+        while (true) {
+            check(batchReader->ReadNext(&batch), path, "read error");
+            if (batch == nullptr) {
+                return nullptr;
+            }
+            if (batch->num_rows() > 0) {
+                break;
+            }
+        }
+        auto raw = std::make_shared<RawBatchImpl>();
+        raw->batch = batch;
+        raw->firstRow = rowsRead;
+        rowsRead += batch->num_rows();
+        return raw;
+    }
+
+    std::size_t convert(const RawBatch& batch, std::vector<std::int32_t>& out, std::size_t stride,
+            const std::function<std::int32_t(const std::string&)>& encode) const override {
+        if (domainBits != 32) {
+            fail(path, "reader opened for 64-bit domain but called with 32-bit tuples");
+        }
+        return convertRaw(batch, out, stride, encode, sharedCache32);
+    }
+
+    std::size_t convert(const RawBatch& batch, std::vector<std::int64_t>& out, std::size_t stride,
+            const std::function<std::int64_t(const std::string&)>& encode) const override {
+        if (domainBits != 64) {
+            fail(path, "reader opened for 32-bit domain but called with 64-bit tuples");
+        }
+        return convertRaw(batch, out, stride, encode, sharedCache64);
+    }
+
 private:
+    template <typename Dom>
+    std::size_t convertRaw(const RawBatch& raw, std::vector<Dom>& out, std::size_t stride,
+            const std::function<Dom(const std::string&)>& encode,
+            std::vector<SharedDictionaryCache<Dom>>& caches) const {
+        if (stride < columns.size()) {
+            fail(path, "internal error: tuple stride smaller than the number of columns");
+        }
+        const auto& impl = static_cast<const RawBatchImpl&>(raw);
+        const auto& batch = *impl.batch;
+        const auto rows = static_cast<std::size_t>(batch.num_rows());
+        out.assign(rows * stride, 0);
+        for (std::size_t c = 0; c < columns.size(); ++c) {
+            const arrow::Array& array = *batch.column(static_cast<int>(c));
+            if (columns[c].kind == ColumnKind::Symbol && array.type_id() == arrow::Type::DICTIONARY) {
+                if (array.null_count() > 0) {
+                    fail(path, columnLabel(c, columns[c].name) +
+                                       " contains null values; Soufflé relations cannot hold nulls");
+                }
+                sharedDictionarySymbols<Dom>(static_cast<const arrow::DictionaryArray&>(array), c,
+                        out.data() + c, stride, encode, caches[c]);
+            } else {
+                DictionaryCache<Dom> unused;
+                convertColumn<Dom>(array, c, out.data() + c, stride, encode, unused, impl.firstRow);
+            }
+        }
+        return rows;
+    }
+
+    template <typename Dom>
+    void sharedDictionarySymbols(const arrow::DictionaryArray& array, std::size_t c, Dom* out,
+            std::size_t stride, const std::function<Dom(const std::string&)>& encode,
+            SharedDictionaryCache<Dom>& cache) const {
+        const auto& dictionary = array.dictionary();
+        const auto type = dictionary->type_id();
+        if (type != arrow::Type::STRING && type != arrow::Type::BINARY &&
+                type != arrow::Type::LARGE_STRING && type != arrow::Type::LARGE_BINARY) {
+            fail(path, columnLabel(c, columns[c].name) + ": unexpected dictionary value type " +
+                               dictionary->type()->ToString());
+        }
+        const bool large = (type == arrow::Type::LARGE_STRING || type == arrow::Type::LARGE_BINARY);
+        auto entry = cache.get(dictionary);
+        std::string scratch;
+        const auto n = array.length();
+        for (std::int64_t i = 0; i < n; ++i) {
+            const auto index = static_cast<std::size_t>(array.GetValueIndex(i));
+            Dom code;
+            if (entry->known[index].load(std::memory_order_acquire) != 0) {
+                code = entry->codes[index].load(std::memory_order_relaxed);
+            } else {
+                const auto view =
+                        large ? static_cast<const arrow::LargeBinaryArray&>(*dictionary)
+                                        .GetView(static_cast<std::int64_t>(index))
+                              : static_cast<const arrow::BinaryArray&>(*dictionary)
+                                        .GetView(static_cast<std::int64_t>(index));
+                scratch.assign(view.data(), view.size());
+                code = encode(scratch);
+                entry->codes[index].store(code, std::memory_order_relaxed);
+                entry->known[index].store(1, std::memory_order_release);
+            }
+            out[static_cast<std::size_t>(i) * stride] = code;
+        }
+    }
+
     static bool fullyDictionaryEncoded(const parquet::FileMetaData& metadata, int column) {
         for (int rg = 0; rg < metadata.num_row_groups(); ++rg) {
             const auto chunk = metadata.RowGroup(rg)->ColumnChunk(column);
@@ -299,8 +445,8 @@ private:
         const auto rows = static_cast<std::size_t>(batch->num_rows());
         out.assign(rows * stride, 0);
         for (std::size_t c = 0; c < columns.size(); ++c) {
-            convertColumn<Dom>(
-                    *batch->column(static_cast<int>(c)), c, out.data() + c, stride, encode, caches[c]);
+            convertColumn<Dom>(*batch->column(static_cast<int>(c)), c, out.data() + c, stride, encode,
+                    caches[c], rowsRead);
         }
         rowsRead += static_cast<std::int64_t>(rows);
         return rows;
@@ -308,15 +454,16 @@ private:
 
     template <typename Dom>
     void convertColumn(const arrow::Array& array, std::size_t c, Dom* out, std::size_t stride,
-            const std::function<Dom(const std::string&)>& encode, DictionaryCache<Dom>& cache) {
+            const std::function<Dom(const std::string&)>& encode, DictionaryCache<Dom>& cache,
+            std::int64_t baseRow) const {
         if (array.null_count() > 0) {
             fail(path, columnLabel(c, columns[c].name) +
                                " contains null values; Soufflé relations cannot hold nulls");
         }
         switch (columns[c].kind) {
-            case ColumnKind::Signed: convertIntegers<Dom, Dom>(array, c, out, stride); break;
+            case ColumnKind::Signed: convertIntegers<Dom, Dom>(array, c, out, stride, baseRow); break;
             case ColumnKind::Unsigned:
-                convertIntegers<Dom, std::make_unsigned_t<Dom>>(array, c, out, stride);
+                convertIntegers<Dom, std::make_unsigned_t<Dom>>(array, c, out, stride, baseRow);
                 break;
             case ColumnKind::Float: convertFloats<Dom>(array, out, stride); break;
             case ColumnKind::Symbol: convertSymbols<Dom>(array, c, out, stride, encode, cache); break;
@@ -324,7 +471,8 @@ private:
     }
 
     template <typename Dom, typename Target, typename ArrowType>
-    void integerLoop(const arrow::Array& array, std::size_t c, Dom* out, std::size_t stride) {
+    void integerLoop(const arrow::Array& array, std::size_t c, Dom* out, std::size_t stride,
+            std::int64_t baseRow) const {
         using Source = typename ArrowType::c_type;
         constexpr bool alwaysFits =
                 std::cmp_greater_equal(
@@ -338,7 +486,7 @@ private:
             if constexpr (!alwaysFits) {
                 if (!std::in_range<Target>(v)) {
                     std::stringstream ss;
-                    ss << columnLabel(c, columns[c].name) << ", row " << (rowsRead + i + 1) << ": value "
+                    ss << columnLabel(c, columns[c].name) << ", row " << (baseRow + i + 1) << ": value "
                        << +v << " does not fit the " << domainBits << "-bit Soufflé type "
                        << kindName(columns[c].kind);
                     fail(path, ss.str());
@@ -349,21 +497,22 @@ private:
     }
 
     template <typename Dom, typename Target>
-    void convertIntegers(const arrow::Array& array, std::size_t c, Dom* out, std::size_t stride) {
+    void convertIntegers(const arrow::Array& array, std::size_t c, Dom* out, std::size_t stride,
+            std::int64_t baseRow) const {
         switch (array.type_id()) {
-            case arrow::Type::INT8: integerLoop<Dom, Target, arrow::Int8Type>(array, c, out, stride); break;
-            case arrow::Type::INT16: integerLoop<Dom, Target, arrow::Int16Type>(array, c, out, stride); break;
-            case arrow::Type::INT32: integerLoop<Dom, Target, arrow::Int32Type>(array, c, out, stride); break;
-            case arrow::Type::INT64: integerLoop<Dom, Target, arrow::Int64Type>(array, c, out, stride); break;
-            case arrow::Type::UINT8: integerLoop<Dom, Target, arrow::UInt8Type>(array, c, out, stride); break;
+            case arrow::Type::INT8: integerLoop<Dom, Target, arrow::Int8Type>(array, c, out, stride, baseRow); break;
+            case arrow::Type::INT16: integerLoop<Dom, Target, arrow::Int16Type>(array, c, out, stride, baseRow); break;
+            case arrow::Type::INT32: integerLoop<Dom, Target, arrow::Int32Type>(array, c, out, stride, baseRow); break;
+            case arrow::Type::INT64: integerLoop<Dom, Target, arrow::Int64Type>(array, c, out, stride, baseRow); break;
+            case arrow::Type::UINT8: integerLoop<Dom, Target, arrow::UInt8Type>(array, c, out, stride, baseRow); break;
             case arrow::Type::UINT16:
-                integerLoop<Dom, Target, arrow::UInt16Type>(array, c, out, stride);
+                integerLoop<Dom, Target, arrow::UInt16Type>(array, c, out, stride, baseRow);
                 break;
             case arrow::Type::UINT32:
-                integerLoop<Dom, Target, arrow::UInt32Type>(array, c, out, stride);
+                integerLoop<Dom, Target, arrow::UInt32Type>(array, c, out, stride, baseRow);
                 break;
             case arrow::Type::UINT64:
-                integerLoop<Dom, Target, arrow::UInt64Type>(array, c, out, stride);
+                integerLoop<Dom, Target, arrow::UInt64Type>(array, c, out, stride, baseRow);
                 break;
             default:
                 fail(path, columnLabel(c, columns[c].name) + ": unexpected type " + array.type()->ToString());
@@ -371,7 +520,7 @@ private:
     }
 
     template <typename Dom>
-    void convertFloats(const arrow::Array& array, Dom* out, std::size_t stride) {
+    void convertFloats(const arrow::Array& array, Dom* out, std::size_t stride) const {
         using RamFloatT = std::conditional_t<sizeof(Dom) == 8, double, float>;
         const auto n = array.length();
         if (array.type_id() == arrow::Type::FLOAT) {
@@ -391,7 +540,8 @@ private:
 
     template <typename Dom, typename StringArrayT>
     void plainStrings(const arrow::Array& array, Dom* out, std::size_t stride,
-            const std::function<Dom(const std::string&)>& encode) {
+            const std::function<Dom(const std::string&)>& encode) const {
+        std::string scratch;
         const auto& typed = static_cast<const StringArrayT&>(array);
         const auto n = typed.length();
         for (std::int64_t i = 0; i < n; ++i) {
@@ -403,7 +553,8 @@ private:
 
     template <typename Dom, typename StringArrayT>
     void dictionaryStrings(const arrow::DictionaryArray& array, Dom* out, std::size_t stride,
-            const std::function<Dom(const std::string&)>& encode, DictionaryCache<Dom>& cache) {
+            const std::function<Dom(const std::string&)>& encode, DictionaryCache<Dom>& cache) const {
+        std::string scratch;
         const auto& dictionary = array.dictionary();
         if (cache.dictionary != dictionary) {
             cache.reset(dictionary);
@@ -424,7 +575,7 @@ private:
 
     template <typename Dom>
     void convertSymbols(const arrow::Array& array, std::size_t c, Dom* out, std::size_t stride,
-            const std::function<Dom(const std::string&)>& encode, DictionaryCache<Dom>& cache) {
+            const std::function<Dom(const std::string&)>& encode, DictionaryCache<Dom>& cache) const {
         switch (array.type_id()) {
             case arrow::Type::STRING:
             case arrow::Type::BINARY:
@@ -464,9 +615,11 @@ private:
     std::int64_t totalRows = 0;
     std::int64_t rowsRead = 0;
     bool nullaryDone = false;
-    std::string scratch;
     std::vector<DictionaryCache<std::int32_t>> dictCache32;
     std::vector<DictionaryCache<std::int64_t>> dictCache64;
+    // used by convert(), which is const and may run on several threads
+    mutable std::vector<SharedDictionaryCache<std::int32_t>> sharedCache32{columns.size()};
+    mutable std::vector<SharedDictionaryCache<std::int64_t>> sharedCache64{columns.size()};
 };
 
 // ---------------------------------------------------------------------

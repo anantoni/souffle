@@ -89,6 +89,18 @@ public:
 #endif
     }
 
+    /** Symbols to reserve in the symbol table before parallel loading (SOUFFLE_SYMBOL_RESERVE). */
+    static std::size_t symbolReserveHint() {
+        if (const char* env = std::getenv("SOUFFLE_SYMBOL_RESERVE")) {
+            char* end = nullptr;
+            const long long n = std::strtoll(env, &end, 10);
+            if (end != env && *end == '\0' && n > 0) {
+                return static_cast<std::size_t>(n);
+            }
+        }
+        return 0;
+    }
+
     /** Number of symbol/record table lanes used by evaluation threads (numThreads 0 = OpenMP default). */
     static std::size_t evaluationLanes(std::size_t numThreads) {
 #ifdef _OPENMP
