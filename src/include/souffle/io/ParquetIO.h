@@ -62,6 +62,8 @@ struct WriterOptions {
     std::int64_t rowGroupSize = 1048576;
     /** Dictionary-encode columns (Parquet falls back to plain when a dictionary grows too large). */
     bool dictionary = true;
+    /** If > 1, encode and compress the columns of a batch in parallel on a pool of this many threads. */
+    unsigned threads = 0;
 };
 
 /** Streaming reader; one instance per input file. */
@@ -83,9 +85,27 @@ public:
 };
 
 /** Streaming writer; one instance per output file. */
+/** A batch converted to Arrow arrays by Writer::prepare(), not yet written. */
+class PreparedBatch {
+public:
+    virtual ~PreparedBatch() = default;
+};
+
 class Writer {
 public:
     virtual ~Writer() = default;
+
+    /**
+     * Convert `rows` tuples (as for write()) into a batch without writing it.
+     * Thread-safe: several threads may prepare batches at once, if `decode` is thread-safe.
+     */
+    virtual std::shared_ptr<PreparedBatch> prepare(const std::int32_t* data, std::size_t rows,
+            std::size_t stride, const std::function<const std::string&(std::int32_t)>& decode) = 0;
+    virtual std::shared_ptr<PreparedBatch> prepare(const std::int64_t* data, std::size_t rows,
+            std::size_t stride, const std::function<const std::string&(std::int64_t)>& decode) = 0;
+
+    /** Append a prepared batch. Batches are written in the order of the calls. */
+    virtual void writePrepared(const std::shared_ptr<PreparedBatch>& batch) = 0;
 
     /**
      * Append `rows` tuples stored row-major with `stride` values per row.

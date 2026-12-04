@@ -57,6 +57,10 @@ public:
         options.rowGroupSize =
                 parquetio::parseIntParameter(rwOperation, "row_group_size", options.rowGroupSize, 1);
         options.dictionary = parquetio::parseBoolParameter(rwOperation, "dictionary", options.dictionary);
+        if (IOPool* pool = IOPool::current()) {
+            // --io-jobs > 1: also encode the columns of each batch in parallel
+            options.threads = static_cast<unsigned>(pool->size());
+        }
 
         batchRows = static_cast<std::size_t>(std::min<std::int64_t>(options.rowGroupSize, 65536));
         buffer.reserve(batchRows * arity);
@@ -85,6 +89,18 @@ protected:
         if (++pending == batchRows) {
             flush();
         }
+    }
+
+    std::size_t blockRows() const override {
+        return batchRows;
+    }
+    void formatBlock(Block& block) const override {
+        block.payload = writer->prepare(block.data.data(), block.rows, arity, decoder);
+        std::vector<RamDomain>().swap(block.data);
+    }
+    void writeBlock(Block& block) override {
+        writer->writePrepared(std::static_pointer_cast<parquetio::PreparedBatch>(block.payload));
+        block.payload.reset();
     }
 
     void finish() override {

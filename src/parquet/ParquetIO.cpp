@@ -21,6 +21,7 @@
 #include <arrow/api.h>
 #include <arrow/io/file.h>
 #include <arrow/util/compression.h>
+#include <arrow/util/thread_pool.h>
 #include <parquet/arrow/reader.h>
 #include <parquet/arrow/writer.h>
 #include <parquet/file_reader.h>
@@ -31,6 +32,7 @@
 #include <bit>
 #include <cctype>
 #include <limits>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -498,6 +500,24 @@ arrow::Compression::type parseCompression(const std::string& path, const std::st
     return codec;
 }
 
+/** Arrow thread pool used to encode columns in parallel (WriterOptions::threads). */
+::arrow::internal::Executor* writerExecutor(const std::string& path, unsigned threads) {
+    static std::mutex mutex;
+    static std::shared_ptr<::arrow::internal::ThreadPool> pool;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (!pool) {
+        pool = unwrap(::arrow::internal::ThreadPool::MakeEternal(static_cast<int>(threads)), path,
+                "cannot create thread pool");
+    } else if (pool->GetCapacity() < static_cast<int>(threads)) {
+        check(pool->SetCapacity(static_cast<int>(threads)), path, "cannot resize thread pool");
+    }
+    return pool.get();
+}
+
+struct PreparedBatchImpl final : public PreparedBatch {
+    std::shared_ptr<arrow::RecordBatch> batch;
+};
+
 class WriterImpl final : public Writer {
 public:
     WriterImpl(const std::string& path, const std::vector<ColumnSpec>& columns, unsigned domainBits,
@@ -541,8 +561,16 @@ public:
         const auto properties = builder.build();
 
         sink = unwrap(arrow::io::FileOutputStream::Open(path), path, "cannot open for writing");
+        std::shared_ptr<parquet::ArrowWriterProperties> arrowProperties =
+                parquet::default_arrow_writer_properties();
+        if (options.threads > 1) {
+            parquet::ArrowWriterProperties::Builder arrowBuilder;
+            arrowBuilder.set_use_threads(true);
+            arrowBuilder.set_executor(writerExecutor(path, options.threads));
+            arrowProperties = arrowBuilder.build();
+        }
         fileWriter = unwrap(parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(), sink,
-                                    properties, parquet::default_arrow_writer_properties()),
+                                    properties, arrowProperties),
                 path, "cannot create Parquet writer");
     }
 
@@ -572,6 +600,39 @@ public:
         writeImpl(data, rows, stride, decode);
     }
 
+    std::shared_ptr<PreparedBatch> prepare(const std::int32_t* data, std::size_t rows, std::size_t stride,
+            const std::function<const std::string&(std::int32_t)>& decode) override {
+        if (domainBits != 32) {
+            fail(path, "writer opened for 64-bit domain but called with 32-bit tuples");
+        }
+        auto prepared = std::make_shared<PreparedBatchImpl>();
+        prepared->batch = buildBatch(data, rows, stride, decode);
+        return prepared;
+    }
+
+    std::shared_ptr<PreparedBatch> prepare(const std::int64_t* data, std::size_t rows, std::size_t stride,
+            const std::function<const std::string&(std::int64_t)>& decode) override {
+        if (domainBits != 64) {
+            fail(path, "writer opened for 32-bit domain but called with 64-bit tuples");
+        }
+        auto prepared = std::make_shared<PreparedBatchImpl>();
+        prepared->batch = buildBatch(data, rows, stride, decode);
+        return prepared;
+    }
+
+    void writePrepared(const std::shared_ptr<PreparedBatch>& prepared) override {
+        if (closed) {
+            fail(path, "write after close");
+        }
+        const auto* impl = dynamic_cast<const PreparedBatchImpl*>(prepared.get());
+        if (impl == nullptr) {
+            fail(path, "invalid prepared batch");
+        }
+        if (impl->batch) {
+            check(fileWriter->WriteRecordBatch(*impl->batch), path, "write error");
+        }
+    }
+
     void close() override {
         if (closed) {
             return;
@@ -584,7 +645,7 @@ public:
 private:
     template <typename ArrowType, typename Dom, typename Convert>
     std::shared_ptr<arrow::Array> numericColumn(
-            const Dom* data, std::size_t rows, std::size_t stride, std::size_t c, Convert convert) {
+            const Dom* data, std::size_t rows, std::size_t stride, std::size_t c, Convert convert) const {
         using T = typename ArrowType::c_type;
         auto buffer = unwrap(
                 arrow::AllocateBuffer(static_cast<std::int64_t>(rows * sizeof(T))), path, "out of memory");
@@ -602,8 +663,18 @@ private:
         if (closed) {
             fail(path, "write after close");
         }
+        const auto batch = buildBatch(data, rows, stride, decode);
+        if (batch) {
+            check(fileWriter->WriteRecordBatch(*batch), path, "write error");
+        }
+    }
+
+    /** Convert tuples to an Arrow record batch (nullptr if rows == 0). Does not touch the file. */
+    template <typename Dom>
+    std::shared_ptr<arrow::RecordBatch> buildBatch(const Dom* data, std::size_t rows, std::size_t stride,
+            const std::function<const std::string&(Dom)>& decode) const {
         if (rows == 0) {
-            return;
+            return nullptr;
         }
         using UDom = std::make_unsigned_t<Dom>;
         using FDom = std::conditional_t<sizeof(Dom) == 8, double, float>;
@@ -656,8 +727,7 @@ private:
                 }
             }
         }
-        const auto batch = arrow::RecordBatch::Make(schema, static_cast<std::int64_t>(rows), arrays);
-        check(fileWriter->WriteRecordBatch(*batch), path, "write error");
+        return arrow::RecordBatch::Make(schema, static_cast<std::int64_t>(rows), arrays);
     }
 
     const std::string path;

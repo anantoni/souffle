@@ -29,6 +29,8 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
+#include <sstream>
 #include <map>
 #include <ostream>
 #include <string>
@@ -67,6 +69,19 @@ protected:
 
     virtual void outputSymbol(std::ostream& destination, const std::string& value) {
         outputSymbol(destination, value, false);
+    }
+
+    /** Format a block of tuples into block.text exactly as writeNextTupleCSV() would write them. */
+    void formatBlockCSV(Block& block) const {
+        std::ostringstream out;
+        out << std::setprecision(std::numeric_limits<RamFloat>::max_digits10);
+        // writeNextTupleCSV() only reads the stream's settings and the (thread-safe) tables
+        auto* self = const_cast<WriteStreamCSV*>(this);
+        for (std::size_t i = 0; i < block.rows; ++i) {
+            self->writeNextTupleCSV(out, block.data.data() + i * arity);
+        }
+        block.text = out.str();
+        std::vector<RamDomain>().swap(block.data);
     }
 
     void outputSymbol(std::ostream& destination, const std::string& value, bool fieldValue) {
@@ -154,6 +169,17 @@ protected:
         writeNextTupleCSV(file, tuple);
     }
 
+    std::size_t blockRows() const override {
+        return 65536;
+    }
+    void formatBlock(Block& block) const override {
+        formatBlockCSV(block);
+    }
+    void writeBlock(Block& block) override {
+        file.write(block.text.data(), static_cast<std::streamsize>(block.text.size()));
+        std::string().swap(block.text);
+    }
+
     /**
      * Return given filename or construct from relation name.
      * Default name is [configured path]/[relation name].csv
@@ -197,6 +223,17 @@ protected:
 
     void writeNextTuple(const RamDomain* tuple) override {
         writeNextTupleCSV(file, tuple);
+    }
+
+    std::size_t blockRows() const override {
+        return 65536;
+    }
+    void formatBlock(Block& block) const override {
+        formatBlockCSV(block);
+    }
+    void writeBlock(Block& block) override {
+        file.write(block.text.data(), static_cast<std::streamsize>(block.text.size()));
+        std::string().swap(block.text);
     }
 
     /**

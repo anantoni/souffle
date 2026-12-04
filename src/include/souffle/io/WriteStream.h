@@ -17,16 +17,20 @@
 #include "souffle/RamTypes.h"
 #include "souffle/RecordTable.h"
 #include "souffle/SymbolTable.h"
+#include "souffle/io/IOPool.h"
 #include "souffle/io/SerialisationStream.h"
 #include "souffle/utility/MiscUtil.h"
 #include "souffle/utility/json11.h"
 #include <cassert>
 #include <cstddef>
+#include <deque>
 #include <iomanip>
 #include <map>
 #include <memory>
 #include <ostream>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace souffle {
 
@@ -51,6 +55,11 @@ public:
             finish();
             return;
         }
+        if (IOPool* pool = IOPool::current(); pool != nullptr && blockRows() > 0) {
+            writeAllBlocks(relation, *pool);
+            finish();
+            return;
+        }
         for (const auto& current : relation) {
             writeNext(current);
         }
@@ -64,6 +73,92 @@ public:
 
 protected:
     const bool summary;
+
+    /** A block of consecutive tuples, formatted by formatBlock() and written by writeBlock(). */
+    struct Block {
+        std::vector<RamDomain> data;  // rows * arity values, row-major
+        std::size_t rows = 0;
+        std::string text;               // formatted output (text formats)
+        std::shared_ptr<void> payload;  // formatted output (other formats)
+    };
+
+    /**
+     * Rows per block when this format can format blocks in parallel, 0 otherwise.
+     * Used only when writeAll() runs on an IO pool thread (--io-jobs > 1).
+     */
+    virtual std::size_t blockRows() const {
+        return 0;
+    }
+
+    /** Format a block. Called concurrently for different blocks; must not change the stream. */
+    virtual void formatBlock(Block& /* block */) const {}
+
+    /** Write a formatted block. Called for each block in tuple order, on the writing thread. */
+    virtual void writeBlock(Block& /* block */) {}
+
+    /**
+     * Copy the relation into blocks, format the blocks on the IO pool in parallel and
+     * write them in order: the output is the same as writing tuple by tuple.
+     */
+    template <typename T>
+    void writeAllBlocks(const T& relation, IOPool& pool) {
+        const std::size_t rowsPerBlock = blockRows();
+        const std::size_t maxInFlight = 2 * pool.size() + 2;
+        std::deque<std::pair<std::shared_ptr<Block>, IOPool::TaskPtr>> inFlight;
+        auto newBlock = [&]() {
+            auto block = std::make_shared<Block>();
+            block->data.reserve(rowsPerBlock * arity);
+            return block;
+        };
+        auto writeFront = [&]() {
+            auto [block, task] = std::move(inFlight.front());
+            inFlight.pop_front();
+            pool.wait(task);
+            if (task->error()) {
+                std::rethrow_exception(task->error());
+            }
+            writeBlock(*block);
+        };
+        auto submit = [&](std::shared_ptr<Block> block) {
+            auto task = pool.submit([this, block]() { formatBlock(*block); }, true);
+            inFlight.emplace_back(std::move(block), std::move(task));
+            while (inFlight.size() > maxInFlight) {
+                writeFront();
+            }
+        };
+        try {
+            auto block = newBlock();
+            for (const auto& current : relation) {
+                const RamDomain* tuple = tupleData(current);
+                block->data.insert(block->data.end(), tuple, tuple + arity);
+                if (++block->rows == rowsPerBlock) {
+                    submit(std::move(block));
+                    block = newBlock();
+                }
+            }
+            if (block->rows > 0) {
+                submit(std::move(block));
+            }
+            while (!inFlight.empty()) {
+                writeFront();
+            }
+        } catch (...) {
+            // block tasks refer to this stream: wait for them before unwinding
+            for (auto& entry : inFlight) {
+                pool.wait(entry.second);
+            }
+            throw;
+        }
+    }
+
+    template <typename Tuple>
+    static const RamDomain* tupleData(const Tuple& tuple) {
+        using tcb::make_span;
+        return make_span(tuple).data();
+    }
+    static const RamDomain* tupleData(const RamDomain* tuple) {
+        return tuple;
+    }
 
     virtual void writeNullary() = 0;
     virtual void writeNextTuple(const RamDomain* tuple) = 0;
