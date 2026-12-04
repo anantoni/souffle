@@ -96,6 +96,15 @@ public:
         Base::setNumLanes(NumLanes);
     }
 
+    /**
+     * @brief Make room for at least the given number of symbols, so that the table does
+     * not grow (and block concurrent users) while they are inserted.
+     * This function is not thread-safe, do not call when other threads are using the datastructure.
+     */
+    void reserve(const std::size_t Count) {
+        Base::reserve(Count);
+    }
+
     iterator begin() const override {
         return SymbolTable::Iterator(std::make_unique<IteratorImpl>(Base::begin()));
     }

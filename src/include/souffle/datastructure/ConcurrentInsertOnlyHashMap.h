@@ -167,6 +167,17 @@ public:
         Lanes.setNumLanes(NumLanes);
     }
 
+    /**
+     * @brief Make room for at least the given number of elements without growing.
+     * Not thread-safe: do not call while other threads use the map.
+     */
+    void reserve(const std::size_t Count) {
+        if (Count <= MaxSizeBeforeGrow) {
+            return;
+        }
+        rehash(neededBucketCount(Count));
+    }
+
     /** @brief Create a fresh node initialized with the given value and a
      * default-constructed key.
      *
@@ -405,6 +416,56 @@ private:
     /// The load-factor of the map.
     double LoadFactor;
 
+    // Number of buckets for the given number of elements and the load factor.
+    std::size_t neededBucketCount(const std::size_t CurrentSize) const {
+        // Chose a prime number of buckets that ensures the desired load factor
+        // given the current number of elements in the map.
+        assert(LoadFactor > 0);
+        const std::size_t NeededBucketCount =
+                static_cast<std::size_t>(std::ceil(static_cast<double>(CurrentSize) / LoadFactor));
+        std::size_t NewBucketCount = NeededBucketCount;
+        for (std::size_t I = 0; I < details::ToPrime.size(); ++I) {
+            const uint64_t N = details::ToPrime[I].first;
+            const uint64_t K = details::ToPrime[I].second;
+            const uint64_t Prime = (1ULL << N) - K;
+            if (Prime >= NeededBucketCount) {
+                NewBucketCount = Prime;
+                break;
+            }
+        }
+        return NewBucketCount;
+    }
+
+    // Move all elements to a new bucket array. Caller must own all lanes.
+    void rehash(const std::size_t NewBucketCount) {
+        std::unique_ptr<std::atomic<BucketList*>[]> NewBuckets =
+                std::make_unique<std::atomic<BucketList*>[]>(NewBucketCount);
+
+        // Rehash, this operation is costly because it requires to scan
+        // the existing elements, compute its hash to find its new bucket
+        // and insert in the new bucket.
+        //
+        // Use relaxed memory ordering since the whole operation takes place
+        // in a critical section.
+        for (std::size_t B = 0; B < BucketCount; ++B) {
+            BucketList* L = Buckets[B].load(std::memory_order_relaxed);
+            while (L) {
+                BucketList* const Elem = L;
+                L = L->Next;
+
+                const auto& Value = Elem->Value;
+                std::size_t NewHash = Hasher(Value.first);
+                const std::size_t NewBucket = NewHash % NewBucketCount;
+                Elem->Next = NewBuckets[NewBucket].load(std::memory_order_relaxed);
+                NewBuckets[NewBucket].store(Elem, std::memory_order_relaxed);
+            }
+        }
+
+        Buckets = std::move(NewBuckets);
+        BucketCount = NewBucketCount;
+        MaxSizeBeforeGrow = static_cast<std::size_t>(std::ceil(static_cast<double>(NewBucketCount) * LoadFactor));
+    }
+
     // Grow the datastructure.
     // Must be called while owning lane H.
     bool tryGrow(const lane_id H) {
@@ -419,54 +480,7 @@ private:
         Lanes.lockAllBut(H);
 
         {  // safe section
-
-            // Compute the new number of buckets:
-            // Chose a prime number of buckets that ensures the desired load factor
-            // given the current number of elements in the map.
-            const std::size_t CurrentSize = Size;
-            assert(LoadFactor > 0);
-            const std::size_t NeededBucketCount =
-                    static_cast<std::size_t>(std::ceil(static_cast<double>(CurrentSize) / LoadFactor));
-            std::size_t NewBucketCount = NeededBucketCount;
-            for (std::size_t I = 0; I < details::ToPrime.size(); ++I) {
-                const uint64_t N = details::ToPrime[I].first;
-                const uint64_t K = details::ToPrime[I].second;
-                const uint64_t Prime = (1ULL << N) - K;
-                if (Prime >= NeededBucketCount) {
-                    NewBucketCount = Prime;
-                    break;
-                }
-            }
-
-            std::unique_ptr<std::atomic<BucketList*>[]> NewBuckets =
-                    std::make_unique<std::atomic<BucketList*>[]>(NewBucketCount);
-
-            // Rehash, this operation is costly because it requires to scan
-            // the existing elements, compute its hash to find its new bucket
-            // and insert in the new bucket.
-            //
-            // Maybe concurrent lanes could help using some job-stealing algorithm.
-            //
-            // Use relaxed memory ordering since the whole operation takes place
-            // in a critical section.
-            for (std::size_t B = 0; B < BucketCount; ++B) {
-                BucketList* L = Buckets[B].load(std::memory_order_relaxed);
-                while (L) {
-                    BucketList* const Elem = L;
-                    L = L->Next;
-
-                    const auto& Value = Elem->Value;
-                    std::size_t NewHash = Hasher(Value.first);
-                    const std::size_t NewBucket = NewHash % NewBucketCount;
-                    Elem->Next = NewBuckets[NewBucket].load(std::memory_order_relaxed);
-                    NewBuckets[NewBucket].store(Elem, std::memory_order_relaxed);
-                }
-            }
-
-            Buckets = std::move(NewBuckets);
-            BucketCount = NewBucketCount;
-            MaxSizeBeforeGrow =
-                    static_cast<std::size_t>(std::ceil(static_cast<double>(NewBucketCount) * LoadFactor));
+            rehash(neededBucketCount(Size));
         }
 
         Lanes.beforeUnlockAllBut(H);

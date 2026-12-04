@@ -273,6 +273,20 @@ public:
         Lanes.setNumLanes(NumLanes);
     }
 
+    /**
+     * Make room for at least the given number of elements without growing.
+     * Do not use while threads are using this datastructure.
+     */
+    void reserve(const std::size_t Count) {
+        Mapping.reserve(Count);
+        if (Count > SlotCount) {
+            std::unique_ptr<const value_type*[]> NewSlots = std::make_unique<const value_type*[]>(Count);
+            std::memcpy(NewSlots.get(), Slots.get(), sizeof(const value_type*) * SlotCount);
+            Slots = std::move(NewSlots);
+            SlotCount = Count;
+        }
+    }
+
     /** Return a concurrent iterator on the first element. */
     Iterator begin(const lane_id H) const {
         return Iterator(this, H);
@@ -304,6 +318,19 @@ public:
     template <class... Args>
     std::pair<index_type, bool> findOrInsert(const lane_id H, Args&&... Xs) {
         const auto Lane = Lanes.guard(H);
+
+        if constexpr (sizeof...(Args) == 1) {
+            // Fast path for keys that are already present (the common case when
+            // loading facts): a plain lookup does not write to shared memory. The
+            // insertion path below writes the lane's reserved slot before the
+            // lookup, and the reserved slots of different lanes are adjacent in
+            // `Slots`, so concurrent lookups through that path keep invalidating
+            // each other's cache lines.
+            if (const auto* Found = Mapping.weakFind(H, Xs...)) {
+                return std::make_pair(Found->second, false);
+            }
+        }
+
         node_type Node;
 
         slot_type Slot = Handles[H].NextSlot;
@@ -461,6 +488,8 @@ public:
         return Base::begin(Base::Lanes.threadLane());
     }
 
+    using Base::reserve;
+
     iterator end() const {
         return Base::end();
     }
@@ -503,6 +532,8 @@ public:
     iterator begin() const {
         return Base::begin(0);
     }
+
+    using Base::reserve;
 
     iterator end() const {
         return Base::end();
