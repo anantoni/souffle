@@ -46,7 +46,8 @@ def run(args, program, workdir, io_jobs, extra=(), expect_ok=True, env_jobs=None
     cmd = [args.souffle]
     if args.mode == "compiled":
         cmd.append("-c")
-    cmd.extend(["-j4", "--io-jobs={}".format(io_jobs)])
+    # evaluation threads; PARALLEL_IO_TEST_EVAL_JOBS=1 avoids OpenMP (e.g. under ThreadSanitizer)
+    cmd.extend(["-j" + os.environ.get("PARALLEL_IO_TEST_EVAL_JOBS", "4"), "--io-jobs={}".format(io_jobs)])
     cmd.extend(extra)
     cmd.append(str(program))
     env = dict(os.environ)
