@@ -366,9 +366,12 @@ public:
             // 8)
             // Try to insert the key in front of the bucket's list.
             // This operation also performs step 4) because LastKnownHead is
-            // updated in the process.
+            // updated in the process. On failure LastKnownHead is a node just
+            // published by another lane, which is read in the next round: the
+            // failure ordering must be acquire (it was relaxed, a data race
+            // found by ThreadSanitizer).
             if (Buckets[Bucket].compare_exchange_strong(
-                        LastKnownHead, Node, std::memory_order_release, std::memory_order_relaxed)) {
+                        LastKnownHead, Node, std::memory_order_release, std::memory_order_acquire)) {
                 // 9)
                 Inserted = true;
                 NewSize = ++Size;
