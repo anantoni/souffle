@@ -543,6 +543,16 @@ public:
     }
 };
 
+/**
+ * Lane of the calling thread if it is an IO worker thread, otherwise -1.
+ * IOPool workers set it so that their symbol and record table accesses do not
+ * share the lanes of the OpenMP evaluation threads.
+ */
+inline std::ptrdiff_t& ioThreadLane() {
+    static thread_local std::ptrdiff_t lane = -1;
+    return lane;
+}
+
 /** Concurrent lanes locking mechanism. */
 struct MutexConcurrentLanes {
     using lane_id = std::size_t;
@@ -687,6 +697,12 @@ public:
     ConcurrentLanes(ConcurrentLanes&&) = delete;
 
     lane_id threadLane() const {
+        // IO worker threads (see souffle/io/IOPool.h) are not OpenMP threads; they get
+        // their own lanes, placed after the lanes of the evaluation threads.
+        const std::ptrdiff_t ioLane = ioThreadLane();
+        if (ioLane >= 0) {
+            return getLane(static_cast<std::size_t>(ioLane));
+        }
         return getLane(static_cast<std::size_t>(omp_get_thread_num()));
     }
 
