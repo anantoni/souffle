@@ -34,6 +34,8 @@
 #include <limits>
 #include <atomic>
 #include <map>
+#include <condition_variable>
+#include <cstdlib>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -160,7 +162,16 @@ public:
         std::shared_ptr<arrow::Array> dictionary;
         std::unique_ptr<std::atomic<Dom>[]> codes;
         std::unique_ptr<std::atomic<std::uint8_t>[]> known;
+        // cooperative interning of the whole dictionary (see internAll())
+        std::size_t chunks = 0;
+        std::atomic<std::size_t> nextChunk{0};
+        std::atomic<std::size_t> doneChunks{0};
+        std::mutex mutex;
+        std::condition_variable done;
     };
+
+    /** Dictionary values interned per chunk by internAll(). */
+    static constexpr std::size_t CHUNK = 2048;
 
     std::shared_ptr<Entry> get(const std::shared_ptr<arrow::Array>& dictionary) {
         std::lock_guard<std::mutex> lock(mutex);
@@ -174,6 +185,7 @@ public:
             for (std::size_t i = 0; i < n; ++i) {
                 entry->known[i].store(0, std::memory_order_relaxed);
             }
+            entry->chunks = (n + CHUNK - 1) / CHUNK;
         }
         return entry;
     }
@@ -334,6 +346,41 @@ private:
         auto entry = cache.get(dictionary);
         std::string scratch;
         const auto n = array.length();
+        if (!lazyDictionaries()) {
+            // Every thread that meets this dictionary helps to intern all of its values,
+            // chunk by chunk, so each string is interned exactly once and no two threads
+            // intern the same strings; then the codes are only looked up.
+            using Cache = SharedDictionaryCache<Dom>;
+            while (true) {
+                const std::size_t chunk = entry->nextChunk.fetch_add(1);
+                if (chunk >= entry->chunks) {
+                    break;
+                }
+                const auto end = std::min<std::int64_t>(
+                        dictionary->length(), static_cast<std::int64_t>((chunk + 1) * Cache::CHUNK));
+                for (auto k = static_cast<std::int64_t>(chunk * Cache::CHUNK); k < end; ++k) {
+                    const auto view = large ? static_cast<const arrow::LargeBinaryArray&>(*dictionary).GetView(k)
+                                            : static_cast<const arrow::BinaryArray&>(*dictionary).GetView(k);
+                    scratch.assign(view.data(), view.size());
+                    entry->codes[static_cast<std::size_t>(k)].store(encode(scratch), std::memory_order_relaxed);
+                }
+                if (entry->doneChunks.fetch_add(1, std::memory_order_acq_rel) + 1 == entry->chunks) {
+                    std::lock_guard<std::mutex> lock(entry->mutex);
+                    entry->done.notify_all();
+                }
+            }
+            if (entry->doneChunks.load(std::memory_order_acquire) < entry->chunks) {
+                std::unique_lock<std::mutex> lock(entry->mutex);
+                entry->done.wait(lock, [&]() {
+                    return entry->doneChunks.load(std::memory_order_acquire) == entry->chunks;
+                });
+            }
+            for (std::int64_t i = 0; i < n; ++i) {
+                const auto index = static_cast<std::size_t>(array.GetValueIndex(i));
+                out[static_cast<std::size_t>(i) * stride] = entry->codes[index].load(std::memory_order_relaxed);
+            }
+            return;
+        }
         for (std::int64_t i = 0; i < n; ++i) {
             const auto index = static_cast<std::size_t>(array.GetValueIndex(i));
             Dom code;
@@ -352,6 +399,15 @@ private:
             }
             out[static_cast<std::size_t>(i) * stride] = code;
         }
+    }
+
+    /** SOUFFLE_PARQUET_DICT=lazy: intern dictionary values on first use (for measurements). */
+    static bool lazyDictionaries() {
+        static const bool lazy = []() {
+            const char* v = std::getenv("SOUFFLE_PARQUET_DICT");
+            return v != nullptr && std::string(v) == "lazy";
+        }();
+        return lazy;
     }
 
     static bool fullyDictionaryEncoded(const parquet::FileMetaData& metadata, int column) {
