@@ -479,7 +479,7 @@ void Engine::prefetchLoads() {
         }
     });
     queueLoads(program.getMain());
-    asyncIO.startPrefetched();
+    asyncIO.startPrefetched(&symbolTable, &recordTable);
 }
 
 void Engine::executeMain() {

@@ -33,7 +33,11 @@
 
 #pragma once
 
+#include "souffle/RecordTable.h"
+#include "souffle/SymbolTable.h"
+#include "souffle/datastructure/SymbolTableImpl.h"
 #include "souffle/io/IOPool.h"
+#include "souffle/io/IOSystem.h"
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
@@ -46,6 +50,8 @@
 #include <memory>
 #include <mutex>
 #include <set>
+#include <iterator>
+#include <unordered_set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -53,6 +59,61 @@
 #include <sys/stat.h>
 
 namespace souffle {
+
+/**
+ * A SymbolTable that only collects the symbols it is asked to encode (encode returns 0).
+ * Thread-safe (sharded). Used to find all input symbols before interning them in order.
+ */
+class SymbolCollector : public SymbolTable {
+public:
+    static constexpr std::size_t SHARDS = 256;
+
+    RamDomain encode(const std::string& symbol) override {
+        auto& shard = shards[std::hash<std::string>()(symbol) % SHARDS];
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        shard.symbols.insert(symbol);
+        return 0;
+    }
+    RamDomain unsafeEncode(const std::string& symbol) override {
+        return encode(symbol);
+    }
+    std::pair<RamDomain, bool> findOrInsert(const std::string& symbol) override {
+        return std::make_pair(encode(symbol), false);
+    }
+    bool weakContains(const std::string&) const override {
+        return false;
+    }
+    const std::string& decode(const RamDomain) const override {
+        throw std::logic_error("SymbolCollector::decode");
+    }
+    const std::string& unsafeDecode(const RamDomain) const override {
+        throw std::logic_error("SymbolCollector::decode");
+    }
+    iterator begin() const override {
+        throw std::logic_error("SymbolCollector::begin");
+    }
+    iterator end() const override {
+        throw std::logic_error("SymbolCollector::end");
+    }
+
+    /** Move the symbols of one shard out (unordered). */
+    std::vector<std::string> take(std::size_t shard) {
+        auto& set = shards[shard].symbols;
+        std::vector<std::string> out;
+        out.reserve(set.size());
+        while (!set.empty()) {
+            out.push_back(std::move(set.extract(set.begin()).value()));
+        }
+        return out;
+    }
+
+private:
+    struct Shard {
+        std::mutex mutex;
+        std::unordered_set<std::string> symbols;
+    };
+    Shard shards[SHARDS];
+};
 
 class AsyncIO {
 public:
@@ -173,7 +234,7 @@ public:
             noteLoad(t0, relName);
         });
         // queued by startPrefetched(), biggest files first
-        pendingLoads.push_back({fileSize(targetPath(d, true)), pendingLoads.size(), task});
+        pendingLoads.push_back({fileSize(targetPath(d, true)), pendingLoads.size(), task, d});
         loads[id] = std::make_pair(task, relName);
         relTasks[rel].push_back(task);
         return true;
@@ -183,9 +244,12 @@ public:
      * Queue the loads registered by prefetch(): biggest input files first, so that the
      * longest loads do not start last (SOUFFLE_IO_ORDER=program keeps program order).
      */
-    void startPrefetched() {
+    void startPrefetched(SymbolTableImpl* symbols = nullptr, RecordTable* records = nullptr) {
         if (pendingLoads.empty()) {
             return;
+        }
+        if (symbols != nullptr && records != nullptr && sortedInterning()) {
+            preinternSorted(*symbols, *records);
         }
         const char* order = std::getenv("SOUFFLE_IO_ORDER");
         if (order == nullptr || std::string(order) != "program") {
@@ -373,7 +437,127 @@ private:
         std::size_t size;
         std::size_t order;
         IOPool::TaskPtr task;
+        Directives directives;
     };
+
+    /** Relation that drops its tuples (input of the symbol-collecting pass). */
+    struct DiscardRelation {
+        void insert(const RamDomain*) {}
+    };
+
+    /** Run f(0..n-1) as pool tasks and wait for them. */
+    template <typename F>
+    void runTasks(std::size_t n, F&& f) {
+        std::vector<IOPool::TaskPtr> tasks;
+        for (std::size_t i = 0; i < n; ++i) {
+            tasks.push_back(pool->submit([&f, i]() { f(i); }));
+        }
+        for (auto& task : tasks) {
+            pool->wait(task);
+            if (task->error()) {
+                std::rethrow_exception(task->error());
+            }
+        }
+    }
+
+    static bool sortedInterning() {
+        const char* v = std::getenv("SOUFFLE_IO_INTERN");
+        return v != nullptr && std::string(v) == "sorted";
+    }
+
+    /**
+     * SOUFFLE_IO_INTERN=sorted: read all queued inputs once, only collecting their symbols;
+     * sort the symbols (byte order, parallel sample sort) and intern them with consecutive
+     * ids in that order (in parallel, each at its sorted position). The loads that follow then only look
+     * symbols up, so ids do not depend on thread timing and follow sorted order.
+     * Skipped if an input has record or ADT columns.
+     */
+    void preinternSorted(SymbolTableImpl& symbols, RecordTable& records) {
+        for (auto& load : pendingLoads) {
+            auto it = load.directives.find("types");
+            if (it != load.directives.end() &&
+                    (it->second.find("\"r:") != std::string::npos ||
+                            it->second.find("\"+:") != std::string::npos)) {
+                return;
+            }
+        }
+        const auto t0 = Clock::now();
+        auto collector = std::make_unique<SymbolCollector>();
+        std::vector<IOPool::TaskPtr> tasks;
+        for (auto& load : pendingLoads) {
+            tasks.push_back(pool->submit([&collector, &records, d = load.directives]() {
+                DiscardRelation discard;
+                IOSystem::getInstance().getReader(d, *collector, records)->readAll(discard);
+            }));
+        }
+        for (auto& task : tasks) {
+            pool->wait(task);  // errors are reported by the real load
+        }
+        const auto tCollected = Clock::now();
+        // sample sort: split the symbols into buckets by splitters, sort the buckets in parallel
+        const std::size_t shardCount = SymbolCollector::SHARDS;
+        std::vector<std::vector<std::string>> source(shardCount);
+        runTasks(shardCount, [&](std::size_t s) { source[s] = collector->take(s); });
+        collector.reset();
+        const std::size_t bucketCount = 8 * pool->size();
+        std::vector<std::string> splitters;
+        {
+            std::vector<std::string> sample;
+            for (auto& shard : source) {
+                for (std::size_t k = 0; k < shard.size(); k += 997) {
+                    sample.push_back(shard[k]);
+                }
+            }
+            std::sort(sample.begin(), sample.end());
+            for (std::size_t i = 1; i < bucketCount && !sample.empty(); ++i) {
+                splitters.push_back(sample[i * sample.size() / bucketCount]);
+            }
+        }
+        const std::size_t buckets = splitters.size() + 1;
+        std::vector<std::vector<std::vector<std::string>>> parts(
+                shardCount, std::vector<std::vector<std::string>>(buckets));
+        runTasks(shardCount, [&](std::size_t s) {
+            for (auto& symbol : source[s]) {
+                const auto b = static_cast<std::size_t>(
+                        std::upper_bound(splitters.begin(), splitters.end(), symbol) - splitters.begin());
+                parts[s][b].push_back(std::move(symbol));
+            }
+            std::vector<std::string>().swap(source[s]);
+        });
+        std::vector<std::vector<std::string>> bucket(buckets);
+        runTasks(buckets, [&](std::size_t b) {
+            for (std::size_t s = 0; s < shardCount; ++s) {
+                for (auto& symbol : parts[s][b]) {
+                    // drop symbols the program already has (string constants)
+                    if (!symbols.weakContains(symbol)) {
+                        bucket[b].push_back(std::move(symbol));
+                    }
+                }
+                std::vector<std::string>().swap(parts[s][b]);
+            }
+            std::sort(bucket[b].begin(), bucket[b].end());
+        });
+        const auto tSorted = Clock::now();
+        std::vector<std::size_t> offset(buckets + 1, 0);
+        for (std::size_t b = 0; b < buckets; ++b) {
+            offset[b + 1] = offset[b] + bucket[b].size();
+        }
+        const std::size_t first = symbols.reserveIndices(offset[buckets]);
+        runTasks(buckets, [&](std::size_t b) {
+            for (std::size_t k = 0; k < bucket[b].size(); ++k) {
+                symbols.insertAt(first + offset[b] + k, bucket[b][k]);
+            }
+            std::vector<std::string>().swap(bucket[b]);
+        });
+        const std::size_t interned = offset[buckets];
+        std::lock_guard<std::mutex> lock(statsMutex);
+        preinternTime = seconds(t0);
+        preinternCollect = std::chrono::duration<double>(tCollected - t0).count();
+        preinternSort = std::chrono::duration<double>(tSorted - tCollected).count();
+        preinternSymbols = interned;
+        // evaluation waits for this pass: count it as load wait
+        loadWait += preinternTime;
+    }
 
     static bool envFlag(const char* name) {
         const char* v = std::getenv(name);
@@ -445,6 +629,13 @@ private:
                 ioJobs, loadCount, loadBusy, loadWait, loadsDoneAt, storeCount, storeBusy, storeWait,
                 finalWait, seconds(startTime));
         std::cerr << buf;
+        if (preinternSymbols > 0) {
+            std::snprintf(buf, sizeof(buf),
+                    "io-stats: preintern symbols=%zu time=%.3f (collect %.3f, sort %.3f, insert %.3f)\n",
+                    preinternSymbols, preinternTime, preinternCollect, preinternSort,
+                    preinternTime - preinternCollect - preinternSort);
+            std::cerr << buf;
+        }
         if (statsLevel >= 2) {
             // the slowest loads (SOUFFLE_IO_STATS=2)
             std::sort(loadTimes.rbegin(), loadTimes.rend());
@@ -483,6 +674,10 @@ private:
     double storeBusy = 0;
     double storeWait = 0;
     double finalWait = 0;
+    double preinternTime = 0;
+    double preinternCollect = 0;
+    double preinternSort = 0;
+    std::size_t preinternSymbols = 0;
 };
 
 }  // namespace souffle

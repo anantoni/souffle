@@ -105,6 +105,22 @@ public:
         Base::reserve(Count);
     }
 
+    /**
+     * @brief Reserve `Count` consecutive symbol indices for insertAt(); return the first.
+     * This function is not thread-safe, do not call when other threads are using the datastructure.
+     */
+    std::size_t reserveIndices(const std::size_t Count) {
+        return Base::reserveIndices(Count);
+    }
+
+    /**
+     * @brief Insert a symbol that is not in the table at an index from reserveIndices().
+     * Concurrent calls must use different symbols and indices.
+     */
+    void insertAt(const std::size_t Index, const std::string& symbol) {
+        Base::insertAt(Index, symbol);
+    }
+
     iterator begin() const override {
         return SymbolTable::Iterator(std::make_unique<IteratorImpl>(Base::begin()));
     }

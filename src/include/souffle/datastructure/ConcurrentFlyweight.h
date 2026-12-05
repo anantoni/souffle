@@ -287,6 +287,34 @@ public:
         }
     }
 
+    /**
+     * Reserve `Count` consecutive indices for insertAt() and return the first one.
+     * Do not use while threads are using this datastructure.
+     */
+    index_type reserveIndices(const std::size_t Count) {
+        const slot_type First = NextSlot.load();
+        reserve(static_cast<std::size_t>(First) + Count);
+        NextSlot = First + Count;
+        return static_cast<index_type>(First);
+    }
+
+    /**
+     * Insert a key that is not in the datastructure at an index from reserveIndices().
+     * Concurrent calls must use different keys and indices.
+     */
+    template <class... Args>
+    void insertAt(const lane_id H, const index_type Idx, Args&&... Xs) {
+        const auto Lane = Lanes.guard(H);
+        node_type Node = Mapping.node(Idx);
+        Slots[Idx] = &Node->value();
+        auto Res = Mapping.get(H, Node, std::forward<Args>(Xs)...);
+        if (!Res.second) {
+            // already present (callers prevent this): leave the index unused
+            Slots[Idx] = nullptr;
+            delete Node;
+        }
+    }
+
     /** Return a concurrent iterator on the first element. */
     Iterator begin(const lane_id H) const {
         return Iterator(this, H);
@@ -489,6 +517,12 @@ public:
     }
 
     using Base::reserve;
+    using Base::reserveIndices;
+
+    template <class... Args>
+    void insertAt(const index_type Idx, Args&&... Xs) {
+        Base::insertAt(Base::Lanes.threadLane(), Idx, std::forward<Args>(Xs)...);
+    }
 
     iterator end() const {
         return Base::end();
@@ -534,6 +568,12 @@ public:
     }
 
     using Base::reserve;
+    using Base::reserveIndices;
+
+    template <class... Args>
+    void insertAt(const index_type Idx, Args&&... Xs) {
+        Base::insertAt(0, Idx, std::forward<Args>(Xs)...);
+    }
 
     iterator end() const {
         return Base::end();
