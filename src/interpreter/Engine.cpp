@@ -479,6 +479,7 @@ void Engine::prefetchLoads() {
         }
     });
     queueLoads(program.getMain());
+    asyncIO.startPrefetched();
 }
 
 void Engine::executeMain() {

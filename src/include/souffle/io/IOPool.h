@@ -89,14 +89,25 @@ public:
 
     /** Queue a task. Urgent tasks run before normal ones and must never wait for other tasks. */
     TaskPtr submit(std::function<void()> fn, bool urgent = false) {
+        auto task = makeTask(std::move(fn));
+        enqueue(task, urgent);
+        return task;
+    }
+
+    /** Create a task without queueing it (see enqueue()). Do not wait for it before it is queued. */
+    static TaskPtr makeTask(std::function<void()> fn) {
         auto task = std::make_shared<Task>();
         task->fn = std::move(fn);
+        return task;
+    }
+
+    /** Queue a task made by makeTask(). */
+    void enqueue(const TaskPtr& task, bool urgent = false) {
         {
             std::lock_guard<std::mutex> lock(mutex);
             (urgent ? urgentQueue : normalQueue).push_back(task);
         }
         changed.notify_all();
-        return task;
     }
 
     /** Drop queued normal tasks that have not started (used before exiting on an error). */

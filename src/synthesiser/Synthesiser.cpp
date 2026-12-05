@@ -3090,6 +3090,7 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
                  << "->readAll(*relPtr);\n"
                  << "}, " << raw_str(io->getRelation()) << ");}\n";
         }
+        body << "asyncIO.startPrefetched();\n";
         body << "}\n";
         body << "}\n";
     }

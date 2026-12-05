@@ -14,7 +14,7 @@
  * interpreter and by compiled programs. See docs/parallel-io.md.
  *
  * - Loads: at program start every eligible .input is queued on the IO pool
- *   (in program order). The original load statement then only waits for
+ *   (biggest input files first). The original load statement then only waits for
  *   its load and reports its error exactly as before.
  * - Stores: an eligible .output is queued on the IO pool and evaluation goes
  *   on. Anything that changes the relation afterwards (clear, swap, another
@@ -50,6 +50,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <sys/stat.h>
 
 namespace souffle {
 
@@ -161,7 +162,7 @@ public:
                 !prefetchedIds.insert(id).second) {
             return false;
         }
-        auto task = pool->submit([this, fn = std::move(fn), relName]() {
+        auto task = IOPool::makeTask([this, fn = std::move(fn), relName]() {
             const auto t0 = Clock::now();
             try {
                 fn();
@@ -171,9 +172,30 @@ public:
             }
             noteLoad(t0, relName);
         });
+        // queued by startPrefetched(), biggest files first
+        pendingLoads.push_back({fileSize(targetPath(d, true)), pendingLoads.size(), task});
         loads[id] = std::make_pair(task, relName);
         relTasks[rel].push_back(task);
         return true;
+    }
+
+    /**
+     * Queue the loads registered by prefetch(): biggest input files first, so that the
+     * longest loads do not start last (SOUFFLE_IO_ORDER=program keeps program order).
+     */
+    void startPrefetched() {
+        if (pendingLoads.empty()) {
+            return;
+        }
+        const char* order = std::getenv("SOUFFLE_IO_ORDER");
+        if (order == nullptr || std::string(order) != "program") {
+            std::stable_sort(pendingLoads.begin(), pendingLoads.end(),
+                    [](const PendingLoad& a, const PendingLoad& b) { return a.size > b.size; });
+        }
+        for (auto& load : pendingLoads) {
+            pool->enqueue(load.task);
+        }
+        pendingLoads.clear();
     }
 
     bool isPrefetched(std::size_t id) const {
@@ -182,6 +204,7 @@ public:
 
     /** Wait for a prefetched load; on error print the usual message and exit. */
     void finishLoad(std::size_t id) {
+        startPrefetched();
         checkErrors();
         auto it = loads.find(id);
         if (it == loads.end()) {
@@ -206,6 +229,7 @@ public:
 
     /** Queue a store of relation `rel`. `fn` performs the store and may throw. */
     void submitStore(const void* rel, const Directives& d, std::function<void()> fn) {
+        startPrefetched();
         checkErrors();
         const std::string path = targetPath(d, false);
         auto prev = pathTasks.find(path);
@@ -239,6 +263,7 @@ public:
         if (!enabled()) {
             return;
         }
+        startPrefetched();
         auto it = relTasks.find(rel);
         if (it != relTasks.end()) {
             const auto t0 = Clock::now();
@@ -268,6 +293,7 @@ public:
     void waitAll() {
         const auto t0 = Clock::now();
         if (enabled()) {
+            startPrefetched();
             for (auto& task : stores) {
                 pool->wait(task);
             }
@@ -334,6 +360,20 @@ public:
 
 private:
     using Clock = std::chrono::steady_clock;
+
+    static std::size_t fileSize(const std::string& path) {
+        struct stat st;
+        if (::stat(path.c_str(), &st) != 0) {
+            return 0;
+        }
+        return static_cast<std::size_t>(st.st_size);
+    }
+
+    struct PendingLoad {
+        std::size_t size;
+        std::size_t order;
+        IOPool::TaskPtr task;
+    };
 
     static bool envFlag(const char* name) {
         const char* v = std::getenv(name);
@@ -424,6 +464,7 @@ private:
     std::vector<IOPool::TaskPtr> stores;
     std::set<std::string> storeTargets;
     std::set<std::size_t> prefetchedIds;
+    std::vector<PendingLoad> pendingLoads;
 
     std::mutex errorMutex;
     bool hasStoreError = false;
