@@ -34,6 +34,7 @@
 #pragma once
 
 #include "souffle/io/IOPool.h"
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdio>
@@ -56,7 +57,9 @@ class AsyncIO {
 public:
     using Directives = std::map<std::string, std::string>;
 
-    AsyncIO() : startTime(Clock::now()), statsEnabled(envFlag("SOUFFLE_IO_STATS")) {}
+    AsyncIO()
+            : startTime(Clock::now()), statsEnabled(envFlag("SOUFFLE_IO_STATS")),
+              statsLevel(statsEnabled ? std::atoi(std::getenv("SOUFFLE_IO_STATS")) : 0) {}
 
     AsyncIO(const AsyncIO&) = delete;
     AsyncIO& operator=(const AsyncIO&) = delete;
@@ -158,15 +161,15 @@ public:
                 !prefetchedIds.insert(id).second) {
             return false;
         }
-        auto task = pool->submit([this, fn = std::move(fn)]() {
+        auto task = pool->submit([this, fn = std::move(fn), relName]() {
             const auto t0 = Clock::now();
             try {
                 fn();
             } catch (...) {
-                noteLoad(t0);
+                noteLoad(t0, relName);
                 throw;
             }
-            noteLoad(t0);
+            noteLoad(t0, relName);
         });
         loads[id] = std::make_pair(task, relName);
         relTasks[rel].push_back(task);
@@ -346,11 +349,15 @@ private:
         counter += seconds(t0);
     }
 
-    void noteLoad(Clock::time_point t0) {
+    void noteLoad(Clock::time_point t0, const std::string& relName = "") {
         const auto now = Clock::now();
         std::lock_guard<std::mutex> lock(statsMutex);
         ++loadCount;
-        loadBusy += std::chrono::duration<double>(now - t0).count();
+        const double took = std::chrono::duration<double>(now - t0).count();
+        loadBusy += took;
+        if (!relName.empty()) {
+            loadTimes.emplace_back(took, relName);
+        }
         const double at = std::chrono::duration<double>(now - startTime).count();
         if (at > loadsDoneAt) {
             loadsDoneAt = at;
@@ -398,6 +405,15 @@ private:
                 ioJobs, loadCount, loadBusy, loadWait, loadsDoneAt, storeCount, storeBusy, storeWait,
                 finalWait, seconds(startTime));
         std::cerr << buf;
+        if (statsLevel >= 2) {
+            // the slowest loads (SOUFFLE_IO_STATS=2)
+            std::sort(loadTimes.rbegin(), loadTimes.rend());
+            for (std::size_t i = 0; i < loadTimes.size() && i < 5; ++i) {
+                std::snprintf(buf, sizeof(buf), "io-stats: load %s %.3f\n", loadTimes[i].second.c_str(),
+                        loadTimes[i].first);
+                std::cerr << buf;
+            }
+        }
     }
 
     std::unique_ptr<IOPool> pool;
@@ -415,6 +431,8 @@ private:
 
     Clock::time_point startTime;
     const bool statsEnabled;
+    const int statsLevel;
+    std::vector<std::pair<double, std::string>> loadTimes;
     std::mutex statsMutex;
     std::size_t loadCount = 0;
     std::size_t storeCount = 0;
