@@ -165,7 +165,19 @@ std::vector<std::size_t> SelingerProfileSipsMetric::getReordering(
                 return prof->getNonRecursiveJoinSize(rel, attributes, constants);
             }
         } catch (...) {
-            fatal("Error: profile used for auto-scheduling doesn't match the provided program.");
+        }
+        // No statistics for this access (e.g. a constant that never occurred in the profiled
+        // run, or a nullary relation): estimate with the relation size instead of aborting.
+        static std::size_t misses = 0;
+        if (misses++ < 10) {
+            std::cerr << "auto-schedule: no join-size statistics for " << (isRecursive ? "recursive " : "")
+                      << rel << " keys=" << attributes << " constants=" << constants
+                      << " iteration=" << iteration << "; using relation size" << std::endl;
+        }
+        try {
+            return static_cast<double>(prof->getRelationSize(QualifiedName::fromString(rel)));
+        } catch (...) {
+            return 1.0;
         }
     };
 
@@ -186,7 +198,8 @@ std::vector<std::size_t> SelingerProfileSipsMetric::getReordering(
     for (std::size_t i = 0; i < atoms.size(); ++i) {
         std::string name = atomNames[i];
         bool isRecursive = recursiveInCurrentStratum.count(i) > 0;
-        if (isRecursive) {
+        // nullary atoms have no join-size statistics (see JoinSizeAnalysis)
+        if (isRecursive && atoms[i]->getArity() > 0) {
             iterations = prof->getIterations(name);
             break;
         }

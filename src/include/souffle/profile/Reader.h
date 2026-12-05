@@ -15,6 +15,7 @@
 #include "souffle/profile/Relation.h"
 #include "souffle/profile/Rule.h"
 #include "souffle/profile/StringUtils.h"
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cstdlib>
@@ -423,7 +424,28 @@ public:
     double getNonRecursiveEstimateJoinSize(
             const std::string& rel, const std::string& attributes, const std::string& constants) {
         auto key = rel + " " + attributes + " " + constants;
-        return countNonRecursiveJoinSizeMap.at(key);
+        auto it = countNonRecursiveJoinSizeMap.find(key);
+        if (it != countNonRecursiveJoinSizeMap.end()) {
+            return it->second;
+        }
+        return countNonRecursiveJoinSizeMap.at(findBracketInsensitive(countNonRecursiveJoinSizeMap, key));
+    }
+
+    /** The profile log parser drops brackets inside symbol constants of logged keys
+     * (e.g. "java.lang.String[]"); find the stored key that matches without brackets. */
+    template <class Map>
+    static std::string findBracketInsensitive(const Map& m, const std::string& key) {
+        auto strip = [](std::string s) {
+            s.erase(std::remove_if(s.begin(), s.end(), [](char c) { return c == '[' || c == ']'; }), s.end());
+            return s;
+        };
+        const std::string k = strip(key);
+        for (const auto& entry : m) {
+            if (strip(entry.first) == k) {
+                return entry.first;
+            }
+        }
+        return key;
     }
 
     std::size_t getIterations(const std::string& rel) {
@@ -440,6 +462,9 @@ public:
     double getRecursiveEstimateJoinSize(const std::string& rel, const std::string& attributes,
             const std::string& constants, const std::string& iteration) {
         auto key = rel + " " + attributes + " " + constants;
+        if (countRecursiveJoinSizeMap.count(key) == 0) {
+            key = findBracketInsensitive(countRecursiveJoinSizeMap, key);
+        }
         auto& m = countRecursiveJoinSizeMap.at(key);
         return m.at(iteration);
     }
