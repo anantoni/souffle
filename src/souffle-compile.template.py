@@ -115,6 +115,24 @@ if conf.get('parquet_lib'):
         raise RuntimeError("Cannot find the Souffle Parquet IO library '{}'".format(conf['parquet_lib']))
     parquet_link = '"{}"'.format(found[0].resolve())
 
+# Optional replacement allocator (e.g. mimalloc), from the environment:
+#   SOUFFLE_MALLOC=/path/libmimalloc.so  -> linked first (with an rpath), so it replaces malloc
+#   SOUFFLE_MALLOC=/path/libmimalloc.a   -> linked whole-archive; SOUFFLE_MALLOC=/path/mimalloc.o also works
+# Large pages are a property of the allocator build/runtime (mimalloc: MIMALLOC_ALLOW_LARGE_OS_PAGES=1,
+# or built with -DMI_DEFAULT_ALLOW_LARGE_OS_PAGES=1). Unset or empty: nothing changes.
+malloc_link = ""
+malloc_lib = os.environ.get("SOUFFLE_MALLOC", "").strip()
+if malloc_lib:
+    mp = pathlib.Path(malloc_lib).absolute()
+    if not mp.exists():
+        raise RuntimeError("SOUFFLE_MALLOC: cannot find '{}'".format(mp))
+    if mp.suffix == ".a":
+        malloc_link = '-Wl,--whole-archive "{}" -Wl,--no-whole-archive'.format(mp)
+    elif mp.suffix == ".o":
+        malloc_link = '"{}"'.format(mp)
+    else:
+        malloc_link = '"{}" {}'.format(mp, RPATH_FMT.format(mp.resolve().parent))
+
 if args.swiglang:
     if not (souffle_include_dir and (souffle_include_dir / "swig").exists()):
         raise RuntimeError("Cannot find 'souffle/swig' include directory")
@@ -214,6 +232,7 @@ else:
     for f in args.source:
         cmd.append(str(f))
 
+    cmd.append(malloc_link)
     cmd.append(parquet_link)
     cmd.append(conf['link_options'])
     cmd.extend(list(map(lambda rpath: RPATH_FMT.format(rpath), RPATHS)))
