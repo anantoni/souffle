@@ -660,6 +660,9 @@ std::vector<MainOption> getMainOptions() {
           "Use profile auto-schedule <FILE> for auto-scheduling."},
       {"parallel-merge", nextOptChar++, "", "", false,
           "Merge new tuples into full relations with a parallel loop."},
+      {"no-partitioned-merge", nextOptChar++, "", "", false,
+          "Compiled programs: merge relations (e.g. new into full) tuple by tuple instead of "
+          "by key-range partitions."},
       {"adaptive-join", nextOptChar++, "", "", false,
           "Compile two join orders for semi-naive rule versions and pick one per iteration by relation sizes."},
       {"RamSIPS", nextOptChar++, "NAME", "", false,

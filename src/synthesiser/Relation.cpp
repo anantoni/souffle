@@ -374,6 +374,20 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     decl << "using iterator = t_ind_" << masterIndex << "::iterator;\n";
     def << "using iterator = Type::iterator;\n";
 
+    // access to the indexes for partitioned bulk inserts (souffle/datastructure/BulkInsert.h)
+    if (supportsBulkInsert()) {
+        decl << "static constexpr std::size_t BulkIndexCount = " << numIndexes << ";\n";
+        decl << "static constexpr std::size_t BulkMasterIndex = " << masterIndex << ";\n";
+        decl << "template <class F> void bulkWithIndex(std::size_t k, F&& f) {\n";
+        decl << "switch (k) {\n";
+        for (std::size_t i = 0; i < numIndexes; i++) {
+            decl << "case " << i << ": f(ind_" << i << ", t_comparator_" << i << "()); break;\n";
+        }
+        decl << "default: break;\n";
+        decl << "}\n";
+        decl << "}\n";
+    }
+
     // create a struct storing hints for each btree
     decl << "struct context {\n";
     for (std::size_t i = 0; i < numIndexes; i++) {

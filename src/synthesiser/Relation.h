@@ -68,6 +68,14 @@ public:
     /** Generate relation type struct */
     virtual void generateTypeStruct(GenDb& db) = 0;
 
+    /**
+     * Whether the generated type supports souffle::bulk (BulkInsert.h): plain set semantics
+     * and the members BulkIndexCount, BulkMasterIndex and bulkWithIndex().
+     */
+    virtual bool supportsBulkInsert() const {
+        return false;
+    }
+
     /** Factory method to generate a SynthesiserRelation */
     static Own<Relation> getSynthesiserRelation(
             const ram::Relation& ramRel, const ram::analysis::IndexCluster& indexSelection);
@@ -123,6 +131,10 @@ public:
     std::string getTypeNamespace();
     std::string getTypeName() override;
     void generateTypeStruct(GenDb& db) override;
+
+    bool supportsBulkInsert() const override {
+        return !hasAuxiliary && !hasProvenance && !hasErase && getArity() > 0;
+    }
 
 private:
     const bool hasAuxiliary;

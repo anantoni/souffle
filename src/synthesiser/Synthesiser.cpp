@@ -112,6 +112,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <tuple>
 #include <type_traits>
@@ -274,6 +275,52 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
         std::ostringstream preamble;
         bool preambleIssued = false;
 
+        /** Feature switch: on unless --no-<name>; off with profiling and provenance. */
+        bool bulkFeatureOn(const std::string& name) const {
+            const auto& cfg = glb.config();
+            return !cfg.has("no-" + name) && !cfg.has("profile") && !cfg.has("provenance");
+        }
+
+        bool bulkCapable(const ram::Relation& rel) const {
+            return Relation::getSynthesiserRelation(rel, isa->getIndexSelection(rel.getName()))
+                    ->supportsBulkInsert();
+        }
+
+        /**
+         * A query that copies every tuple of one relation into another (FOR t IN src INSERT
+         * (t.0, .., t.n) INTO dst), both of a bulk-capable type: returns (dst, src) names.
+         */
+        std::optional<std::pair<std::string, std::string>> matchMerge(const Query& query) const {
+            if (!bulkFeatureOn("partitioned-merge")) {
+                return std::nullopt;
+            }
+            const Operation* op = &query.getOperation();
+            if (typeid(*op) != typeid(Scan) && typeid(*op) != typeid(ParallelScan)) {
+                return std::nullopt;
+            }
+            const auto* scan = as<Scan>(op);
+            const auto* ins = as<Insert>(&scan->getOperation());
+            if (ins == nullptr || typeid(*ins) != typeid(Insert) || ins->getRelation() == scan->getRelation()) {
+                return std::nullopt;
+            }
+            const auto* src = synthesiser.lookup(scan->getRelation());
+            const auto* dst = synthesiser.lookup(ins->getRelation());
+            const auto values = ins->getValues();
+            if (src->getArity() != dst->getArity() || values.size() != dst->getArity()) {
+                return std::nullopt;
+            }
+            for (std::size_t i = 0; i < values.size(); i++) {
+                const auto* te = as<TupleElement>(values[i]);
+                if (te == nullptr || te->getTupleId() != scan->getTupleId() || te->getElement() != i) {
+                    return std::nullopt;
+                }
+            }
+            if (!bulkCapable(*src) || !bulkCapable(*dst)) {
+                return std::nullopt;
+            }
+            return std::make_pair(synthesiser.getRelationName(dst), synthesiser.getRelationName(src));
+        }
+
     public:
         CodeEmitter(Synthesiser& syn) : synthesiser(syn), glb(synthesiser.glb) {
             rec = [&](auto& out, const auto* value) {
@@ -433,6 +480,14 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
 
         void visit_(type_identity<Query>, const Query& query, std::ostream& out) override {
             PRINT_BEGIN_COMMENT(out);
+
+            // copy of a whole relation (e.g. new into full): partitioned bulk merge
+            if (auto merge = matchMerge(query)) {
+                synthesiser.currentClass->addInclude("\"souffle/datastructure/BulkInsert.h\"");
+                out << "souffle::bulk::merge(*" << merge->first << ", *" << merge->second << ");\n";
+                PRINT_END_COMMENT(out);
+                return;
+            }
 
             // split terms of conditions of outer filter operation
             // into terms that require a context and terms that
