@@ -203,3 +203,18 @@ of all output files for the big runs).
 
 antlr (DaCapo 2006), 3 runs each, compute: context-insensitive 39.0 (io1),
 42.1 (io16 arrival), 37.8 (io16 sorted); 1-object-sensitive 67.1, 71.3, 64.6.
+
+alfresco (webapps, context-insensitive, `--open-programs jackee`, with
+`--choice-bound`: without it the analysis did not finish, over 50 min and
+240 GB at `-j8`), 1 run each, cores 96-127:
+
+| format | io-jobs 1: total / load / write / compute | io 8 arrival ids | io 16 arrival ids | io 8 sorted ids | io 16 sorted ids |
+|---|---|---|---|---|---|
+| CSV | 1049 / 78.7 / 13.3 / 957 | 1051 / 21.2 / 0 / 1030 | 1060 / 13.9 / 0 / 1046 | 911 / 53.2 / 0 / 858 | 893 / 29.8 / 0 / 864 |
+| Parquet snappy | 990 / 70.0 / 15.2 / 904 | | | 908 / 49.6 / 0.1 / 858 | 890 / 28.8 / 0.2 / 861 |
+
+Sorted interning collects 42.4M symbols in 23-42 s here (collect, sort,
+insert) and repays it several times in evaluation. With `--choice-bound` the
+outputs depend on symbol ids (which tuple a choice keeps), so they are not
+expected to equal across io-jobs settings and were not used as a correctness
+check (18 of 40 CSV outputs differed between io-jobs 1 and 8/16, arrival ids).
