@@ -85,6 +85,23 @@ Two changes make concurrent interning scale (they also speed up one thread):
 `SOUFFLE_SYMBOL_RESERVE=N` presizes the table for N symbols before parallel
 loading (optional; it removes the remaining table growth).
 
+## Symbol ids: sorted interning
+
+Symbol ids affect evaluation speed: relations are B-trees ordered by id, so
+ids that keep related symbols close make evaluation faster. With one IO
+thread, ids follow load order. When several threads intern at once, ids
+follow thread timing, and evaluation got 4-10% slower (measured below).
+
+So with io-jobs > 1, Soufflé first reads all queued inputs once, only
+collecting their symbols, sorts them (byte order, `LC_ALL=C`; parallel sample
+sort) and gives them consecutive ids in that order, in parallel, each at its
+sorted position. The loads that follow only look symbols up. Ids are then
+deterministic (the same in every run, whatever the thread timing) and sorted,
+which made evaluation faster than with one IO thread. The extra pass costs
+2.5-6 s of loading on these benchmarks and was repaid in every case.
+`SOUFFLE_IO_INTERN=arrival` turns it off (ids in arrival order). Inputs with
+record or ADT columns turn it off for the run.
+
 ## Results and errors
 
 Relations hold the same tuples as with one IO thread. Symbol ids may differ
@@ -160,3 +177,27 @@ the shared symbol table itself (hash lookups that miss the cache).
 Presizing it (`SOUFFLE_SYMBOL_RESERVE=16000000`, antlr CSV) lowers the wait
 from 2.45 / 2.27 s to 1.93 / 2.06 s. The three changes are kept: they do
 not cost time, and they help when one input dominates.
+
+### Evaluation time and symbol order (Doop, `-j8`, io-jobs 16)
+
+Pinned to cores 32-63, `OMP_WAIT_POLICY=passive`, `--stats none`, CSV facts.
+compute = total - load wait - write wait. Medians of 3 runs where marked (3),
+else 1 run. gen = facts as Doop wrote them; sortedfacts = every facts file
+`LC_ALL=C sort`ed; sortedintern = generated facts with sorted interning (now
+the default for io-jobs > 1; the gen-io16 runs used arrival order).
+Every io-jobs 16 output equals the io-jobs 1 output (row sets; fingerprints
+of all output files for the big runs).
+
+| app, analysis | gen io1: total / compute | sortedfacts io1 | gen io16 (arrival ids) | sortedfacts io16 (arrival ids) | sortedintern io16 |
+|---|---|---|---|---|---|
+| eclipse CI | 137.7 / 107.1 (3) | 135.8 / 106.1 (3) | 118.7 / 115.2 | 113.2 / 110.0 (3) | 111.7 / 104.4 (3) |
+| eclipse 1obj | 670.8 / 546.2 | 669.5 / 544.0 | 588.6 / 571.5 | 569.3 / 552.5 | 561.0 / 538.6 |
+| fop CI | 94.2 / 70.0 (3) | 90.8 / 68.0 (3) | 78.1 / 74.4 | 73.8 / 70.3 (3) | 74.0 / 65.7 (3) |
+| fop 1obj | 318.7 / 267.9 (3) | 317.5 / 268.5 (3) | 285.4 / 281.5 | 277.1 / 273.6 (3) | 273.8 / 264.6 (3) |
+| batik CI | 59.9 / 41.7 (3) | 59.2 / 42.0 (3) | 48.3 / 45.4 | 46.0 / 43.3 (3) | 45.6 / 40.0 (3) |
+| batik 1obj | 112.3 / 83.4 (3) | 112.3 / 83.5 (3) | 93.7 / 90.5 | 89.1 / 86.1 (3) | 88.0 / 82.0 (3) |
+| spring CI | 201.1 / 163.0 (3) | 197.1 / 160.9 (3) | 178.5 / 173.6 | 170.5 / 165.7 (3) | 163.8 / 152.7 (3) |
+| spring 1obj | 410.1 / 332.9 | 401.9 / 328.4 | 354.9 / 349.9 | 341.6 / 336.7 | 332.9 / 321.7 |
+
+antlr (DaCapo 2006), 3 runs each, compute: context-insensitive 39.0 (io1),
+42.1 (io16 arrival), 37.8 (io16 sorted); 1-object-sensitive 67.1, 71.3, 64.6.

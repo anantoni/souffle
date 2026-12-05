@@ -38,6 +38,7 @@
 #include "souffle/datastructure/SymbolTableImpl.h"
 #include "souffle/io/IOPool.h"
 #include "souffle/io/IOSystem.h"
+#include "souffle/utility/json11.h"
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
@@ -460,13 +461,20 @@ private:
         }
     }
 
+    /**
+     * Sorted interning is the default with io-jobs > 1: interning from several threads makes
+     * ids follow thread timing, which slowed evaluation by 4-10% (measured on Doop);
+     * sorted ids made it faster than with one IO thread. SOUFFLE_IO_INTERN=arrival keeps
+     * ids in arrival order.
+     */
     static bool sortedInterning() {
         const char* v = std::getenv("SOUFFLE_IO_INTERN");
-        return v != nullptr && std::string(v) == "sorted";
+        return v == nullptr || std::string(v) != "arrival";
     }
 
     /**
-     * SOUFFLE_IO_INTERN=sorted: read all queued inputs once, only collecting their symbols;
+     * Sorted interning (default; SOUFFLE_IO_INTERN=arrival turns it off): read all queued
+     * inputs once, only collecting their symbols;
      * sort the symbols (byte order, parallel sample sort) and intern them with consecutive
      * ids in that order (in parallel, each at its sorted position). The loads that follow then only look
      * symbols up, so ids do not depend on thread timing and follow sorted order.
@@ -474,11 +482,18 @@ private:
      */
     void preinternSorted(SymbolTableImpl& symbols, RecordTable& records) {
         for (auto& load : pendingLoads) {
+            // only the attributes of the loaded relation matter (the type info lists all records)
             auto it = load.directives.find("types");
-            if (it != load.directives.end() &&
-                    (it->second.find("\"r:") != std::string::npos ||
-                            it->second.find("\"+:") != std::string::npos)) {
-                return;
+            if (it == load.directives.end()) {
+                continue;
+            }
+            std::string error;
+            const auto types = json11::Json::parse(it->second, error);
+            for (const auto& type : types["relation"]["types"].array_items()) {
+                const std::string& t = type.string_value();
+                if (!t.empty() && (t[0] == 'r' || t[0] == '+')) {
+                    return;
+                }
             }
         }
         const auto t0 = Clock::now();
