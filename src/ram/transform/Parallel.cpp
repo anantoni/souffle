@@ -48,7 +48,7 @@ bool ParallelTransformer::parallelizeOperations(Program& program) {
             if (const Scan* scan = as<Scan>(node)) {
                 const Relation& rel = relAnalysis->lookup(scan->getRelation());
                 if (scan->getTupleId() == 0 && rel.getArity() > 0) {
-                    if (!isA<Insert>(&scan->getOperation())) {
+                    if (!isA<Insert>(&scan->getOperation()) || parallelMerge) {
                         changed = true;
                         return mk<ParallelScan>(scan->getRelation(), scan->getTupleId(),
                                 clone(scan->getOperation()), scan->getProfileText());

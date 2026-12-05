@@ -655,6 +655,13 @@ std::vector<MainOption> getMainOptions() {
       {"", 0, "", "", false, ""},
       {"auto-schedule", 'a', "FILE", "", false,
           "Use profile auto-schedule <FILE> for auto-scheduling."},
+      {"parallel-merge", nextOptChar++, "", "", false,
+          "Merge new tuples into full relations with a parallel loop."},
+      {"adaptive-join", nextOptChar++, "", "", false,
+          "Compile two join orders for semi-naive rule versions and pick one per iteration by relation sizes."},
+      {"RamSIPS", nextOptChar++, "NAME", "", false,
+          "Join-order heuristic (SIPS): all-bound (default), delta-max-bound, max-bound, max-ratio, "
+          "least-free, least-free-vars, input, naive, strict."},
       {"compile", 'c', "", "", false,
           "Generate C++ source code, compile to a binary executable, then run this "
           "executable."},

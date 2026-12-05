@@ -48,6 +48,11 @@ SipsMetric::SipsMetric(const TranslationUnit& tu) : program(tu.getProgram()) {
 
 std::vector<std::size_t> StaticSipsMetric::getReordering(
         const Clause* clause, const std::vector<std::string>& atomNames) const {
+    return getReorderingWithFirst(clause, atomNames, std::numeric_limits<std::size_t>::max());
+}
+
+std::vector<std::size_t> StaticSipsMetric::getReorderingWithFirst(
+        const Clause* clause, const std::vector<std::string>& atomNames, std::size_t first) const {
     std::size_t relStratum = sccGraph->getSCC(program.getRelation(*clause));
     auto sccRelations = sccGraph->getInternalRelations(relStratum);
 
@@ -61,10 +66,15 @@ std::vector<std::size_t> StaticSipsMetric::getReordering(
     std::size_t numAdded = 0;
     while (numAdded < atoms.size()) {
         // grab the index of the next atom, based on the SIPS function
-        const auto& costs = evaluateCosts(atoms, bindingStore, atomNames);
-        assert(atoms.size() == costs.size() && "each atom should have exactly one cost");
-        std::size_t minIdx = static_cast<std::size_t>(
-                std::distance(costs.begin(), std::min_element(costs.begin(), costs.end())));
+        std::size_t minIdx;
+        if (numAdded == 0 && first < atoms.size()) {
+            minIdx = first;
+        } else {
+            const auto& costs = evaluateCosts(atoms, bindingStore, atomNames);
+            assert(atoms.size() == costs.size() && "each atom should have exactly one cost");
+            minIdx = static_cast<std::size_t>(
+                    std::distance(costs.begin(), std::min_element(costs.begin(), costs.end())));
+        }
         const auto* nextAtom = atoms[minIdx];
         assert(nextAtom != nullptr && "nullptr atoms should have maximal cost");
 
