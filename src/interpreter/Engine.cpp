@@ -1689,7 +1689,7 @@ RamDomain Engine::evalParallelScan(
 
     auto pStream = rel.partitionScan(numOfThreads * 20);
 
-    PARALLEL_START
+    PARALLEL_START_IF(souffle::parallelWorthIt(pStream))
         Context newCtxt(ctxt);
         auto viewInfo = viewContext->getViewInfoForNested();
         for (const auto& info : viewInfo) {
@@ -1698,10 +1698,10 @@ RamDomain Engine::evalParallelScan(
 #if defined _OPENMP && _OPENMP < 200805
         auto count = std::distance(pStream.begin(), pStream.end());
         auto b = pStream.begin();
-        pfor(int i = 0; i < count; i++) {
+        pfor_nowait(int i = 0; i < count; i++) {
             auto it = b + i;
 #else
-        pfor(auto it = pStream.begin(); it < pStream.end(); it++) {
+        pfor_nowait(auto it = pStream.begin(); it < pStream.end(); it++) {
 #endif
             for (const auto& tuple : *it) {
                 newCtxt[cur.getTupleId()] = tuple.data();
@@ -1863,7 +1863,7 @@ RamDomain Engine::evalParallelIndexScan(
 
     std::size_t indexPos = shadow.getViewId();
     auto pStream = rel.partitionRange(indexPos, low, high, numOfThreads * 20);
-    PARALLEL_START
+    PARALLEL_START_IF(souffle::parallelWorthIt(pStream))
         Context newCtxt(ctxt);
         auto viewInfo = viewContext->getViewInfoForNested();
         for (const auto& info : viewInfo) {
@@ -1872,10 +1872,10 @@ RamDomain Engine::evalParallelIndexScan(
 #if defined _OPENMP && _OPENMP < 200805
         auto count = std::distance(pStream.begin(), pStream.end());
         auto b = pStream.begin();
-        pfor(int i = 0; i < count; i++) {
+        pfor_nowait(int i = 0; i < count; i++) {
             auto it = b + i;
 #else
-        pfor(auto it = pStream.begin(); it < pStream.end(); it++) {
+        pfor_nowait(auto it = pStream.begin(); it < pStream.end(); it++) {
 #endif
             for (const auto& tuple : *it) {
                 newCtxt[cur.getTupleId()] = tuple.data();
@@ -1909,7 +1909,7 @@ RamDomain Engine::evalParallelIfExists(
 
     auto pStream = rel.partitionScan(numOfThreads * 20);
     auto viewInfo = viewContext->getViewInfoForNested();
-    PARALLEL_START
+    PARALLEL_START_IF(souffle::parallelWorthIt(pStream))
         Context newCtxt(ctxt);
         for (const auto& info : viewInfo) {
             newCtxt.createView(*getRelationHandle(info[0]), info[1], info[2]);
@@ -1917,10 +1917,10 @@ RamDomain Engine::evalParallelIfExists(
 #if defined _OPENMP && _OPENMP < 200805
         auto count = std::distance(pStream.begin(), pStream.end());
         auto b = pStream.begin();
-        pfor(int i = 0; i < count; i++) {
+        pfor_nowait(int i = 0; i < count; i++) {
             auto it = b + i;
 #else
-        pfor(auto it = pStream.begin(); it < pStream.end(); it++) {
+        pfor_nowait(auto it = pStream.begin(); it < pStream.end(); it++) {
 #endif
             for (const auto& tuple : *it) {
                 newCtxt[cur.getTupleId()] = tuple.data();
@@ -1973,7 +1973,7 @@ RamDomain Engine::evalParallelIndexIfExists(const Rel& rel, const ram::ParallelI
     std::size_t indexPos = shadow.getViewId();
     auto pStream = rel.partitionRange(indexPos, low, high, numOfThreads * 20);
 
-    PARALLEL_START
+    PARALLEL_START_IF(souffle::parallelWorthIt(pStream))
         Context newCtxt(ctxt);
         for (const auto& info : viewInfo) {
             newCtxt.createView(*getRelationHandle(info[0]), info[1], info[2]);
@@ -1981,10 +1981,10 @@ RamDomain Engine::evalParallelIndexIfExists(const Rel& rel, const ram::ParallelI
 #if defined _OPENMP && _OPENMP < 200805
         auto count = std::distance(pStream.begin(), pStream.end());
         auto b = pStream.begin();
-        pfor(int i = 0; i < count; i++) {
+        pfor_nowait(int i = 0; i < count; i++) {
             auto it = b + i;
 #else
-        pfor(auto it = pStream.begin(); it < pStream.end(); it++) {
+        pfor_nowait(auto it = pStream.begin(); it < pStream.end(); it++) {
 #endif
             for (const auto& tuple : *it) {
                 newCtxt[cur.getTupleId()] = tuple.data();

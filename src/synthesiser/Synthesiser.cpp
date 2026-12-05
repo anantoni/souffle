@@ -730,16 +730,16 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             PRINT_BEGIN_COMMENT(out);
 
             out << "auto part = " << relName << "->partition();\n";
-            out << "PARALLEL_START_IF(part.size() >= souffle::parallelMinChunks())\n";
+            out << "PARALLEL_START_IF(souffle::parallelWorthIt(part))\n";
             out << preamble.str();
             out << R"cpp(
                    #if defined _OPENMP && _OPENMP < 200805
                            auto count = std::distance(part.begin(), part.end());
                            auto base = part.begin();
-                           pfor(int index  = 0; index < count; index++) {
+                           pfor_nowait(int index  = 0; index < count; index++) {
                                auto it = base + index;
                    #else
-                           pfor(auto it = part.begin(); it < part.end(); it++) {
+                           pfor_nowait(auto it = part.begin(); it < part.end(); it++) {
                    #endif
                    )cpp";
             out << "try{\n";
@@ -814,16 +814,16 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             PRINT_BEGIN_COMMENT(out);
 
             out << "auto part = " << relName << "->partition();\n";
-            out << "PARALLEL_START_IF(part.size() >= souffle::parallelMinChunks())\n";
+            out << "PARALLEL_START_IF(souffle::parallelWorthIt(part))\n";
             out << preamble.str();
             out << R"cpp(
                    #if defined _OPENMP && _OPENMP < 200805
                            auto count = std::distance(part.begin(), part.end());
                            auto base = part.begin();
-                           pfor(int index  = 0; index < count; index++) {
+                           pfor_nowait(int index  = 0; index < count; index++) {
                                auto it = base + index;
                    #else
-                           pfor(auto it = part.begin(); it < part.end(); it++) {
+                           pfor_nowait(auto it = part.begin(); it < part.end(); it++) {
                    #endif
                    )cpp";
             out << "try{\n";
@@ -1014,16 +1014,16 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 << "lowerUpperRange_" << keys << "(" << rangeBounds.first.str() << ","
                 << rangeBounds.second.str() << ");\n";
             out << "auto part = range.partition();\n";
-            out << "PARALLEL_START_IF(part.size() >= souffle::parallelMinChunks())\n";
+            out << "PARALLEL_START_IF(souffle::parallelWorthIt(part))\n";
             out << preamble.str();
             out << R"cpp(
                    #if defined _OPENMP && _OPENMP < 200805
                            auto count = std::distance(part.begin(), part.end());
                            auto base = part.begin();
-                           pfor(int index  = 0; index < count; index++) {
+                           pfor_nowait(int index  = 0; index < count; index++) {
                                auto it = base + index;
                    #else
-                           pfor(auto it = part.begin(); it < part.end(); it++) {
+                           pfor_nowait(auto it = part.begin(); it < part.end(); it++) {
                    #endif
                    )cpp";
             out << "try{\n";
@@ -1094,16 +1094,16 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 << "lowerUpperRange_" << keys << "(" << rangeBounds.first.str() << ","
                 << rangeBounds.second.str() << ");\n";
             out << "auto part = range.partition();\n";
-            out << "PARALLEL_START_IF(part.size() >= souffle::parallelMinChunks())\n";
+            out << "PARALLEL_START_IF(souffle::parallelWorthIt(part))\n";
             out << preamble.str();
             out << R"cpp(
                    #if defined _OPENMP && _OPENMP < 200805
                            auto count = std::distance(part.begin(), part.end());
                            auto base = part.begin();
-                           pfor(int index  = 0; index < count; index++) {
+                           pfor_nowait(int index  = 0; index < count; index++) {
                                auto it = base + index;
                    #else
-                           pfor(auto it = part.begin(); it < part.end(); it++) {
+                           pfor_nowait(auto it = part.begin(); it < part.end(); it++) {
                    #endif
                    )cpp";
             out << "try{";
@@ -1619,7 +1619,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
 
             // create a partitioning of the relation to iterate over simeltaneously
             out << "auto part = " << relName << "->partition();\n";
-            out << "PARALLEL_START_IF(part.size() >= souffle::parallelMinChunks())\n";
+            out << "PARALLEL_START_IF(souffle::parallelWorthIt(part))\n";
             out << preamble.str();
 
             // old OpenMP versions cannot loop on iterators

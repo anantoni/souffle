@@ -63,6 +63,7 @@ constexpr std::size_t hardware_destructive_interference_size = 2 * sizeof(max_al
 
 // support for parallel loops
 #define pfor __pragma(omp for schedule(dynamic)) for
+#define pfor_nowait __pragma(omp for schedule(dynamic) nowait) for
 #else
 // support for a parallel region
 #define PARALLEL_START _Pragma("omp parallel") {
@@ -73,6 +74,9 @@ constexpr std::size_t hardware_destructive_interference_size = 2 * sizeof(max_al
 
 // support for parallel loops
 #define pfor _Pragma("omp for schedule(dynamic)") for
+// a parallel loop that is the last statement of its parallel region: the barrier at the end of
+// the region already waits for every thread, so the loop's own barrier is dropped
+#define pfor_nowait _Pragma("omp for schedule(dynamic) nowait") for
 #endif
 
 // spawn and sync are processed sequentially (overhead to expensive)
@@ -104,6 +108,7 @@ constexpr std::size_t hardware_destructive_interference_size = 2 * sizeof(max_al
 
 // support for parallel loops => simple sequential loop
 #define pfor for
+#define pfor_nowait for
 
 // spawn and sync not supported
 #define task_spawn
@@ -139,6 +144,9 @@ constexpr std::size_t hardware_destructive_interference_size = 2 * sizeof(max_al
 #endif
 
 #include <cstdlib>
+#ifndef SOUFFLE_PAR_MIN_TUPLES_DEFAULT
+#define SOUFFLE_PAR_MIN_TUPLES_DEFAULT 1
+#endif
 namespace souffle {
 /** Minimum number of partition chunks for a parallel loop to fork threads (env SOUFFLE_PAR_MIN_CHUNKS, default 0). */
 inline std::size_t parallelMinChunks() {
@@ -147,6 +155,44 @@ inline std::size_t parallelMinChunks() {
         return e ? static_cast<std::size_t>(std::strtoull(e, nullptr, 10)) : std::size_t(0);
     }();
     return v;
+}
+
+/**
+ * Minimum number of tuples for a parallel loop to fork threads (env SOUFFLE_PAR_MIN_TUPLES).
+ * Forking a team and joining it costs tens of microseconds, more than a loop over a handful
+ * of outer tuples usually does.
+ */
+inline std::size_t parallelMinTuples() {
+    static const std::size_t v = [] {
+        const char* e = std::getenv("SOUFFLE_PAR_MIN_TUPLES");
+        return e ? static_cast<std::size_t>(std::strtoull(e, nullptr, 10)) : std::size_t(SOUFFLE_PAR_MIN_TUPLES_DEFAULT);
+    }();
+    return v;
+}
+
+/**
+ * Whether a parallel loop over the given partition (a list of tuple ranges) is worth forking:
+ * at least parallelMinChunks() chunks and parallelMinTuples() tuples. Tuples are counted only up
+ * to the threshold, so the check stays cheap for large relations.
+ */
+template <class Partition>
+inline bool parallelWorthIt(const Partition& part) {
+    if (part.empty() || part.size() < parallelMinChunks()) {
+        return false;
+    }
+    const std::size_t minTuples = parallelMinTuples();
+    if (part.size() >= minTuples) {
+        return true;  // every chunk holds at least one tuple
+    }
+    std::size_t n = 0;
+    for (const auto& chunk : part) {
+        for (auto it = chunk.begin(); it != chunk.end(); ++it) {
+            if (++n >= minTuples) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 }  // namespace souffle
 
