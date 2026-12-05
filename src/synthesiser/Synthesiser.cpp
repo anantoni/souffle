@@ -34,6 +34,7 @@
 #include "ram/DebugInfo.h"
 #include "ram/EmptinessCheck.h"
 #include "ram/Erase.h"
+#include "ram/GuardedInsert.h"
 #include "ram/ExistenceCheck.h"
 #include "ram/Exit.h"
 #include "ram/Expression.h"
@@ -78,6 +79,8 @@
 #include "ram/Statement.h"
 #include "ram/SubroutineArgument.h"
 #include "ram/SubroutineReturn.h"
+#include "ram/BinRelationStatement.h"
+#include "ram/RelationStatement.h"
 #include "ram/Swap.h"
 #include "ram/TranslationUnit.h"
 #include "ram/True.h"
@@ -113,6 +116,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <tuple>
 #include <type_traits>
@@ -275,6 +279,11 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
         std::ostringstream preamble;
         bool preambleIssued = false;
 
+        // Per-thread insert buffers (souffle/datastructure/BulkInsert.h), decided per loop:
+        // the inserts that push into a buffer, and the buffers to flush before each loop exit.
+        std::map<const Insert*, std::string> bufferedInserts;
+        std::map<const Exit*, std::vector<std::pair<std::string, std::string>>> flushBeforeExit;
+
         /** Feature switch: on unless --no-<name>; off with profiling and provenance. */
         bool bulkFeatureOn(const std::string& name) const {
             const auto& cfg = glb.config();
@@ -284,6 +293,107 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
         bool bulkCapable(const ram::Relation& rel) const {
             return Relation::getSynthesiserRelation(rel, isa->getIndexSelection(rel.getName()))
                     ->supportsBulkInsert();
+        }
+
+        /**
+         * Relations referenced by node other than as the target of a plain Insert (reads),
+         * and the targets of plain Inserts. Sets nested to true if node contains a loop,
+         * an exit or a call.
+         */
+        static void collectRelationUses(
+                const Node& node, std::set<std::string>& reads, std::set<std::string>& inserts, bool& nested) {
+            visit(node, [&](const Node& n) {
+                if (const auto* ins = as<Insert>(n)) {
+                    if (isA<GuardedInsert>(ins)) {
+                        reads.insert(ins->getRelation());
+                    } else {
+                        inserts.insert(ins->getRelation());
+                    }
+                } else if (const auto* op = as<RelationOperation>(n)) {
+                    reads.insert(op->getRelation());
+                } else if (const auto* er = as<Erase>(n)) {
+                    reads.insert(er->getRelation());
+                } else if (const auto* ex = as<AbstractExistenceCheck>(n)) {
+                    reads.insert(ex->getRelation());
+                } else if (const auto* em = as<EmptinessCheck>(n)) {
+                    reads.insert(em->getRelation());
+                } else if (const auto* sz = as<RelationSize>(n)) {
+                    reads.insert(sz->getRelation());
+                } else if (const auto* rs = as<RelationStatement>(n)) {
+                    reads.insert(rs->getRelation());
+                } else if (const auto* bs = as<BinRelationStatement>(n)) {
+                    reads.insert(bs->getFirstRelation());
+                    reads.insert(bs->getSecondRelation());
+                } else if (isA<Loop>(n) || isA<Exit>(n) || isA<Call>(n)) {
+                    nested = true;
+                }
+            });
+        }
+
+        static void flattenSequence(const Statement& stmt, std::vector<const Statement*>& out) {
+            if (const auto* seq = as<Sequence>(stmt)) {
+                for (const auto* cur : seq->getStatements()) {
+                    flattenSequence(*cur, out);
+                }
+            } else {
+                out.push_back(&stmt);
+            }
+        }
+
+        /**
+         * Choose the relations of a loop whose rule inserts go to per-thread buffers: temporary
+         * relations (new) with a bulk-capable type that the statements before the first exit of
+         * the loop body only insert into (plain Insert), never read. Their buffers are flushed
+         * right before that exit, so every later read sees all tuples.
+         * Returns (relation name, buffer name, arity) of each chosen relation.
+         */
+        std::vector<std::tuple<std::string, std::string, std::size_t>> planInsertBuffers(const Loop& loop) {
+            std::vector<std::tuple<std::string, std::string, std::size_t>> chosen;
+            if (!bulkFeatureOn("insert-buffers")) {
+                return chosen;
+            }
+            std::vector<const Statement*> body;
+            flattenSequence(loop.getBody(), body);
+            std::size_t exitPos = 0;
+            while (exitPos < body.size() && !isA<Exit>(body[exitPos])) {
+                exitPos++;
+            }
+            if (exitPos == body.size()) {
+                return chosen;
+            }
+            std::set<std::string> reads;
+            std::set<std::string> inserts;
+            bool nested = false;
+            for (std::size_t i = 0; i < exitPos; i++) {
+                collectRelationUses(*body[i], reads, inserts, nested);
+            }
+            if (nested) {
+                return chosen;
+            }
+            std::set<std::string> buffered;
+            for (const auto& name : inserts) {
+                const auto* rel = synthesiser.lookup(name);
+                if (contains(reads, name) || !rel->isTemp() || !bulkCapable(*rel)) {
+                    continue;
+                }
+                buffered.insert(name);
+                chosen.emplace_back(name, "buf_" + synthesiser.getRelationName(rel), rel->getArity());
+            }
+            if (chosen.empty()) {
+                return chosen;
+            }
+            for (std::size_t i = 0; i < exitPos; i++) {
+                visit(*body[i], [&](const Insert& ins) {
+                    if (!isA<GuardedInsert>(&ins) && contains(buffered, ins.getRelation())) {
+                        bufferedInserts[&ins] = "buf_" + synthesiser.getRelationName(synthesiser.lookup(ins.getRelation()));
+                    }
+                });
+            }
+            auto& flushes = flushBeforeExit[as<Exit>(body[exitPos])];
+            for (const auto& [name, buf, arity] : chosen) {
+                flushes.emplace_back(synthesiser.getRelationName(synthesiser.lookup(name)), buf);
+            }
+            return chosen;
         }
 
         /**
@@ -648,12 +758,23 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
 
         void visit_(type_identity<Loop>, const Loop& loop, std::ostream& out) override {
             PRINT_BEGIN_COMMENT(out);
+            const auto buffers = planInsertBuffers(loop);
+            if (!buffers.empty()) {
+                synthesiser.currentClass->addInclude("\"souffle/datastructure/BulkInsert.h\"");
+                out << "{\n";
+                for (const auto& [name, buf, arity] : buffers) {
+                    out << "souffle::bulk::InsertBuffer<Tuple<RamDomain," << arity << ">> " << buf << ";\n";
+                }
+            }
             out << "iter = 0;\n";
             out << "for(;;) {\n";
             dispatch(loop.getBody(), out);
             out << "iter++;\n";
             out << "}\n";
             out << "iter = 0;\n";
+            if (!buffers.empty()) {
+                out << "}\n";
+            }
             PRINT_END_COMMENT(out);
         }
 
@@ -690,6 +811,11 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
 
         void visit_(type_identity<Exit>, const Exit& exit, std::ostream& out) override {
             PRINT_BEGIN_COMMENT(out);
+            if (auto it = flushBeforeExit.find(&exit); it != flushBeforeExit.end()) {
+                for (const auto& [relName, buf] : it->second) {
+                    out << "souffle::bulk::flush(*" << relName << ", " << buf << ");\n";
+                }
+            }
             out << "if(";
             dispatch(exit.getCondition(), out);
             out << ") break;\n";
@@ -1863,9 +1989,13 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             out << "Tuple<RamDomain," << arity << "> tuple{{" << join(insert.getValues(), ",", rec)
                 << "}};\n";
 
-            // insert tuple
-            out << relName << "->"
-                << "insert(tuple," << ctxName << ");\n";
+            // insert tuple (into this thread's insert buffer if the loop buffers the relation)
+            if (auto it = bufferedInserts.find(&insert); it != bufferedInserts.end()) {
+                out << it->second << ".push(tuple);\n";
+            } else {
+                out << relName << "->"
+                    << "insert(tuple," << ctxName << ");\n";
+            }
 
             PRINT_END_COMMENT(out);
         }

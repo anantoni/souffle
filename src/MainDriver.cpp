@@ -663,6 +663,9 @@ std::vector<MainOption> getMainOptions() {
       {"no-partitioned-merge", nextOptChar++, "", "", false,
           "Compiled programs: merge relations (e.g. new into full) tuple by tuple instead of "
           "by key-range partitions."},
+      {"no-insert-buffers", nextOptChar++, "", "", false,
+          "Compiled programs: rules insert new tuples directly into the shared B-trees instead of "
+          "per-thread buffers."},
       {"adaptive-join", nextOptChar++, "", "", false,
           "Compile two join orders for semi-naive rule versions and pick one per iteration by relation sizes."},
       {"RamSIPS", nextOptChar++, "NAME", "", false,
