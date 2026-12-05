@@ -59,9 +59,11 @@ public:
 protected:
     bool transform(TranslationUnit& translationUnit) override {
         relAnalysis = &translationUnit.getAnalysis<analysis::RelationAnalysis>();
+        parallelMerge = translationUnit.global().config().has("parallel-merge");
         return parallelizeOperations(translationUnit.getProgram());
     }
     analysis::RelationAnalysis* relAnalysis{nullptr};
+    bool parallelMerge{false};
 };
 
 }  // namespace souffle::ram::transform

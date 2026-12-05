@@ -19,6 +19,7 @@
 #include "ast2ram/ClauseTranslator.h"
 #include "souffle/RamTypes.h"
 #include "souffle/utility/ContainerUtil.h"
+#include <optional>
 #include <map>
 #include <vector>
 
@@ -84,6 +85,12 @@ protected:
     virtual Own<ram::Condition> createCondition(const ast::Clause& clause) const;
 
     std::vector<ast::Atom*> getAtomOrdering(const ast::Clause& clause) const;
+    std::vector<std::size_t> getAtomOrderIndices(const ast::Clause& clause) const;
+
+    /** Adaptive join order (--adaptive-join): order forced on this translator, and an extra guard */
+    std::optional<std::vector<std::size_t>> orderOverride;
+    Own<ram::Condition> extraEntryCondition;
+    Own<ram::Statement> tryAdaptiveJoin(const ast::Clause& clause);
 
     /** Indexing */
     void indexClause(const ast::Clause& clause);

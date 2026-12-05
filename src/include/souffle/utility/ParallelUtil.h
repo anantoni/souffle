@@ -58,6 +58,7 @@ constexpr std::size_t hardware_destructive_interference_size = 2 * sizeof(max_al
 #ifdef _MSC_VER
 // support for a parallel region
 #define PARALLEL_START __pragma(omp parallel) {
+#define PARALLEL_START_IF(cond) __pragma(omp parallel if (cond)) {
 #define PARALLEL_END }
 
 // support for parallel loops
@@ -65,6 +66,9 @@ constexpr std::size_t hardware_destructive_interference_size = 2 * sizeof(max_al
 #else
 // support for a parallel region
 #define PARALLEL_START _Pragma("omp parallel") {
+#define SOUFFLE_PRAGMA_(x) _Pragma(#x)
+// parallel region that runs on one thread when the loop has too few chunks to be worth forking
+#define PARALLEL_START_IF(cond) SOUFFLE_PRAGMA_(omp parallel if (cond)) {
 #define PARALLEL_END }
 
 // support for parallel loops
@@ -95,6 +99,7 @@ constexpr std::size_t hardware_destructive_interference_size = 2 * sizeof(max_al
 
 // support for a parallel region => sequential execution
 #define PARALLEL_START {
+#define PARALLEL_START_IF(cond) {
 #define PARALLEL_END }
 
 // support for parallel loops => simple sequential loop
@@ -132,6 +137,18 @@ constexpr std::size_t hardware_destructive_interference_size = 2 * sizeof(max_al
 #else
 #define MAX_THREADS (1)
 #endif
+
+#include <cstdlib>
+namespace souffle {
+/** Minimum number of partition chunks for a parallel loop to fork threads (env SOUFFLE_PAR_MIN_CHUNKS, default 0). */
+inline std::size_t parallelMinChunks() {
+    static const std::size_t v = [] {
+        const char* e = std::getenv("SOUFFLE_PAR_MIN_CHUNKS");
+        return e ? static_cast<std::size_t>(std::strtoull(e, nullptr, 10)) : std::size_t(0);
+    }();
+    return v;
+}
+}  // namespace souffle
 
 namespace souffle {
 

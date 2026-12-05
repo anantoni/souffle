@@ -40,6 +40,21 @@
 
 namespace souffle {
 
+/** |a| < |b|, at cost O(min(|a|, |b|)) iterator steps (relation size() may walk the whole B-tree). */
+template <class A, class B>
+inline bool sizeLessThan(const A& a, const B& b) {
+    auto ia = a.begin();
+    auto ea = a.end();
+    auto ib = b.begin();
+    auto eb = b.end();
+    while (true) {
+        if (ib == eb) return false;
+        if (ia == ea) return true;
+        ++ia;
+        ++ib;
+    }
+}
+
 extern "C" {
 inline souffle::SouffleProgram* getInstance(const char* p) {
     return souffle::ProgramFactory::newInstance(p);

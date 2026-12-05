@@ -88,6 +88,10 @@ analysis::StratumJoinSizeEstimates JoinSizeAnalysis::computeRuleVersionStatement
     SipGraph sipGraph(&clause, astConstantTranslator);
 
     for (Atom* atom : atoms) {
+        // nullary relations have no index to scan; estimating them produces non-compiling C++
+        if (atom->getArity() == 0) {
+            continue;
+        }
         auto constantMap = sipGraph.getConstantsMap(atom);
         auto unnamedVariables = sipGraph.getUnnamedIndices(atom);
         for (auto joinColumns : sipGraph.getPossibleBoundIndices(atom)) {

@@ -22,6 +22,7 @@
 #include "ram/Conjunction.h"
 #include "ram/Constraint.h"
 #include "ram/EmptinessCheck.h"
+#include "ram/RelationSize.h"
 #include "ram/ExistenceCheck.h"
 #include "ram/Expression.h"
 #include "ram/False.h"
@@ -277,6 +278,11 @@ std::optional<std::size_t> LevelAnalysis::getLevel(const Node* node) const {
         }
 
         // emptiness check
+        // relation sizes are independent of tuple elements
+        maybe_level visit_(type_identity<RelationSize>, const RelationSize&) override {
+            return {};
+        }
+
         maybe_level visit_(type_identity<EmptinessCheck>, const EmptinessCheck&) override {
             return std::nullopt;  // can be in the top level
         }

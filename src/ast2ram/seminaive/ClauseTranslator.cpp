@@ -40,7 +40,9 @@
 #include "ast2ram/utility/ValueIndex.h"
 #include "ram/Aggregate.h"
 #include "ram/Break.h"
+#include "ram/Conjunction.h"
 #include "ram/Constraint.h"
+#include "ram/RelationSize.h"
 #include "ram/DebugInfo.h"
 #include "ram/EmptinessCheck.h"
 #include "ram/EstimateJoinSize.h"
@@ -113,8 +115,11 @@ Own<ram::Statement> ClauseTranslator::translateRecursiveClause(
             [&](auto* atom) { return contains(scc, context.getProgram()->getRelation(*atom)); });
     this->version = version;
 
-    // Translate the resultant clause as would be done normally
-    Own<ram::Statement> rule = translateNonRecursiveClause(clause);
+    // Translate the resultant clause as would be done normally (or as two adaptive plans)
+    Own<ram::Statement> rule = tryAdaptiveJoin(clause);
+    if (rule == nullptr) {
+        rule = translateNonRecursiveClause(clause);
+    }
 
     // Add logging
     if (context.getGlobal()->config().has("profile")) {
@@ -174,6 +179,10 @@ Own<ram::Statement> ClauseTranslator::createRamRuleQuery(const ast::Clause& clau
 
 Own<ram::Operation> ClauseTranslator::addEntryPoint(const ast::Clause& clause, Own<ram::Operation> op) const {
     auto cond = createCondition(clause);
+    if (extraEntryCondition != nullptr) {
+        cond = cond != nullptr ? Own<ram::Condition>(mk<ram::Conjunction>(std::move(cond), clone(extraEntryCondition)))
+                               : clone(extraEntryCondition);
+    }
     return cond != nullptr ? mk<ram::Filter>(std::move(cond), std::move(op)) : std::move(op);
 }
 
@@ -665,6 +674,14 @@ Own<ram::Condition> ClauseTranslator::getFunctionalDependencies(const ast::Claus
 
 std::vector<ast::Atom*> ClauseTranslator::getAtomOrdering(const ast::Clause& clause) const {
     auto atoms = ast::getBodyLiterals<ast::Atom>(clause);
+    return reorderAtoms(atoms, getAtomOrderIndices(clause));
+}
+
+std::vector<std::size_t> ClauseTranslator::getAtomOrderIndices(const ast::Clause& clause) const {
+    if (orderOverride.has_value()) {
+        return *orderOverride;
+    }
+    auto atoms = ast::getBodyLiterals<ast::Atom>(clause);
 
     // stick to the plan if we have one set
     auto* plan = clause.getExecutionPlan();
@@ -676,7 +693,7 @@ std::vector<ast::Atom*> ClauseTranslator::getAtomOrdering(const ast::Clause& cla
             std::vector<std::size_t> newOrder(order->getOrder().size());
             std::transform(order->getOrder().begin(), order->getOrder().end(), newOrder.begin(),
                     [](std::size_t i) -> std::size_t { return i - 1; });
-            return reorderAtoms(atoms, newOrder);
+            return newOrder;
         }
     }
 
@@ -684,8 +701,88 @@ std::vector<ast::Atom*> ClauseTranslator::getAtomOrdering(const ast::Clause& cla
     for (auto* atom : atoms) {
         atomNames.push_back(getClauseAtomName(clause, atom));
     }
-    auto newOrder = context.getSipsMetric()->getReordering(&clause, atomNames);
-    return reorderAtoms(atoms, newOrder);
+    return context.getSipsMetric()->getReordering(&clause, atomNames);
+}
+
+/**
+ * Adaptive join order. For a semi-naive rule version with one delta atom D, build a second
+ * plan that swaps the outermost loop: if the default plan starts with D, the alternative starts
+ * with the atom X that the default plan joins next; otherwise the alternative starts with D and
+ * X is the default outermost atom. At run time the version executes exactly one of the two
+ * plans, chosen by comparing |D| with |X| (the smaller relation becomes the outer loop).
+ * Both plans compute the same join, so the result is unchanged.
+ */
+Own<ram::Statement> ClauseTranslator::tryAdaptiveJoin(const ast::Clause& clause) {
+    if (!context.getGlobal()->config().has("adaptive-join") || mode != DEFAULT) {
+        return nullptr;
+    }
+    const auto* sips = dynamic_cast<const ast::StaticSipsMetric*>(context.getSipsMetric());
+    if (sips == nullptr) {
+        return nullptr;
+    }
+    auto atoms = ast::getBodyLiterals<ast::Atom>(clause);
+    // Only binary joins (delta x one other positive atom): there the cost of either loop order is
+    // |outer| index probes into the inner relation with the same output, so the smaller relation
+    // should be the outer loop. With more atoms the rest of the plan (fan-out of later atoms)
+    // dominates and plain sizes are a bad cost model (measured: MethodHandle rules 30x slower).
+    if (atoms.size() != 2) {
+        return nullptr;
+    }
+    std::vector<std::string> atomNames;
+    std::size_t delta = atoms.size();
+    std::size_t numDelta = 0;
+    for (std::size_t i = 0; i < atoms.size(); i++) {
+        atomNames.push_back(getClauseAtomName(clause, atoms[i]));
+        if (isPrefix("@delta_", atomNames.back())) {
+            delta = i;
+            numDelta++;
+        }
+        if (atoms[i]->getArity() == 0) {
+            return nullptr;
+        }
+    }
+    if (numDelta != 1) {
+        return nullptr;
+    }
+    auto orderA = getAtomOrderIndices(clause);
+    std::size_t other;
+    std::vector<std::size_t> orderB;
+    bool bWhenDeltaBigger;
+    if (orderA[0] == delta) {
+        other = orderA[1];
+        orderB = sips->getReorderingWithFirst(&clause, atomNames, other);
+        bWhenDeltaBigger = true;
+    } else {
+        other = orderA[0];
+        orderB = sips->getReorderingWithFirst(&clause, atomNames, delta);
+        bWhenDeltaBigger = false;
+    }
+    if (orderB == orderA) {
+        return nullptr;
+    }
+    // The other atom must be outside the recursive stratum: then the extra plan only adds an
+    // index on a relation that never changes inside the loop, and no extra index on a relation
+    // that receives inserts every iteration (which also changes index choice for other rules).
+    if (contains(sccAtoms, atoms[other])) {
+        return nullptr;
+    }
+    // |other| < |delta|
+    Own<ram::Condition> deltaBigger = mk<ram::Constraint>(BinaryConstraintOp::LT,
+            mk<ram::RelationSize>(atomNames[other]), mk<ram::RelationSize>(atomNames[delta]));
+    Own<ram::Condition> condB =
+            bWhenDeltaBigger ? std::move(deltaBigger) : Own<ram::Condition>(mk<ram::Negation>(std::move(deltaBigger)));
+    Own<ram::Condition> condA = mk<ram::Negation>(clone(condB));
+
+    ClauseTranslator alt(context, mode);
+    alt.sccAtoms = sccAtoms;
+    alt.version = version;
+    alt.orderOverride = orderB;
+    alt.extraEntryCondition = std::move(condB);
+    extraEntryCondition = std::move(condA);
+
+    auto queryA = translateNonRecursiveClause(clause);
+    auto queryB = alt.translateNonRecursiveClause(clause);
+    return mk<ram::Sequence>(std::move(queryA), std::move(queryB));
 }
 
 std::size_t ClauseTranslator::addOperatorLevel(const ast::Node* node) {

@@ -48,6 +48,11 @@ SipsMetric::SipsMetric(const TranslationUnit& tu) : program(tu.getProgram()) {
 
 std::vector<std::size_t> StaticSipsMetric::getReordering(
         const Clause* clause, const std::vector<std::string>& atomNames) const {
+    return getReorderingWithFirst(clause, atomNames, std::numeric_limits<std::size_t>::max());
+}
+
+std::vector<std::size_t> StaticSipsMetric::getReorderingWithFirst(
+        const Clause* clause, const std::vector<std::string>& atomNames, std::size_t first) const {
     std::size_t relStratum = sccGraph->getSCC(program.getRelation(*clause));
     auto sccRelations = sccGraph->getInternalRelations(relStratum);
 
@@ -61,10 +66,15 @@ std::vector<std::size_t> StaticSipsMetric::getReordering(
     std::size_t numAdded = 0;
     while (numAdded < atoms.size()) {
         // grab the index of the next atom, based on the SIPS function
-        const auto& costs = evaluateCosts(atoms, bindingStore, atomNames);
-        assert(atoms.size() == costs.size() && "each atom should have exactly one cost");
-        std::size_t minIdx = static_cast<std::size_t>(
-                std::distance(costs.begin(), std::min_element(costs.begin(), costs.end())));
+        std::size_t minIdx;
+        if (numAdded == 0 && first < atoms.size()) {
+            minIdx = first;
+        } else {
+            const auto& costs = evaluateCosts(atoms, bindingStore, atomNames);
+            assert(atoms.size() == costs.size() && "each atom should have exactly one cost");
+            minIdx = static_cast<std::size_t>(
+                    std::distance(costs.begin(), std::min_element(costs.begin(), costs.end())));
+        }
         const auto* nextAtom = atoms[minIdx];
         assert(nextAtom != nullptr && "nullptr atoms should have maximal cost");
 
@@ -165,7 +175,19 @@ std::vector<std::size_t> SelingerProfileSipsMetric::getReordering(
                 return prof->getNonRecursiveJoinSize(rel, attributes, constants);
             }
         } catch (...) {
-            fatal("Error: profile used for auto-scheduling doesn't match the provided program.");
+        }
+        // No statistics for this access (e.g. a constant that never occurred in the profiled
+        // run, or a nullary relation): estimate with the relation size instead of aborting.
+        static std::size_t misses = 0;
+        if (misses++ < 10) {
+            std::cerr << "auto-schedule: no join-size statistics for " << (isRecursive ? "recursive " : "")
+                      << rel << " keys=" << attributes << " constants=" << constants
+                      << " iteration=" << iteration << "; using relation size" << std::endl;
+        }
+        try {
+            return static_cast<double>(prof->getRelationSize(QualifiedName::fromString(rel)));
+        } catch (...) {
+            return 1.0;
         }
     };
 
@@ -186,7 +208,8 @@ std::vector<std::size_t> SelingerProfileSipsMetric::getReordering(
     for (std::size_t i = 0; i < atoms.size(); ++i) {
         std::string name = atomNames[i];
         bool isRecursive = recursiveInCurrentStratum.count(i) > 0;
-        if (isRecursive) {
+        // nullary atoms have no join-size statistics (see JoinSizeAnalysis)
+        if (isRecursive && atoms[i]->getArity() > 0) {
             iterations = prof->getIterations(name);
             break;
         }

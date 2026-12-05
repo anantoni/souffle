@@ -730,7 +730,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             PRINT_BEGIN_COMMENT(out);
 
             out << "auto part = " << relName << "->partition();\n";
-            out << "PARALLEL_START\n";
+            out << "PARALLEL_START_IF(part.size() >= souffle::parallelMinChunks())\n";
             out << preamble.str();
             out << R"cpp(
                    #if defined _OPENMP && _OPENMP < 200805
@@ -814,7 +814,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             PRINT_BEGIN_COMMENT(out);
 
             out << "auto part = " << relName << "->partition();\n";
-            out << "PARALLEL_START\n";
+            out << "PARALLEL_START_IF(part.size() >= souffle::parallelMinChunks())\n";
             out << preamble.str();
             out << R"cpp(
                    #if defined _OPENMP && _OPENMP < 200805
@@ -1014,7 +1014,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 << "lowerUpperRange_" << keys << "(" << rangeBounds.first.str() << ","
                 << rangeBounds.second.str() << ");\n";
             out << "auto part = range.partition();\n";
-            out << "PARALLEL_START\n";
+            out << "PARALLEL_START_IF(part.size() >= souffle::parallelMinChunks())\n";
             out << preamble.str();
             out << R"cpp(
                    #if defined _OPENMP && _OPENMP < 200805
@@ -1094,7 +1094,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 << "lowerUpperRange_" << keys << "(" << rangeBounds.first.str() << ","
                 << rangeBounds.second.str() << ");\n";
             out << "auto part = range.partition();\n";
-            out << "PARALLEL_START\n";
+            out << "PARALLEL_START_IF(part.size() >= souffle::parallelMinChunks())\n";
             out << preamble.str();
             out << R"cpp(
                    #if defined _OPENMP && _OPENMP < 200805
@@ -1619,7 +1619,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
 
             // create a partitioning of the relation to iterate over simeltaneously
             out << "auto part = " << relName << "->partition();\n";
-            out << "PARALLEL_START\n";
+            out << "PARALLEL_START_IF(part.size() >= souffle::parallelMinChunks())\n";
             out << preamble.str();
 
             // old OpenMP versions cannot loop on iterators
@@ -1859,6 +1859,14 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
         }
 
         void visit_(type_identity<Constraint>, const Constraint& rel, std::ostream& out) override {
+            if (rel.getOperator() == BinaryConstraintOp::LT && isA<RelationSize>(rel.getLHS()) &&
+                    isA<RelationSize>(rel.getRHS())) {
+                const auto& l = as<RelationSize>(rel.getLHS())->getRelation();
+                const auto& r = as<RelationSize>(rel.getRHS())->getRelation();
+                out << "souffle::sizeLessThan(*" << synthesiser.getRelationName(synthesiser.lookup(l))
+                    << ", *" << synthesiser.getRelationName(synthesiser.lookup(r)) << ")";
+                return;
+            }
             // clang-format off
 #define EVAL_CHILD(ty, idx)        \
     out << "ramBitCast<" #ty ">("; \

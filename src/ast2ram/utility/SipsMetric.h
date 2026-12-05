@@ -106,6 +106,10 @@ public:
     std::vector<std::size_t> getReordering(
             const Clause* clause, const std::vector<std::string>& atomNames) const override;
 
+    /** Same as getReordering, but the atom at body position `first` is scheduled first. */
+    std::vector<std::size_t> getReorderingWithFirst(
+            const Clause* clause, const std::vector<std::string>& atomNames, std::size_t first) const;
+
 protected:
     /**
      * Evaluates the cost of choosing each atom next in the current schedule
