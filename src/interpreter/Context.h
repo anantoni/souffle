@@ -36,9 +36,10 @@ class Context {
 public:
     Context(std::size_t size = 0) : data(size) {}
 
-    /** This constructor is used when program enter a new scope.
-     * Only Subroutine value needs to be copied */
-    Context(Context& ctxt) : returnValues(ctxt.returnValues), args(ctxt.args) {}
+    /** This constructor is used when program enter a new scope (subroutines, and each thread of a
+     * parallel operation). Subroutine values and RAM variables (e.g. the loop counter read by
+     * recursive_iteration_cnt()) are copied; tuples and views are not. */
+    Context(Context& ctxt) : returnValues(ctxt.returnValues), args(ctxt.args), variables(ctxt.variables) {}
     virtual ~Context() = default;
 
     const RamDomain*& operator[](std::size_t index) {
