@@ -99,6 +99,7 @@
 #include "souffle/profile/ProfileEvent.h"
 #include "souffle/utility/EvaluatorUtil.h"
 #include "souffle/utility/ParallelUtil.h"
+#include "souffle/utility/ThreadPlacement.h"
 #include "souffle/utility/StringUtil.h"
 
 #include <algorithm>
@@ -152,6 +153,8 @@ constexpr RamDomain RAM_BIT_SHIFT_MASK = RAM_DOMAIN_SIZE - 1;
 std::size_t number_of_threads(const std::size_t user_specified) {
     if (user_specified > 0) {
         omp_set_num_threads(static_cast<int>(user_specified));
+        // keep the evaluation threads on few L3 caches (ThreadPlacement.h)
+        souffle::placement::compactPlacement(user_specified);
         return user_specified;
     } else {
         return omp_get_max_threads();

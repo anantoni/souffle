@@ -28,6 +28,7 @@
 #pragma once
 
 #include "souffle/utility/ParallelUtil.h"
+#include "souffle/utility/ThreadPlacement.h"
 #include <cstddef>
 #include <cstdlib>
 #include <condition_variable>
@@ -170,6 +171,8 @@ public:
 
 private:
     void workerLoop(std::size_t lane) {
+        // IO threads use all CPUs of the process, not only the evaluation threads' L3 groups
+        souffle::placement::restoreProcessMask();
 #ifdef IS_PARALLEL
         ioThreadLane() = static_cast<std::ptrdiff_t>(lane);
 #else

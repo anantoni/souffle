@@ -3580,6 +3580,9 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
 
     hook << "#if defined(_OPENMP) \n";
     hook << "obj.setNumThreads(opt.getNumJobs());\n";
+    // standalone program: keep the evaluation threads on few L3 caches (ThreadPlacement.h)
+    hook << "souffle::placement::compactPlacement(opt.getNumJobs() > 0 ? opt.getNumJobs() : "
+            "static_cast<std::size_t>(omp_get_max_threads()));\n";
     hook << "\n#endif\n";
     hook << "obj.setNumIOJobs(opt.getNumIOJobs());\n";
 
