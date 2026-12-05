@@ -25,6 +25,7 @@
 #include "souffle/utility/json11.h"
 #include <cctype>
 #include <cstddef>
+#include <cstdlib>
 #include <deque>
 #include <map>
 #include <memory>
@@ -72,6 +73,15 @@ protected:
         return false;
     }
 
+    /** SOUFFLE_IO_INSERT=ordered: insert parsed blocks on the reading thread, in input order. */
+    static bool orderedInsert() {
+        static const bool ordered = []() {
+            const char* v = std::getenv("SOUFFLE_IO_INSERT");
+            return v != nullptr && std::string(v) == "ordered";
+        }();
+        return ordered;
+    }
+
     /** Read the next block of input on the reading thread; false at end of input. */
     virtual bool nextBlock(Block& /* block */) {
         return false;
@@ -82,14 +92,25 @@ protected:
 
     /**
      * Read blocks on this thread, parse them on the IO pool in parallel and insert
-     * the tuples in input order: the relation gets the same tuples in the same order
-     * as with tuple-by-tuple reading.
+     * their tuples (concurrently, or in input order with SOUFFLE_IO_INSERT=ordered):
+     * the relation gets the same tuples as with tuple-by-tuple reading.
      */
     template <typename T>
     void readAllBlocks(T& relation, IOPool& pool) {
         const std::size_t width = typeAttributes.size();
         const std::size_t maxInFlight = 2 * pool.size() + 2;
+        // Relations support concurrent insertion (parallel evaluation relies on it), so
+        // each block task inserts its own tuples; SOUFFLE_IO_INSERT=ordered inserts them
+        // on this thread in input order instead (for measurements).
+        const bool insertInTasks = !orderedInsert();
         std::deque<std::pair<std::shared_ptr<Block>, IOPool::TaskPtr>> inFlight;
+        auto insertRows = [&relation, width](Block& block) {
+            for (std::size_t i = 0; i < block.rows; ++i) {
+                const RamDomain* ramDomain = block.data.data() + i * width;
+                relation.insert(ramDomain);
+            }
+            std::vector<RamDomain>().swap(block.data);
+        };
         auto insertFront = [&]() {
             auto [block, task] = std::move(inFlight.front());
             inFlight.pop_front();
@@ -97,9 +118,8 @@ protected:
             if (task->error()) {
                 std::rethrow_exception(task->error());
             }
-            for (std::size_t i = 0; i < block->rows; ++i) {
-                const RamDomain* ramDomain = block->data.data() + i * width;
-                relation.insert(ramDomain);
+            if (!insertInTasks) {
+                insertRows(*block);
             }
         };
         try {
@@ -108,7 +128,14 @@ protected:
                 if (!nextBlock(*block)) {
                     break;
                 }
-                auto task = pool.submit([this, block]() { parseBlock(*block); }, true);
+                auto task = pool.submit(
+                        [this, block, insertInTasks, &insertRows]() {
+                            parseBlock(*block);
+                            if (insertInTasks) {
+                                insertRows(*block);
+                            }
+                        },
+                        true);
                 inFlight.emplace_back(std::move(block), std::move(task));
                 while (inFlight.size() > maxInFlight) {
                     insertFront();
