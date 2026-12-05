@@ -1,0 +1,16 @@
+// Souffle - A Datalog Compiler
+// Copyright (c) 2026, The Souffle Developers. All rights reserved
+// Licensed under the Universal Permissive License v 1.0 as shown at:
+// - https://opensource.org/licenses/UPL
+// - <souffle root>/licenses/SOUFFLE-UPL.txt
+
+// recursive_iteration_cnt() used inside a parallel scan (the head of a recursive rule).
+// The parallel interpreter used to evaluate it as 0 there.
+
+.decl R(x:number)
+.decl S(x:number, i:number)
+.output S()
+
+R(0).
+S(x, recursive_iteration_cnt()) :- R(x).
+R(x + 1) :- S(x, _), x < 5.
