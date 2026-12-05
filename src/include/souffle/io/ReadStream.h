@@ -73,13 +73,13 @@ protected:
         return false;
     }
 
-    /** SOUFFLE_IO_INSERT=ordered: insert parsed blocks on the reading thread, in input order. */
-    static bool orderedInsert() {
-        static const bool ordered = []() {
+    /** SOUFFLE_IO_INSERT=parallel: block tasks insert their own tuples (see readAllBlocks()). */
+    static bool parallelInsert() {
+        static const bool parallel = []() {
             const char* v = std::getenv("SOUFFLE_IO_INSERT");
-            return v != nullptr && std::string(v) == "ordered";
+            return v != nullptr && std::string(v) == "parallel";
         }();
-        return ordered;
+        return parallel;
     }
 
     /** Read the next block of input on the reading thread; false at end of input. */
@@ -92,17 +92,18 @@ protected:
 
     /**
      * Read blocks on this thread, parse them on the IO pool in parallel and insert
-     * their tuples (concurrently, or in input order with SOUFFLE_IO_INSERT=ordered):
+     * their tuples in input order (or concurrently with SOUFFLE_IO_INSERT=parallel):
      * the relation gets the same tuples as with tuple-by-tuple reading.
      */
     template <typename T>
     void readAllBlocks(T& relation, IOPool& pool) {
         const std::size_t width = typeAttributes.size();
         const std::size_t maxInFlight = 2 * pool.size() + 2;
-        // Relations support concurrent insertion (parallel evaluation relies on it), so
-        // each block task inserts its own tuples; SOUFFLE_IO_INSERT=ordered inserts them
-        // on this thread in input order instead (for measurements).
-        const bool insertInTasks = !orderedInsert();
+        // Tuples are inserted on this thread, in input order. SOUFFLE_IO_INSERT=parallel
+        // lets each block task insert its own tuples (relations allow concurrent insertion,
+        // as in parallel evaluation); it did not speed up loading (insertion is a small
+        // part of it) and the B-tree's optimistic locking shows up under ThreadSanitizer.
+        const bool insertInTasks = parallelInsert();
         std::deque<std::pair<std::shared_ptr<Block>, IOPool::TaskPtr>> inFlight;
         auto insertRows = [&relation, width](Block& block) {
             for (std::size_t i = 0; i < block.rows; ++i) {

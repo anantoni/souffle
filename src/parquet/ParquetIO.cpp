@@ -950,8 +950,26 @@ private:
 
 }  // namespace
 
+namespace {
+/**
+ * Create Arrow's type singletons once, under std::call_once, before readers and writers
+ * on several threads use them (Arrow creates them lazily; ThreadSanitizer cannot see the
+ * synchronisation inside the uninstrumented Arrow library and reports a race).
+ */
+void createArrowTypes() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        (void)arrow::int8(), (void)arrow::int16(), (void)arrow::int32(), (void)arrow::int64();
+        (void)arrow::uint8(), (void)arrow::uint16(), (void)arrow::uint32(), (void)arrow::uint64();
+        (void)arrow::float32(), (void)arrow::float64(), (void)arrow::boolean();
+        (void)arrow::utf8(), (void)arrow::large_utf8(), (void)arrow::binary(), (void)arrow::large_binary();
+    });
+}
+}  // namespace
+
 std::unique_ptr<Reader> openReader(const std::string& path, const std::vector<ColumnSpec>& columns,
         unsigned domainBits, const ReaderOptions& options) {
+    createArrowTypes();
     try {
         return std::make_unique<ReaderImpl>(path, columns, domainBits, options);
     } catch (const parquet::ParquetException& e) {
@@ -961,6 +979,7 @@ std::unique_ptr<Reader> openReader(const std::string& path, const std::vector<Co
 
 std::unique_ptr<Writer> openWriter(const std::string& path, const std::vector<ColumnSpec>& columns,
         unsigned domainBits, const WriterOptions& options) {
+    createArrowTypes();
     try {
         return std::make_unique<WriterImpl>(path, columns, domainBits, options);
     } catch (const parquet::ParquetException& e) {

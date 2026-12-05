@@ -58,8 +58,8 @@ splits it into blocks that the other IO threads process in parallel:
 
 - CSV input (without `rfc4180`, where a line is always one record): the file
   is cut into 4 MB blocks of whole lines, the blocks are parsed in parallel,
-  and each block task inserts its tuples (relations support concurrent
-  insertion; `SOUFFLE_IO_INSERT=ordered` inserts in file order on one thread);
+  and the tuples are inserted in file order (`SOUFFLE_IO_INSERT=parallel`: each
+  block task inserts its own tuples; no faster, see below);
 - Parquet input: record batches are decoded by Arrow (`threads=true` as
   before) and converted to tuples in parallel (inserted as for CSV); each
   dictionary is interned once, in chunks shared by the threads that need it
@@ -176,7 +176,9 @@ threads almost always inside symbol-table lookups: the remaining limit is
 the shared symbol table itself (hash lookups that miss the cache).
 Presizing it (`SOUFFLE_SYMBOL_RESERVE=16000000`, antlr CSV) lowers the wait
 from 2.45 / 2.27 s to 1.93 / 2.06 s. The three changes are kept: they do
-not cost time, and they help when one input dominates.
+not cost time, and they help when one input dominates; insertion from the
+block tasks is off by default (`SOUFFLE_IO_INSERT=parallel`) since it gave
+nothing and the B-tree's optimistic locking is reported by ThreadSanitizer.
 
 ### Evaluation time and symbol order (Doop, `-j8`, io-jobs 16)
 
