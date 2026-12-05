@@ -5,6 +5,9 @@ read from and written to Apache Parquet files in the interpreter and in
 compiled mode (`souffle -o`, `-c`, `-C`). It is off by default; when
 `SOUFFLE_USE_PARQUET` is `OFF` the build and behaviour are unchanged.
 
+Loading and writing (CSV and Parquet) can run on several IO threads with
+`--io-jobs=N`: see [parallel-io.md](parallel-io.md).
+
 ## Syntax
 
 ```
