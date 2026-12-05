@@ -39,8 +39,8 @@ for measurements.
 
 ## What runs in parallel
 
-Loads. At program start every eligible `.input` is queued on the IO pool, in
-program order. Inputs are loaded concurrently with each other and with
+Loads. At program start every eligible `.input` is queued on the IO pool,
+biggest input file first (`SOUFFLE_IO_ORDER=program`: program order). Inputs are loaded concurrently with each other and with
 evaluation. When evaluation reaches a load statement it only waits for that
 relation. A load is eligible if its IO type is `file` or `parquet` and its
 file is not written by a `.output` of the same program (other IO types,
@@ -58,10 +58,12 @@ splits it into blocks that the other IO threads process in parallel:
 
 - CSV input (without `rfc4180`, where a line is always one record): the file
   is cut into 4 MB blocks of whole lines, the blocks are parsed in parallel,
-  and the tuples are inserted in file order;
+  and each block task inserts its tuples (relations support concurrent
+  insertion; `SOUFFLE_IO_INSERT=ordered` inserts in file order on one thread);
 - Parquet input: record batches are decoded by Arrow (`threads=true` as
-  before) and converted to tuples in parallel; dictionary codes are cached per
-  dictionary in a cache shared by the threads;
+  before) and converted to tuples in parallel (inserted as for CSV); each
+  dictionary is interned once, in chunks shared by the threads that need it
+  (`SOUFFLE_PARQUET_DICT=lazy`: each thread interns the values it meets);
 - CSV output: 65536-tuple blocks are formatted to text in parallel and written
   in order;
 - Parquet output: 65536-tuple batches are converted to Arrow arrays in
@@ -136,3 +138,25 @@ Outputs of every run with io-jobs > 1 equal those with io-jobs = 1 as sets of
 rows (37 output relations each; 18.6M rows for antlr, 41.4M for chart).
 Scripts and raw results: `~/pio/bench` on ursa (`run-all.sh`, `results.tsv`,
 `cmp.tsv`); `~/pio/alfresco.sh` runs the same on alfresco.
+
+### Load changes measured one at a time (io-jobs 16)
+
+Pinned to 32 idle cores (`taskset -c 32-63`), `-j8`, two runs each, seconds
+evaluation waited for loads (each change is added to the previous one):
+
+| bench | format | before | + biggest first | + one interning per dictionary | + insertion in block tasks |
+|---|---|---|---|---|---|
+| antlr | CSV | 2.30, 2.39 | 2.04, 2.38 | (no dictionaries) | 2.31, 2.43 |
+| antlr | Parquet snappy | 2.29, 2.15 | 2.25, 2.20 | 2.25, 2.27 | 2.26, 2.31 |
+| chart | CSV | 2.74, 2.58 | 2.79, 2.74 | (no dictionaries) | 2.82, 2.83 |
+| chart | Parquet snappy | 2.64, 2.75 | 2.50, 2.61 | 2.54 | 2.57 |
+
+None of the three changes moves the load wait beyond run-to-run noise
+(about 0.2 s). Inserting all 1.38M AssignLocal tuples into its B-tree takes
+0.07 s on one thread (0.013 s from 8 threads; sort + bulk load 0.027 s), so
+insertion was never the bottleneck. Stack samples during loading show the IO
+threads almost always inside symbol-table lookups: the remaining limit is
+the shared symbol table itself (hash lookups that miss the cache).
+Presizing it (`SOUFFLE_SYMBOL_RESERVE=16000000`, antlr CSV) lowers the wait
+from 2.45 / 2.27 s to 1.93 / 2.06 s. The three changes are kept: they do
+not cost time, and they help when one input dominates.
