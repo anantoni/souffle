@@ -116,8 +116,9 @@ Sets are compared exactly:
 - Equal set ids therefore mean equal sets.
 
 Cost: one pass over the set to hash it, one compare on a hit, and the rows of
-each distinct set. On Doop sunflow 1-obj the stored sets of all rules take
-under 100 MB and no collisions were seen.
+each distinct set. Stored sets of all rules: 101 MB on Doop sunflow 1-obj and
+110 MB on spring; no collisions. With the target tables (5.2 and 4.7 million
+keys), peak memory grows by about 0.5 to 0.8 GB at 16 threads.
 
 `SOUFFLE_BATCH_SKIP_EXACT=0` uses the 128-bit hash alone (no rows kept, no
 compare). The exact mode counts collisions, so it doubles as the check of the
@@ -132,7 +133,8 @@ hash-only mode.
 - E-delta version: per edge, the set of its route is built from P's index
   range, with a per-thread route cache for the current query.
 - P-delta version: the delta of P is copied, sorted by route and payload, and
-  split into route groups; the groups run in parallel, each group looks up its
+  split into route groups (large copies are sorted with the GNU parallel
+  sort); the groups run in parallel, each group looks up its
   edges in E and hashes its set when the first edge passes the gates.
 - Adaptive switch: after `SOUFFLE_BATCH_SKIP_MIN_ACTS` activations (default
   200000), a rule whose hit rate is below `SOUFFLE_BATCH_SKIP_MIN_HIT` (default

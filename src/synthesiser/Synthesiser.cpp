@@ -738,7 +738,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                            }
                            return all;
                        }()) << "); }\n";
-                out << "std::sort(bsRows.begin(), bsRows.end(), [](const Tuple<RamDomain," << AP
+                out << "souffle::batchskip::sortRows(bsRows, [](const Tuple<RamDomain," << AP
                     << ">& a, const Tuple<RamDomain," << AP << ">& b) {\n";
                 for (auto c : m.payloadRoute) {
                     out << "if (a[" << c << "] != b[" << c << "]) return a[" << c << "] < b[" << c << "];\n";
@@ -756,7 +756,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 out << ") bsStart.push_back(i);\n}\n";
                 out << "const std::size_t bsGroups = bsStart.size();\n";
                 out << "bsStart.push_back(bsRows.size());\n";
-                out << "PARALLEL_START_IF(bsGroups > 1)\n";
+                out << "PARALLEL_START_IF(bsGroups > 1 && bsRows.size() >= souffle::parallelMinTuples())\n";
                 out << preambleSS.str();
                 out << "souffle::batchskip::Local<" << W << ",1> bsl;\n";
                 out << "pfor_nowait(std::size_t bsg = 0; bsg < bsGroups; bsg++) {\n";

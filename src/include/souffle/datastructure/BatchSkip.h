@@ -46,6 +46,10 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#if defined(_OPENMP) && defined(__GNUC__) && !defined(__clang__)
+#include <parallel/algorithm>
+#define SOUFFLE_BATCH_SKIP_PSORT 1
+#endif
 
 namespace souffle::batchskip {
 
@@ -97,6 +101,18 @@ struct Local {
     std::unordered_map<std::array<RamDomain, R>, Cached, RouteHash> cache;
     LocalStats st;
 };
+
+/** Sort rows; in parallel (GNU parallel mode) when large and called outside a parallel region. */
+template <class V, class Cmp>
+void sortRows(V& v, Cmp cmp) {
+#ifdef SOUFFLE_BATCH_SKIP_PSORT
+    if (v.size() >= 20000) {
+        __gnu_parallel::sort(v.begin(), v.end(), cmp);
+        return;
+    }
+#endif
+    std::sort(v.begin(), v.end(), cmp);
+}
 
 template <std::size_t K, std::size_t W>
 class Rule {
