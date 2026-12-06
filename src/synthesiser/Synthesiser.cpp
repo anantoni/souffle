@@ -704,9 +704,48 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 out << "if (" << F << ".active()) {\n";
                 out << "const std::array<RamDomain," << R << "> bsRoute" << tupleOf("env0", m.edgeRoute) << ";\n";
                 out << "souffle::batchskip::SetRef bsRef;\nstd::size_t bsN;\n";
-                out << "auto bsC = bsl.cache.find(bsRoute);\n";
-                out << "if (bsC != bsl.cache.end()) { bsRef = bsC->second.ref; bsN = bsC->second.n; "
-                       "bsl.st.cacheHits++; }\n";
+                // Payload relation with set layout, keyed exactly by the route: a frozen key's set id is an
+                // exact identity of its payload set (frozen sets are deduplicated by content and their ids are
+                // never reused while the relation lives), so use it instead of collecting and hashing the rows.
+                // Young keys (no set id yet) take the fingerprint path below. The two kinds of ids are kept
+                // apart by the tag in SetRef::b.
+                const ram::Relation* bsPRel = synthesiser.lookup(m.payloadRel);
+                bool bsSl = bsPRel->getRepresentation() == RelationRepresentation::SETLAYOUT;
+                std::vector<std::size_t> bsSlKeyFrom;  // for each layout key column: the edge column bound to it
+                if (bsSl) {
+                    std::size_t bound = 0;
+                    for (const auto* e : m.inner->getRangePattern().first) {
+                        bound += isUndefValue(e) ? 0 : 1;
+                    }
+                    const auto& lk = bsPRel->getLayoutKeys();
+                    bsSl = bound == m.payloadRoute.size() && lk.size() == m.payloadRoute.size();
+                    for (std::size_t k = 0; bsSl && k < lk.size(); k++) {
+                        auto it = std::find(m.payloadRoute.begin(), m.payloadRoute.end(), lk[k]);
+                        if (it == m.payloadRoute.end()) {
+                            bsSl = false;
+                        } else {
+                            bsSlKeyFrom.push_back(m.edgeRoute[static_cast<std::size_t>(it - m.payloadRoute.begin())]);
+                        }
+                    }
+                }
+                if (bsSl) {
+                    out << "const RamDomain bsKv[] = {";
+                    for (std::size_t k = 0; k < bsSlKeyFrom.size(); k++) {
+                        out << (k ? "," : "") << "env0[" << bsSlKeyFrom[k] << "]";
+                    }
+                    out << "};\n";
+                    out << "const uint32_t bsSid = " << synthesiser.getRelationName(bsPRel) << "->data.keySetId(bsKv);\n";
+                    out << "auto bsC = bsl.cache.end();\n";
+                    out << "if (bsSid != 0xFFFFFFFFu) { bsRef = souffle::batchskip::SetRef{bsSid, "
+                           "souffle::batchskip::SET_LAYOUT_TAG}; bsN = "
+                        << synthesiser.getRelationName(bsPRel) << "->data.setSize(bsSid); bsl.st.layoutIds++; }\n";
+                    out << "else if ((bsC = bsl.cache.find(bsRoute)) != bsl.cache.end()) { bsRef = bsC->second.ref; "
+                           "bsN = bsC->second.n; bsl.st.cacheHits++; }\n";
+                } else {
+                    out << "auto bsC = bsl.cache.find(bsRoute);\n";
+                    out << "if (bsC != bsl.cache.end()) { bsRef = bsC->second.ref; bsN = bsC->second.n; "
+                           "bsl.st.cacheHits++; }\n";
+                }
                 out << "else {\n";
                 out << "auto range = " << rangeExpr(*m.inner) << ";\n";
                 out << "bsl.rows.clear();\n";

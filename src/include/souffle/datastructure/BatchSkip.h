@@ -80,6 +80,9 @@ inline uint64_t word(RamDomain v) {
     return static_cast<uint64_t>(static_cast<RamUnsigned>(v));
 }
 
+/** SetRef::b of an id that is a set-layout relation's frozen set id (intern ids have b == 0). */
+constexpr uint64_t SET_LAYOUT_TAG = 0x5e71a4071a40e7ULL;
+
 struct SetRef {
     uint64_t a = 0;
     uint64_t b = 0;
@@ -95,6 +98,7 @@ struct LocalStats {
     uint64_t skippedElems = 0;
     uint64_t performedElems = 0;
     uint64_t cacheHits = 0;
+    uint64_t layoutIds = 0;  // payload sets identified by a set-layout frozen set id
     uint64_t pendActs = 0;  // not yet published to the rule's in-query counters
     uint64_t pendHits = 0;
     uint64_t pendElems = 0;
@@ -385,6 +389,7 @@ public:
         st.skippedElems += loc.st.skippedElems;
         st.performedElems += loc.st.performedElems;
         st.cacheHits += loc.st.cacheHits;
+        st.layoutIds += loc.st.layoutIds;
         prof.curSum += loc.st.busyNs;
         prof.curMax = std::max(prof.curMax, loc.st.busyNs);
         prof.curCnt++;
@@ -682,12 +687,12 @@ private:
         const uint64_t elems = st.skippedElems + st.performedElems;
         std::fprintf(stderr,
                 "batch-skip [%s] %s\n  acts=%llu hits=%llu (%.1f%%) elems=%llu skipped=%llu (%.1f%%) "
-                "cache_hits=%llu queries=%llu exact=%d\n  sets: lookups=%llu found=%llu collisions=%llu "
+                "cache_hits=%llu layout_ids=%llu queries=%llu exact=%d\n  sets: lookups=%llu found=%llu collisions=%llu "
                 "stored=%llu rows=%llu (%.1f MB) keys=%llu\n",
                 when, name.c_str(), (unsigned long long)st.acts, (unsigned long long)st.hits,
                 st.acts ? 100.0 * st.hits / st.acts : 0.0, (unsigned long long)elems,
                 (unsigned long long)st.skippedElems, elems ? 100.0 * st.skippedElems / elems : 0.0,
-                (unsigned long long)st.cacheHits, (unsigned long long)queries, exact ? 1 : 0,
+                (unsigned long long)st.cacheHits, (unsigned long long)st.layoutIds, (unsigned long long)queries, exact ? 1 : 0,
                 (unsigned long long)lookups, (unsigned long long)found, (unsigned long long)collisions,
                 (unsigned long long)nsets, (unsigned long long)nrows,
                 nrows * sizeof(std::array<RamDomain, W>) / 1e6, (unsigned long long)nkeys);

@@ -1,0 +1,20 @@
+// Batch skip on a set-layout payload relation: the edge-delta version (plan 1:(2,1)) identifies
+// the payload set of a route by the frozen set id of VPT, keyed by the route (v).
+.decl Alloc(v:number, h:number)
+.decl Call(to:number, from:number, recv:number)
+.decl HType(h:number, t:number)
+.decl Ok(t:number)
+.decl VPT(h:number, v:number) setlayout(v)
+.decl Assign(to:number, from:number)
+.output VPT
+.output Assign
+Alloc(v, v*7 % 40) :- v = range(0, 400).
+Call(to, from, r) :- from = range(0, 400), to = (from*13 + 5) % 400, r = (from*3) % 400.
+Call(to, from, r) :- from = range(0, 400), to = (from*7 + 1) % 400, r = (from + 11) % 400.
+Call(to, from, r) :- from = range(0, 400), to = (from/3), r = from.
+HType(h, h % 5) :- h = range(0, 40).
+Ok(t) :- t = range(0, 4).
+VPT(h, v) :- Alloc(v, h).
+Assign(to, from) :- Call(to, from, r), VPT(h, r), HType(h, t), Ok(t).
+VPT(h, to) :- VPT(h, from), Assign(to, from).
+.plan 1:(2,1)

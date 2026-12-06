@@ -758,6 +758,11 @@ public:
         return sets[setId].fp;
     }
 
+    /** Number of elements of a frozen set. */
+    uint32_t setSize(uint32_t setId) const {
+        return sets[setId].size;
+    }
+
     // ------------------------------------------------------------------ writes
 
     bool insert(const t_tuple& t) {
