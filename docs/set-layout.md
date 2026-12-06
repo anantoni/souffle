@@ -277,9 +277,51 @@ have the same row sets as Soufflé 2.4.1.
   it is 1% slower while using 13% less CPU time.
 - Without the qualifier the branch runs as fast as plain combined, so the
   changes cost nothing when unused.
-- Likely causes of the 16-thread gap (not yet profiled): the serial parts of
-  the round boundary (numbering new keys and elements, interning and promotion)
-  and the per-tuple filter and copy in the set-layout iterators.
+
+### Closing the 16-thread gap
+
+Phase timers (`SOUFFLE_SETLAYOUT_TIMES=1`, printed per relation at exit) on
+spring CI at 16 threads, summed over 405 merges, before the fix:
+
+| phase | VarPointsTo (s) | OptArgVarPointsTo (s) |
+|---|---|---|
+| lookup (parallel) | 0.08 | 0.03 |
+| numbering new keys and elements (serial) | 0.21 | 0.04 |
+| merge into young sets (parallel) | 0.62 | 0.21 |
+| young reverse entries (parallel) | 0.16 | 0.05 |
+| promotion and interning (serial) | 0.15 | 0.04 |
+| pruning the young reverse lists | **2.59** | **0.54** |
+| freeing dead sets | 0.06 | 0.03 |
+
+The pruning was the gap: after each round it rescanned the whole young reverse
+list of every element of every frozen key, and popular elements have long
+lists. `perf` showed no set-layout iterator or search among the top symbols
+(they are inlined into the rules); the profiles of plain and set layout differ
+mainly in `std::merge` (the merge phase, 2.2%).
+
+The fix: young reverse entries carry the key's generation (bumped each time the
+key becomes young again). An entry is valid while its key is young in that
+generation; stale entries are skipped on read and removed by one parallel pass
+over all lists when they exceed 1/8 of the live entries plus 65,536
+(`SOUFFLE_SETLAYOUT_STALE_DIV`). The pruning phase fell from 2.59 s to 0.03 s.
+The cost is memory: an entry is 8 bytes instead of 4, and stale entries wait for
+the next compaction.
+
+The other candidate fixes (parallel numbering, a sharded intern table, running
+promotion on a background thread) would save at most the 0.25 s of numbering
+and 0.19 s of promotion summed over the whole run, so they were not done.
+
+Re-timed at 16 threads, same setup and guard, median of 3:
+
+| case | plain combined: wall (s) / peak RSS (MB) | set layout: wall (s) / peak RSS (MB) | wall | memory | outputs equal |
+|---|---|---|---|---|---|
+| sunflow 1-obj | 14.6 / 5787 | 13.8 / 4160 | -5% | -28% | 6/6 |
+| spring CI | 16.6 / 7807 | 16.5 / 5376 | -1% | -31% | 6/6 |
+| spring 2typeH | 47.6 / 15840 | 39.5 / 8394 | -17% | -47% | 6/6 |
+
+Set layout is now no slower than plain combined at 16 threads. The memory
+saving is a few points smaller than before the fix (spring CI 36% -> 31%,
+2typeH 53% -> 47%), from the larger young reverse entries.
 
 ## What the prototype does not do yet
 
@@ -332,6 +374,8 @@ here:
 | `SOUFFLE_SETLAYOUT_GC=off` (run time) | never freeze |
 | `SOUFFLE_SETLAYOUT_POLICY=fixed\|sticky\|double` (run time) | when keys are frozen again after a demotion (default fixed) |
 | `SOUFFLE_SETLAYOUT_PAR_MIN=n` (run time) | smallest merge that runs in parallel (default 4096) |
+| `SOUFFLE_SETLAYOUT_STALE_DIV=n` (run time) | compact the young reverse lists when stale entries exceed live/n + 65,536 (default 8) |
+| `SOUFFLE_SETLAYOUT_TIMES=1` (run time) | print per-phase merge and GC times of each set-layout relation at exit |
 | `SOUFFLE_SETLAYOUT_LOG=all` or `=<name part>` (run time) | one line per round on stderr: tuples, keys, elements, young/old keys, young entries, live, dead and freed sets, arena size, promotions and demotions, bytes |
 
 ## Tests
