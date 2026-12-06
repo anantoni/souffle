@@ -100,6 +100,13 @@ Projection indexes are append-only hash tables from projected values to the
 list of matching slots or elements (keys and elements are never removed before
 `purge`). The reverse index is built only when some mask needs it.
 
+No search allocates. A range is a small value: a key search holds its one
+(key, set span) entry; a partial-key search points at the projection group's
+slot list; a payload search points at the element (or the projection group's
+element list) and walks its holders lazily: the frozen sets that contain it,
+the keys of each set that still hold it, then its young keys. `partition()`
+splits the outer list (slots, elements, or the units of one element).
+
 ### Semi-naive evaluation with young and old generations
 
 Soufflé's loop for a recursive relation `R` is:
@@ -110,17 +117,64 @@ rules read `R` and `@delta_R` and insert into `@new_R` (guarded by
 - `@delta_R` and `@new_R` stay B-trees, so the rules, the insert buffers and the
   partitioned merges of the combined branch work on them as before.
 - The merge into `R` becomes `R->mergeFrom(*@new_R)`. It is the round
-  boundary: no other thread touches `R` there.
+  boundary: no other thread touches `R` there. It runs in parallel (merges of
+  at least `SOUFFLE_SETLAYOUT_PAR_MIN` tuples, default 4096):
+  1. threads read `@new_R`'s partitions and look up key slots and element ids
+     (read-only);
+  2. tuples with a new key or element are numbered serially (the hash tables
+     grow);
+  3. each thread owns the keys of every T-th block of 64 slots: it sorts its
+     (slot, element) pairs and merges them into its keys' young sets, demoting
+     frozen keys as needed;
+  4. shared counters and reference counts are updated serially;
+  5. each thread appends the young reverse-index entries of the elements it
+     owns.
 - `mergeFrom` ends with the generational pass:
   - a young key whose last change is at least `age` merges old is frozen;
   - its set is looked up in the pool by fingerprint and compared element by
     element; an equal set is shared, else a new frozen set is created;
   - the key's young storage is freed, so memory is actually returned;
-  - the young reverse lists of the frozen keys' elements are pruned.
+  - the young reverse lists of the frozen keys' elements are pruned (in
+    parallel);
+  - when dead frozen sets (held by no key) reach a quarter of the arena, they
+    are freed: the arena is compacted, the intern table rebuilt, and they are
+    removed from the reverse index. Dead sets can still be revived by interning
+    until then.
 - A frozen key that gains an element is demoted: its set is copied into young
   storage and its reference to the frozen set is dropped.
 - `age` defaults to 2 (`SOUFFLE_SETLAYOUT_AGE`); `SOUFFLE_SETLAYOUT_GC=off`
   keeps every key young (for comparison).
+- `SOUFFLE_SETLAYOUT_POLICY`: `fixed` (default) freezes after `age` unchanged
+  merges; `sticky` never freezes a key again once it was demoted; `double`
+  doubles a key's age with each of its demotions.
+
+### Age sweep on sunflow 1-object-sensitive
+
+All three `VarPointsTo` relations set-layout, 4 threads, cores 16-31 (shared
+with other work, so no times). Every run's 28 outputs have the same row sets as
+Soufflé 2.4.1. "VPT" is `VarPointsTo`; demotions are frozen keys that changed
+again.
+
+| policy, age | peak RSS (MB) | VPT peak young entries | VPT demotions | demotions, all 3 | VPT young keys at end | VPT live sets at end | VPT structure, peak / end (MB) |
+|---|---|---|---|---|---|---|---|
+| fixed 2 | 2329 | 10,370,401 | 818,124 | 1,058,866 | 1 | 12,548 | 201 / 101 |
+| fixed 4 | 2382 | 11,590,556 | 520,410 | 676,367 | 1 | 12,548 | 201 / 89 |
+| fixed 8 | 2294 | 12,225,151 | 296,194 | 386,933 | 3 | 12,548 | 206 / 83 |
+| fixed 16 | 2382 | 12,566,158 | 161,056 | 210,425 | 16 | 12,548 | 232 / 80 |
+| fixed 32 | 2432 | 13,030,471 | 82,032 | 107,746 | 85 | 12,548 | 264 / 85 |
+| sticky 2 | 2791 | 14,505,670 | 143,750 | 184,487 | 143,751 | 9,645 | 396 / 396 |
+| double 2 | 2413 | 12,685,371 | 345,967 | 448,137 | 1,073 | 12,545 | 235 / 149 |
+
+(Plain B-trees, same branch: peak RSS 4214 MB.) This sweep ran before dead
+sets were freed, so the end sizes include about 7.5 MB of dead sets at age 2.
+
+- Demotions fall about 2x per doubling of the age; peak young entries rise
+  slowly (10.4M to 13.0M of 15.3M tuples). Peak RSS hardly moves: the process
+  peak is set by the other relations.
+- `sticky` keeps 144k keys young for good and ends 4x larger. `double` leaves
+  1,073 keys young and still demotes more than `fixed 8`.
+- `fixed 8` is the best trade-off on this data; the default stays 2 until
+  the timing runs decide.
 
 Non-recursive set-layout relations are filled by single inserts and are not
 frozen (no round boundary is emitted for them yet).
@@ -146,8 +200,9 @@ same relation only.
   concurrently.
 - `insert` takes one mutex per relation. Rules that write a non-recursive
   set-layout relation from a parallel loop therefore serialise on it.
-- `mergeFrom` and the generational pass run on the calling thread at a
-  statement boundary.
+- `mergeFrom` and the generational pass run at a statement boundary; their
+  parallel parts touch disjoint keys (blocks of 64 slots per thread) and
+  disjoint elements, and everything shared is updated serially.
 - Reads never overlap writes of the same relation: a recursive relation is
   written only through `@new` during the loop; a non-recursive relation is not
   read by its own rules; output stores that run asynchronously read a relation
@@ -179,18 +234,13 @@ but in a different order (key-slot order, not sorted).
 - Young sets are sorted vectors (one heap block per young key), frozen sets
   sorted runs in one arena. No bitset or Roaring containers. Single inserts into
   a large young set cost O(set size).
-- Searches through the reverse index or a projection index (`0100`, `0001` for
-  `VarPointsTo`) build their list of (key, element span) entries up front, one
-  allocation per search, also for `!range.empty()` existence checks. Searches
-  that bind the whole key (`0011`, `1111`) allocate nothing.
-- `mergeFrom` and the generational pass are single-threaded: the merge into the
-  full relation does not use the partitioned merge of the combined branch.
-- Dead frozen sets (no key holds them any more) are kept, not freed; the GC log
-  reports them.
+- Interning and promotion (the generational pass apart from the reverse-list
+  pruning) are serial.
 - A key with a very large set is one partition chunk in parallel scans.
 - No interpreter support (the interpreter uses B-trees).
 - The combined branch's partitioned merge and insert buffers do not apply to a
-  set-layout destination (they still apply to its `@new`).
+  set-layout destination (it has its own parallel merge; they still apply to
+  its `@new`).
 
 ## Lessons from the brie test, and how this design answers them
 
@@ -203,17 +253,17 @@ here:
    and sets hold those ids.
 2. **Iteration and range scans** cost brie most (sparse-array iterators,
    `getBoundaries`). Here a key's set is a contiguous sorted array (young vector
-   or arena run); iterating it is a pointer walk. A search that binds the key
-   costs one hash lookup and no allocation.
-3. **malloc/free.** Frozen sets share one arena (no allocation per set; they
-   are never freed). Still allocating: young sets (one vector per young key,
-   reallocated as it grows), and the entry lists of projection and reverse
-   searches. Both are candidates for arenas or thread-local buffers.
+   or arena run); iterating it is a pointer walk. No search allocates: a
+   search that binds the key costs one hash lookup; the others walk lists
+   kept in the relation (projection groups, reverse lists) lazily.
+3. **malloc/free.** Frozen sets share one arena (no allocation per set).
+   Searches allocate nothing. Still allocating: young sets (one vector per
+   young key; the merge swaps in a scratch buffer, so it reallocates at most
+   once per key and round).
 4. **Parallel paths.** `@new` and `@delta` stay B-trees, so per-thread insert
    buffers and partitioned merges still apply to them, and rules still run as
    parallel loops over the full relation (`partition()`). The merge of `@new`
-   into the set-layout relation is serial; this is the main gap, and it can be
-   split by key slot.
+   into the set-layout relation runs in parallel, split by key slot.
 5. **Delta/new index orders.** Soufflé picks the `@delta`/`@new` indexes on
    their own searches (e.g. `[3,2,1,0]`, `[1,0,3,2]`), independent of the full
    relation's. Here they are separate B-tree relations with their own index
@@ -228,7 +278,9 @@ here:
 | `setlayout(k1, .., kn)` (relation qualifier) | store the relation as keys -> sets |
 | `SOUFFLE_SETLAYOUT_AGE=n` (run time) | rounds a key must stay unchanged before it is frozen (default 2) |
 | `SOUFFLE_SETLAYOUT_GC=off` (run time) | never freeze |
-| `SOUFFLE_SETLAYOUT_LOG=all` or `=<name part>` (run time) | one line per round on stderr: tuples, keys, elements, young/old keys, young entries, live and dead sets, promotions and demotions, bytes |
+| `SOUFFLE_SETLAYOUT_POLICY=fixed\|sticky\|double` (run time) | when keys are frozen again after a demotion (default fixed) |
+| `SOUFFLE_SETLAYOUT_PAR_MIN=n` (run time) | smallest merge that runs in parallel (default 4096) |
+| `SOUFFLE_SETLAYOUT_LOG=all` or `=<name part>` (run time) | one line per round on stderr: tuples, keys, elements, young/old keys, young entries, live, dead and freed sets, arena size, promotions and demotions, bytes |
 
 ## Tests
 

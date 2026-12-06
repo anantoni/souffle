@@ -345,6 +345,13 @@ public:
         const uint32_t* e;
     };
 
+    /**
+     * How a range enumerates its keys: a slot interval (scans), a list of slots (part of the
+     * key bound), one entry (the whole key bound), or the holders of elements via the reverse
+     * index (payload bound). No mode allocates: lists point into the relation.
+     */
+    enum class Mode { Interval, SlotList, Single, Holders };
+
     class Range;
 
     class iterator {
@@ -369,7 +376,8 @@ public:
             return *this;
         }
         bool operator==(const iterator& o) const {
-            return idx == o.idx && cur == o.cur;
+            if (atEnd || o.atEnd) return atEnd == o.atEnd;
+            return i == o.i && ui == o.ui && pi == o.pi && cur == o.cur;
         }
         bool operator!=(const iterator& o) const {
             return !(*this == o);
@@ -380,36 +388,108 @@ public:
         friend class SetLayoutRelation;
 
         const SetLayoutRelation* rel = nullptr;
-        const std::vector<Entry>* entries = nullptr;  // nullptr: slots [idx, to) of the relation
-        std::size_t idx = 0;
-        std::size_t to = 0;
+        Mode mode = Mode::Interval;
+        // position: Interval: slot i; SlotList: list[i]; Single: i == 0;
+        // Holders: element list[i] (or list[0] when unitsOuter), unit ui, slot pi in the unit
+        std::size_t i = 0;
+        std::size_t to = 0;  // end of the outer index (i, or ui when unitsOuter)
+        std::size_t ui = 0;
+        std::size_t pi = 0;
+        const uint32_t* list = nullptr;
+        bool unitsOuter = false;
+        Entry one{0, nullptr, nullptr};
+        bool atEnd = true;
+        uint32_t slot = 0;
         const uint32_t* cur = nullptr;
         const uint32_t* end = nullptr;
-        uint32_t slot = 0;
-        bool single = false;             // the one entry is `one` (key searches: no allocation)
-        Entry one{0, nullptr, nullptr};
-        t_tuple bound{};                 // filter values (equality columns of mask)
-        uint64_t keyMask = 0;            // bit j: key column j must equal bound
-        uint64_t payMask = 0;            // bit j: payload column j must equal bound
+        t_tuple bound{};       // filter values (equality columns of mask)
+        uint64_t keyMask = 0;  // bit j: key column j must equal bound
+        uint64_t payMask = 0;  // bit j: payload column j must equal bound
         t_tuple value{};
 
-        bool loadEntry() {
-            if (single || entries != nullptr) {
-                const Entry& en = single ? one : (*entries)[idx];
-                slot = en.slot;
-                cur = en.b;
-                end = en.e;
-            } else {
-                slot = static_cast<uint32_t>(idx);
-                rel->span(slot, cur, end);
+        uint32_t holderElem() const {
+            return unitsOuter ? list[0] : list[static_cast<std::size_t>(i)];
+        }
+
+        /**
+         * Holders: move (i, ui, pi) to the next existing candidate. Units of element e are its
+         * frozen sets revOld[e][0..n) followed by its young keys (unit n). False at the end.
+         */
+        bool holdersNormalize() {
+            while (true) {
+                if (unitsOuter) {
+                    if (ui >= to) return false;
+                } else if (i >= to) {
+                    return false;
+                }
+                const uint32_t e = holderElem();
+                const auto& ro = rel->revOld[e];
+                if (ui < ro.size()) {
+                    const FrozenSet& st = rel->sets[ro[ui]];
+                    if (st.refs > 0 && pi < st.keys.size()) return true;
+                } else if (ui == ro.size()) {
+                    if (pi < rel->revYoung[e].size()) return true;
+                } else if (!unitsOuter) {
+                    ++i;
+                    ui = 0;
+                    pi = 0;
+                    continue;
+                }
+                ++ui;
+                pi = 0;
             }
+        }
+
+        bool positionValid() {
+            if (mode == Mode::Holders) return holdersNormalize();
+            return i < to;
+        }
+
+        void step() {
+            if (mode == Mode::Holders) {
+                ++pi;
+            } else {
+                ++i;
+            }
+        }
+
+        /** Load the entry at the current (valid) position; false if it fails the key filter. */
+        bool load() {
+            switch (mode) {
+                case Mode::Interval:
+                    slot = static_cast<uint32_t>(i);
+                    rel->span(slot, cur, end);
+                    break;
+                case Mode::SlotList:
+                    slot = list[i];
+                    rel->span(slot, cur, end);
+                    break;
+                case Mode::Single:
+                    slot = one.slot;
+                    cur = one.b;
+                    end = one.e;
+                    break;
+                case Mode::Holders: {
+                    const uint32_t e = holderElem();
+                    const auto& ro = rel->revOld[e];
+                    if (ui < ro.size()) {
+                        const uint32_t sid = ro[ui];
+                        slot = rel->sets[sid].keys[pi];
+                        if (rel->keyState[slot] != sid) return false;  // stale: the key left the set
+                    } else {
+                        slot = rel->revYoung[e][pi];
+                    }
+                    cur = &rel->elemIds[e];
+                    end = cur + 1;
+                    break;
+                }
+            }
+            const RamDomain* k = rel->keys.row(slot);
             if (keyMask != 0) {
-                const RamDomain* k = rel->keys.row(slot);
                 for (std::size_t j = 0; j < rel->keyCols.size(); j++) {
                     if (((keyMask >> j) & 1) && k[j] != bound[rel->keyCols[j]]) return false;
                 }
             }
-            const RamDomain* k = rel->keys.row(slot);
             for (std::size_t j = 0; j < rel->keyCols.size(); j++) {
                 value[rel->keyCols[j]] = k[j];
             }
@@ -429,32 +509,33 @@ public:
             return true;
         }
 
-        /** Move to the first matching tuple at or after (idx, cur). */
+        /** From the current position on, load the first entry that passes the key filter. */
+        void findEntry() {
+            while (positionValid()) {
+                if (load()) return;
+                step();
+            }
+            atEnd = true;
+            cur = end = nullptr;
+        }
+
+        /** Move to the first matching tuple at or after the current element. */
         void settle() {
             while (true) {
                 while (cur != end) {
                     if (elemMatches(*cur)) return;
                     ++cur;
                 }
-                ++idx;
-                if (!startEntries()) return;
+                step();
+                findEntry();
+                if (atEnd) return;
             }
-        }
-
-        /** Load entries from idx on until one passes the key filter; false at the end. */
-        bool startEntries() {
-            while (idx < to) {
-                if (loadEntry()) return true;
-                ++idx;
-            }
-            cur = nullptr;
-            end = nullptr;
-            idx = to;
-            return false;
         }
 
         void first() {
-            if (startEntries()) settle();
+            atEnd = false;
+            findEntry();
+            if (!atEnd) settle();
         }
     };
 
@@ -462,17 +543,19 @@ public:
     public:
         iterator begin() const {
             iterator it = proto();
-            it.idx = from;
+            if (mode == Mode::Holders && unitsOuter) {
+                it.ui = from;
+            } else {
+                it.i = from;
+            }
             it.first();
             return it;
         }
         iterator end() const {
-            iterator it = proto();
-            it.idx = to;
-            return it;
+            return proto();  // atEnd
         }
         bool empty() const {
-            return begin() == end();
+            return begin().atEnd;
         }
         std::vector<Range> partition(std::size_t parts = 0) const {
             if (parts == 0) parts = 400;
@@ -492,9 +575,9 @@ public:
     private:
         friend class SetLayoutRelation;
         const SetLayoutRelation* rel = nullptr;
-        std::shared_ptr<std::vector<Entry>> entries;
-        std::shared_ptr<std::vector<uint32_t>> store;
-        bool single = false;
+        Mode mode = Mode::Interval;
+        const uint32_t* list = nullptr;
+        bool unitsOuter = false;
         Entry one{0, nullptr, nullptr};
         t_tuple bound{};
         uint64_t keyMask = 0;
@@ -505,10 +588,11 @@ public:
         iterator proto() const {
             iterator it;
             it.rel = rel;
-            it.entries = entries.get();
-            it.to = to;
-            it.single = single;
+            it.mode = mode;
+            it.list = list;
+            it.unitsOuter = unitsOuter;
             it.one = one;
+            it.to = to;
             it.bound = bound;
             it.keyMask = keyMask;
             it.payMask = payMask;
@@ -549,7 +633,7 @@ public:
         return r;
     }
 
-    /** Tuples matching `lower` on the equality columns of search number `routeNo`. */
+    /** Tuples matching `lower` on the equality columns of search number `routeNo`. No allocation. */
     Range range(std::size_t routeNo, const t_tuple& lower) const {
         const RouteInfo& ri = routes[routeNo];
         Range r;
@@ -564,11 +648,9 @@ public:
                 r.to = keys.rows();
                 return r;
             case Route::Key: {
+                r.mode = Mode::Single;
                 r.payMask = ri.payMask;
-                // at most one entry, kept inline: no allocation
                 uint32_t s = keys.find(kv);
-                r.single = true;
-                r.to = 0;
                 if (s != NONE) {
                     Entry en{s, nullptr, nullptr};
                     span(s, en.b, en.e);
@@ -588,38 +670,34 @@ public:
                 return r;
             }
             case Route::KeyProj: {
+                r.mode = Mode::SlotList;
                 r.keyMask = ri.keyMask;
                 r.payMask = ri.payMask;
-                auto ents = std::make_shared<std::vector<Entry>>();
                 if (const auto* g = keys.lookupProjection(ri.proj, kv)) {
-                    ents->reserve(g->size());
-                    for (uint32_t s : *g) {
-                        Entry en{s, nullptr, nullptr};
-                        span(s, en.b, en.e);
-                        ents->push_back(en);
-                    }
+                    r.list = g->data();
+                    r.to = g->size();
                 }
-                r.entries = ents;
-                r.to = ents->size();
                 return r;
             }
-            case Route::PayloadExact:
-            case Route::PayloadProj: {
+            case Route::PayloadExact: {
+                r.mode = Mode::Holders;
                 r.keyMask = ri.keyMask;
-                auto store = std::make_shared<std::vector<uint32_t>>();
-                if (ri.route == Route::PayloadExact) {
-                    uint32_t e = elems.find(pv);
-                    if (e != NONE) store->push_back(e);
-                } else if (const auto* g = elems.lookupProjection(ri.proj, pv)) {
-                    *store = *g;
+                uint32_t e = elems.find(pv);
+                if (e != NONE) {
+                    // one element: split by its units (frozen sets, then young keys)
+                    r.list = &elemIds[e];
+                    r.unitsOuter = true;
+                    r.to = revOld[e].size() + 1;
                 }
-                auto ents = std::make_shared<std::vector<Entry>>();
-                for (const uint32_t& e : *store) {
-                    holders(e, [&](uint32_t s) { ents->push_back(Entry{s, &e, &e + 1}); });
+                return r;
+            }
+            case Route::PayloadProj: {
+                r.mode = Mode::Holders;
+                r.keyMask = ri.keyMask;
+                if (const auto* g = elems.lookupProjection(ri.proj, pv)) {
+                    r.list = g->data();
+                    r.to = g->size();
                 }
-                r.store = store;
-                r.entries = ents;
-                r.to = ents->size();
                 return r;
             }
         }
@@ -830,6 +908,8 @@ public:
         revOld.shrink_to_fit();
         revYoung.clear();
         revYoung.shrink_to_fit();
+        elemIds.clear();
+        elemIds.shrink_to_fit();
         numTuples = 0;
         youngEntries = 0;
         deadEntries = 0;
@@ -1101,6 +1181,7 @@ private:
         if (created && needReverse) {
             revOld.emplace_back();
             revYoung.emplace_back();
+            elemIds.push_back(e);
         }
         return e;
     }
@@ -1370,6 +1451,7 @@ private:
     // reverse index (needReverse only)
     std::vector<std::vector<uint32_t>> revOld;    // element -> frozen sets containing it
     std::vector<std::vector<uint32_t>> revYoung;  // element -> young keys containing it
+    std::vector<uint32_t> elemIds;                // elemIds[e] == e: element spans for reverse searches
 
     std::size_t numTuples = 0;
     std::size_t deadEntries = 0;  // arena entries of dead, not yet freed sets
