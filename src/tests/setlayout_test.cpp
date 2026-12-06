@@ -136,6 +136,7 @@ TEST(SetLayout, RoundsAgainstStdSet) {
         rel.setAge(age);
         rel.setPolicy(policy);
         rel.setParMin(parMin);  // 0: every merge runs in parallel
+        rel.setStaleMin(age == 1 ? 0 : 65536);  // age 1: compact the reverse lists eagerly
         std::set<t_tuple> expected;
         // a non-recursive start: single inserts
         for (int i = 0; i < 300; i++) {

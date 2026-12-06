@@ -44,6 +44,7 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -323,6 +324,8 @@ public:
         }
         if (const char* a = std::getenv("SOUFFLE_SETLAYOUT_AGE")) age = std::strtoul(a, nullptr, 10);
         if (const char* g = std::getenv("SOUFFLE_SETLAYOUT_GC")) gcOn = std::string(g) != "off";
+        timesOn = std::getenv("SOUFFLE_SETLAYOUT_TIMES") != nullptr;
+        if (const char* d = std::getenv("SOUFFLE_SETLAYOUT_STALE_DIV")) staleDiv = std::max(1ul, std::strtoul(d, nullptr, 10));
         if (const char* m = std::getenv("SOUFFLE_SETLAYOUT_PAR_MIN")) parMin = std::strtoul(m, nullptr, 10);
         if (const char* p = std::getenv("SOUFFLE_SETLAYOUT_POLICY")) {
             std::string ps(p);
@@ -331,6 +334,16 @@ public:
         if (const char* l = std::getenv("SOUFFLE_SETLAYOUT_LOG")) {
             logOn = std::string(l) == "all" || std::string(l).find(this->name) != std::string::npos ||
                     std::string(l) == "1";
+        }
+    }
+
+    ~SetLayoutRelation() {
+        if (timesOn) {
+            std::fprintf(stderr,
+                    "setlayout-times %s merges %zu lookup %.3f number %.3f merge %.3f book %.3f revadd %.3f "
+                    "gc-promote %.3f gc-prune %.3f gc-free %.3f total %.3f\n",
+                    name.c_str(), stats.rounds, times[0], times[1], times[2], times[3], times[4], times[5],
+                    times[6], times[7], times[0] + times[1] + times[2] + times[3] + times[4] + times[5] + times[6] + times[7]);
         }
     }
 
@@ -477,7 +490,9 @@ public:
                         slot = rel->sets[sid].keys[pi];
                         if (rel->keyState[slot] != sid) return false;  // stale: the key left the set
                     } else {
-                        slot = rel->revYoung[e][pi];
+                        const YRef y = rel->revYoung[e][pi];
+                        if (rel->keyState[y.s] != YOUNG || rel->youngGen[y.s] != y.gen) return false;  // stale
+                        slot = y.s;
                     }
                     cur = &rel->elemIds[e];
                     end = cur + 1;
@@ -777,6 +792,7 @@ public:
         // tuples whose key or element is new: created serially below
         std::vector<std::vector<t_tuple>> misses(T);
 
+        tick();
         // 1. look up slots and element ids (read-only, in parallel over the source)
         auto lookup = [&](std::size_t t, const auto& tup) {
             t_tuple tt;
@@ -793,6 +809,7 @@ public:
             }
         };
         forEachPart(src, T, lookup);
+        tock(0);
 
         // 2. create the new keys and elements (serial: the hash tables grow)
         for (auto& m : misses) {
@@ -806,6 +823,7 @@ public:
             }
             std::vector<t_tuple>().swap(m);
         }
+        tock(1);
 
         // 3. merge each key's new elements into its young set (in parallel, by key owner)
         std::vector<MergeLocal> local(T, MergeLocal(needReverse ? T : 0));
@@ -853,6 +871,7 @@ public:
             }
         };
         runParallel(T, mergeOwned);
+        tock(2);
 
         // 4. book-keeping that touches shared state
         for (auto& L : local) {
@@ -864,14 +883,16 @@ public:
                 stats.demotions++;
             }
         }
+        tock(3);
         // 5. young reverse lists, in parallel by element owner ((e / 16) % T)
         if (needReverse) {
             runParallel(T, [&](std::size_t owner) {
                 for (auto& L : local) {
-                    for (auto [e, s] : L.revAdds[owner]) revYoung[e].push_back(s);
+                    for (auto [e, s] : L.revAdds[owner]) revYoung[e].push_back(YRef{s, youngGen[s]});
                 }
             });
         }
+        tock(4);
         endRound();
     }
 
@@ -908,6 +929,9 @@ public:
         revOld.shrink_to_fit();
         revYoung.clear();
         revYoung.shrink_to_fit();
+        youngGen.clear();
+        youngGen.shrink_to_fit();
+        staleYoung = 0;
         elemIds.clear();
         elemIds.shrink_to_fit();
         numTuples = 0;
@@ -954,9 +978,9 @@ public:
         b += arena.capacity() * 4;
         for (const auto& st : sets) b += st.keys.capacity() * 4;
         b += revOld.capacity() * sizeof(std::vector<uint32_t>) +
-             revYoung.capacity() * sizeof(std::vector<uint32_t>);
+             revYoung.capacity() * sizeof(std::vector<YRef>) + youngGen.capacity() * 4;
         for (const auto& v : revOld) b += v.capacity() * 4;
-        for (const auto& v : revYoung) b += v.capacity() * 4;
+        for (const auto& v : revYoung) b += v.capacity() * sizeof(YRef);
         return b;
     }
 
@@ -1056,6 +1080,11 @@ public:
     /** Rounds a key must stay unchanged before it is frozen (default 8, env SOUFFLE_SETLAYOUT_AGE). */
     void setAge(std::size_t a) {
         age = a;
+    }
+
+    /** Stale young reverse entries tolerated beyond half the live ones (default 65536). */
+    void setStaleMin(std::size_t n) {
+        staleMin = n;
     }
 
     void setPolicy(Policy p) {
@@ -1158,8 +1187,8 @@ private:
                 if (keyState[s] == sid) f(s);
             }
         }
-        for (uint32_t s : revYoung[e]) {
-            f(s);
+        for (const YRef& y : revYoung[e]) {
+            if (keyState[y.s] == YOUNG && youngGen[y.s] == y.gen) f(y.s);
         }
     }
 
@@ -1171,6 +1200,7 @@ private:
             youngFp.push_back(0);
             lastChange.push_back(static_cast<uint32_t>(round));
             demotes.push_back(0);
+            youngGen.push_back(0);
             youngSlots.push_back(s);
         }
         return s;
@@ -1192,7 +1222,7 @@ private:
         lastChange[s] = static_cast<uint32_t>(round);
         numTuples++;
         youngEntries++;
-        if (needReverse) revYoung[e].push_back(s);
+        if (needReverse) revYoung[e].push_back(YRef{s, youngGen[s]});
     }
 
     /** Per-thread results of the parallel part of mergeFrom. */
@@ -1268,6 +1298,7 @@ private:
         young[s].assign(b, e);
         youngFp[s] = sets[sid].fp;
         keyState[s] = YOUNG;
+        youngGen[s]++;
         if (demotes[s] < 255) demotes[s]++;
         L.youngEntries += static_cast<std::size_t>(e - b);
         L.demoted.emplace_back(s, sid);
@@ -1288,18 +1319,19 @@ private:
         youngFp[s] = st.fp;
         if (--st.refs == 0) deadEntries += st.size;
         keyState[s] = YOUNG;
+        youngGen[s]++;
         if (demotes[s] < 255) demotes[s]++;
         youngSlots.push_back(s);
         youngEntries += st.size;
         if (needReverse) {
-            for (const uint32_t* p = b; p != e; ++p) revYoung[*p].push_back(s);
+            for (const uint32_t* p = b; p != e; ++p) revYoung[*p].push_back(YRef{s, youngGen[s]});
         }
         stats.demotions++;
     }
 
     void gc() {
+        tick();
         std::vector<uint32_t> stillYoung;
-        std::vector<uint32_t> touchedElems;
         std::size_t promoted = 0;
         for (uint32_t s : youngSlots) {
             // merges since the last change of s (round was already advanced)
@@ -1307,26 +1339,35 @@ private:
                 stillYoung.push_back(s);
                 continue;
             }
-            promote(s, touchedElems);
+            promote(s);
             promoted++;
         }
         youngSlots.swap(stillYoung);
-        if (needReverse && promoted > 0) {
-            // drop the promoted keys from the young reverse lists
-            std::sort(touchedElems.begin(), touchedElems.end());
-            touchedElems.erase(std::unique(touchedElems.begin(), touchedElems.end()), touchedElems.end());
-            const std::size_t T = mergeThreads(touchedElems.size());
+        tock(5);
+        // the promoted keys' young reverse entries are now stale (checked by generation on read);
+        // compact all lists once stale entries outnumber half the live ones (amortised O(1) per entry)
+        if (needReverse && staleYoung > youngEntries / staleDiv + staleMin) {
+            const std::size_t T = mergeThreads(revYoung.size());
             runParallel(T, [&](std::size_t t) {
-                for (std::size_t i = t; i < touchedElems.size(); i += T) {
-                    auto& v = revYoung[touchedElems[i]];
+                for (std::size_t i = t; i < revYoung.size(); i += T) {
+                    auto& v = revYoung[i];
                     v.erase(std::remove_if(v.begin(), v.end(),
-                                    [&](uint32_t s) { return keyState[s] != YOUNG; }),
+                                    [&](const YRef& y) {
+                                        return keyState[y.s] != YOUNG || youngGen[y.s] != y.gen;
+                                    }),
                             v.end());
-                    if (v.empty()) std::vector<uint32_t>().swap(v);
+                    if (v.empty()) {
+                        std::vector<YRef>().swap(v);
+                    } else if (v.capacity() > 2 * v.size() + 16) {
+                        v.shrink_to_fit();
+                    }
                 }
             });
+            staleYoung = 0;
         }
+        tock(6);
         if (deadEntries > 0 && deadEntries * 4 >= arena.size()) freeDeadSets();
+        tock(7);
     }
 
     /**
@@ -1389,7 +1430,7 @@ private:
         }
     }
 
-    void promote(uint32_t s, std::vector<uint32_t>& touchedElems) {
+    void promote(uint32_t s) {
         std::vector<uint32_t>& v = young[s];
         const uint64_t fp = youngFp[s];
         const uint64_t h = setlayout::mix64(fp);
@@ -1418,7 +1459,7 @@ private:
         st.refs++;
         if (needReverse) {
             st.keys.push_back(s);
-            touchedElems.insert(touchedElems.end(), v.begin(), v.end());
+            staleYoung += v.size();
         }
         keyState[s] = sid;
         youngEntries -= v.size();
@@ -1450,7 +1491,16 @@ private:
 
     // reverse index (needReverse only)
     std::vector<std::vector<uint32_t>> revOld;    // element -> frozen sets containing it
-    std::vector<std::vector<uint32_t>> revYoung;  // element -> young keys containing it
+    /** A young reverse entry: valid while key `s` is young in generation `gen` (else stale). */
+    struct YRef {
+        uint32_t s;
+        uint32_t gen;
+    };
+    std::vector<std::vector<YRef>> revYoung;  // element -> young keys containing it (lazy deletion)
+    std::vector<uint32_t> youngGen;           // per key slot: bumped each time the key becomes young again
+    std::size_t staleYoung = 0;               // stale entries in revYoung
+    std::size_t staleMin = 65536;             // compaction slack (setStaleMin, for tests)
+    std::size_t staleDiv = 8;                 // compact when stale > live / staleDiv + staleMin (env SOUFFLE_SETLAYOUT_STALE_DIV)
     std::vector<uint32_t> elemIds;                // elemIds[e] == e: element spans for reverse searches
 
     std::size_t numTuples = 0;
@@ -1459,6 +1509,19 @@ private:
     std::size_t round = 0;
     std::size_t age = 8;
     std::size_t parMin = 4096;
+    bool timesOn = false;
+    double times[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // seconds per phase of mergeFrom and gc
+    std::chrono::steady_clock::time_point tick0;
+    void tick() {
+        if (timesOn) tick0 = std::chrono::steady_clock::now();
+    }
+    void tock(int phase) {
+        if (timesOn) {
+            auto now = std::chrono::steady_clock::now();
+            times[phase] += std::chrono::duration<double>(now - tick0).count();
+            tick0 = now;
+        }
+    }
     Policy policy = Policy::Fixed;
     std::vector<uint8_t> demotes;  // per key slot: demotions so far (saturating)
     bool gcOn = true;
