@@ -1,0 +1,1125 @@
+/*
+ * Souffle - A Datalog Compiler
+ * Copyright (c) 2026, The Souffle Developers. All rights reserved
+ * Licensed under the Universal Permissive License v 1.0 as shown at:
+ * - https://opensource.org/licenses/UPL
+ * - <souffle root>/licenses/SOUFFLE-UPL.txt
+ */
+
+/************************************************************************
+ *
+ * @file SetLayout.h
+ *
+ * "Set layout" relation: R(k1..kn, p1..pm) stored as keys -> set of elements.
+ * See docs/set-layout.md.
+ *
+ *  - ELEMENTS: every distinct payload tuple (p1..pm) gets a dense element id.
+ *  - KEYS:     every distinct key tuple gets a dense slot. A slot holds either a
+ *              young set (a sorted vector of element ids, still changing) or the
+ *              id of an old, frozen, shared set.
+ *  - SETS:     frozen sets, deduplicated by content (hash-consing); each has a
+ *              fingerprint, the wrapping sum of mix(e) over its elements, which is
+ *              order-independent and maintained incrementally for young sets.
+ *  - REVERSE:  element -> frozen sets containing it -> keys holding the set, and
+ *              element -> young keys containing it. Built only when a search binds
+ *              payload columns without binding all key columns.
+ *
+ * A generational pass (gc) runs at the end of every mergeFrom() (the merge of
+ * @new into the full relation, i.e. the round boundary of semi-naive evaluation,
+ * where no other thread touches the relation). It freezes keys that did not
+ * change for `age` rounds, interning their sets.
+ *
+ * Thread safety: reads (contains, ranges, iteration) are lock-free and may run
+ * concurrently with each other. insert() takes a mutex. Reads must not run
+ * concurrently with writes; Soufflé's statement structure guarantees that.
+ *
+ ***********************************************************************/
+
+#pragma once
+
+#include "souffle/RamTypes.h"
+#include "souffle/utility/ContainerUtil.h"
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace souffle {
+namespace setlayout {
+
+inline uint64_t mix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+inline uint64_t hashValues(const RamDomain* v, std::size_t n) {
+    uint64_t h = 0x84222325cbf29ce4ULL ^ n;
+    for (std::size_t i = 0; i < n; i++) {
+        h = mix64(h ^ static_cast<uint32_t>(v[i]));
+    }
+    return h;
+}
+
+/** Contribution of one element to a set fingerprint. */
+inline uint64_t elemFingerprint(uint32_t e) {
+    return mix64(0x5bd1e9955bd1e995ULL ^ e);
+}
+
+/**
+ * Open-addressing hash table of 32-bit ids. The values behind an id live with the
+ * owner; lookups pass the hash and an equality test on ids.
+ */
+class IdTable {
+public:
+    static constexpr uint32_t NONE = 0xFFFFFFFFu;
+
+    template <typename Eq>
+    uint32_t find(uint64_t h, Eq&& eq) const {
+        if (ids.empty()) return NONE;
+        const uint32_t tag = static_cast<uint32_t>(h >> 32);
+        std::size_t i = h & mask;
+        while (true) {
+            uint32_t id = ids[i];
+            if (id == NONE) return NONE;
+            if (tags[i] == tag && eq(id)) return id;
+            i = (i + 1) & mask;
+        }
+    }
+
+    /** Insert an id that is not present. hashOf(id) recomputes hashes when growing. */
+    template <typename HashOf>
+    void insert(uint64_t h, uint32_t id, HashOf&& hashOf) {
+        if ((count + 1) * 10 > ids.size() * 7) {
+            grow(hashOf);
+        }
+        place(h, id);
+        count++;
+    }
+
+    void clear() {
+        ids.clear();
+        tags.clear();
+        count = 0;
+        mask = 0;
+    }
+
+    std::size_t size() const {
+        return count;
+    }
+
+    std::size_t memoryBytes() const {
+        return ids.capacity() * 4 + tags.capacity() * 4;
+    }
+
+private:
+    void place(uint64_t h, uint32_t id) {
+        std::size_t i = h & mask;
+        while (ids[i] != NONE) {
+            i = (i + 1) & mask;
+        }
+        ids[i] = id;
+        tags[i] = static_cast<uint32_t>(h >> 32);
+    }
+
+    template <typename HashOf>
+    void grow(HashOf&& hashOf) {
+        std::size_t cap = ids.empty() ? 64 : ids.size() * 2;
+        std::vector<uint32_t> old;
+        old.swap(ids);
+        tags.assign(cap, 0);
+        ids.assign(cap, NONE);
+        mask = cap - 1;
+        for (uint32_t id : old) {
+            if (id != NONE) place(hashOf(id), id);
+        }
+    }
+
+    std::vector<uint32_t> ids;
+    std::vector<uint32_t> tags;
+    std::size_t count = 0;
+    std::size_t mask = 0;
+};
+
+/**
+ * Flat store of fixed-width value rows (key tuples or payload tuples) with a hash
+ * index from row contents to row id, plus optional projection indexes: for a subset
+ * of the columns, row groups with equal projected values.
+ */
+class RowStore {
+public:
+    explicit RowStore(std::size_t width) : width(width) {}
+
+    std::size_t rows() const {
+        return n;
+    }
+
+    const RamDomain* row(uint32_t id) const {
+        return &vals[static_cast<std::size_t>(id) * width];
+    }
+
+    uint32_t find(const RamDomain* v) const {
+        const uint64_t h = hashValues(v, width);
+        return table.find(h, [&](uint32_t id) { return std::memcmp(row(id), v, width * sizeof(RamDomain)) == 0; });
+    }
+
+    /** Returns (id, created). */
+    std::pair<uint32_t, bool> findOrAdd(const RamDomain* v) {
+        const uint64_t h = hashValues(v, width);
+        uint32_t id = table.find(
+                h, [&](uint32_t i) { return std::memcmp(row(i), v, width * sizeof(RamDomain)) == 0; });
+        if (id != IdTable::NONE) return {id, false};
+        id = static_cast<uint32_t>(n++);
+        vals.insert(vals.end(), v, v + width);
+        table.insert(h, id, [&](uint32_t i) { return hashValues(row(i), width); });
+        for (auto& p : projections) {
+            p.add(*this, id);
+        }
+        return {id, true};
+    }
+
+    /** Add a projection index on the given columns (0-based within the row); returns its number. */
+    std::size_t addProjection(const std::vector<std::size_t>& cols) {
+        for (std::size_t i = 0; i < projections.size(); i++) {
+            if (projections[i].cols == cols) return i;
+        }
+        projections.emplace_back();
+        projections.back().cols = cols;
+        for (uint32_t id = 0; id < n; id++) {
+            projections.back().add(*this, id);
+        }
+        return projections.size() - 1;
+    }
+
+    /** Rows whose projected columns equal v[cols[i]] (v is a full row); nullptr if none. */
+    const std::vector<uint32_t>* lookupProjection(std::size_t p, const RamDomain* v) const {
+        return projections[p].lookup(*this, v);
+    }
+
+    void clear() {
+        vals.clear();
+        vals.shrink_to_fit();
+        table.clear();
+        n = 0;
+        for (auto& p : projections) {
+            p.table.clear();
+            p.groups.clear();
+            p.groups.shrink_to_fit();
+        }
+    }
+
+    std::size_t memoryBytes() const {
+        std::size_t b = vals.capacity() * sizeof(RamDomain) + table.memoryBytes();
+        for (auto& p : projections) {
+            b += p.table.memoryBytes() + p.groups.capacity() * sizeof(std::vector<uint32_t>);
+            for (auto& g : p.groups) b += g.capacity() * 4;
+        }
+        return b;
+    }
+
+private:
+    struct Projection {
+        std::vector<std::size_t> cols;
+        IdTable table;  // group id, hashed on the projected values of its first row
+        std::vector<std::vector<uint32_t>> groups;
+
+        uint64_t hashOf(const RamDomain* r) const {
+            uint64_t h = 0x9ae16a3b2f90404fULL;
+            for (auto c : cols) h = mix64(h ^ static_cast<uint32_t>(r[c]));
+            return h;
+        }
+        bool same(const RamDomain* a, const RamDomain* b) const {
+            for (auto c : cols) {
+                if (a[c] != b[c]) return false;
+            }
+            return true;
+        }
+        void add(const RowStore& s, uint32_t id) {
+            const RamDomain* r = s.row(id);
+            const uint64_t h = hashOf(r);
+            uint32_t g = table.find(h, [&](uint32_t gi) { return same(s.row(groups[gi][0]), r); });
+            if (g == IdTable::NONE) {
+                g = static_cast<uint32_t>(groups.size());
+                groups.emplace_back();
+                table.insert(h, g, [&](uint32_t gi) { return hashOf(s.row(groups[gi][0])); });
+            }
+            groups[g].push_back(id);
+        }
+        const std::vector<uint32_t>* lookup(const RowStore& s, const RamDomain* v) const {
+            const uint64_t h = hashOf(v);
+            uint32_t g = table.find(h, [&](uint32_t gi) { return same(s.row(groups[gi][0]), v); });
+            return g == IdTable::NONE ? nullptr : &groups[g];
+        }
+    };
+
+    std::size_t width;
+    std::size_t n = 0;
+    std::vector<RamDomain> vals;
+    IdTable table;
+    std::vector<Projection> projections;
+};
+
+/** Counters of one relation, cumulative unless noted. */
+struct Stats {
+    std::size_t rounds = 0;
+    std::size_t promotions = 0;  // young -> old
+    std::size_t demotions = 0;   // old -> young ("promotions back")
+    std::size_t internHits = 0;  // promotions that reused an existing set
+    std::size_t setsCreated = 0;
+};
+
+}  // namespace setlayout
+
+/**
+ * The set-layout relation. Arity columns; keyCols are the key columns (in key order),
+ * the rest, in column order, are the payload.
+ */
+template <std::size_t Arity>
+class SetLayoutRelation {
+public:
+    using t_tuple = Tuple<RamDomain, Arity>;
+    using RowStore = setlayout::RowStore;
+    using IdTable = setlayout::IdTable;
+    static constexpr uint32_t NONE = IdTable::NONE;
+    static constexpr uint32_t YOUNG = 0xFFFFFFFEu;  // keyState of a young key
+
+    /** One search the relation must answer: the columns bound by equality. */
+    enum class Route { Scan, Key, PayloadExact, PayloadProj, KeyProj };
+
+    SetLayoutRelation(std::string name, const std::vector<std::size_t>& keyColumns,
+            const std::vector<std::string>& searches)
+            : name(std::move(name)), keyCols(keyColumns), keys(keyColumns.size()),
+              elems(Arity - keyColumns.size()) {
+        assert(!keyCols.empty() && keyCols.size() < Arity);
+        std::vector<bool> isKey(Arity, false);
+        for (auto c : keyCols) isKey[c] = true;
+        for (std::size_t c = 0; c < Arity; c++) {
+            if (!isKey[c]) payCols.push_back(c);
+        }
+        for (const auto& s : searches) {
+            routes.push_back(makeRoute(s));
+        }
+        if (const char* a = std::getenv("SOUFFLE_SETLAYOUT_AGE")) age = std::strtoul(a, nullptr, 10);
+        if (const char* g = std::getenv("SOUFFLE_SETLAYOUT_GC")) gcOn = std::string(g) != "off";
+        if (const char* l = std::getenv("SOUFFLE_SETLAYOUT_LOG")) {
+            logOn = std::string(l) == "all" || std::string(l).find(this->name) != std::string::npos ||
+                    std::string(l) == "1";
+        }
+    }
+
+    SetLayoutRelation(const SetLayoutRelation&) = delete;
+    SetLayoutRelation& operator=(const SetLayoutRelation&) = delete;
+
+    // ------------------------------------------------------------------ ranges
+
+    struct Entry {
+        uint32_t slot;
+        const uint32_t* b;
+        const uint32_t* e;
+    };
+
+    class Range;
+
+    class iterator {
+    public:
+        using iterator_category = std::forward_iterator_tag;
+        using value_type = t_tuple;
+        using difference_type = std::ptrdiff_t;
+        using pointer = const t_tuple*;
+        using reference = const t_tuple&;
+
+        iterator() = default;
+
+        const t_tuple& operator*() const {
+            return value;
+        }
+        const t_tuple* operator->() const {
+            return &value;
+        }
+        iterator& operator++() {
+            ++cur;
+            settle();
+            return *this;
+        }
+        bool operator==(const iterator& o) const {
+            return idx == o.idx && cur == o.cur;
+        }
+        bool operator!=(const iterator& o) const {
+            return !(*this == o);
+        }
+
+    private:
+        friend class Range;
+        friend class SetLayoutRelation;
+
+        const SetLayoutRelation* rel = nullptr;
+        const std::vector<Entry>* entries = nullptr;  // nullptr: slots [idx, to) of the relation
+        std::size_t idx = 0;
+        std::size_t to = 0;
+        const uint32_t* cur = nullptr;
+        const uint32_t* end = nullptr;
+        uint32_t slot = 0;
+        bool single = false;             // the one entry is `one` (key searches: no allocation)
+        Entry one{0, nullptr, nullptr};
+        t_tuple bound{};                 // filter values (equality columns of mask)
+        uint64_t keyMask = 0;            // bit j: key column j must equal bound
+        uint64_t payMask = 0;            // bit j: payload column j must equal bound
+        t_tuple value{};
+
+        bool loadEntry() {
+            if (single || entries != nullptr) {
+                const Entry& en = single ? one : (*entries)[idx];
+                slot = en.slot;
+                cur = en.b;
+                end = en.e;
+            } else {
+                slot = static_cast<uint32_t>(idx);
+                rel->span(slot, cur, end);
+            }
+            if (keyMask != 0) {
+                const RamDomain* k = rel->keys.row(slot);
+                for (std::size_t j = 0; j < rel->keyCols.size(); j++) {
+                    if (((keyMask >> j) & 1) && k[j] != bound[rel->keyCols[j]]) return false;
+                }
+            }
+            const RamDomain* k = rel->keys.row(slot);
+            for (std::size_t j = 0; j < rel->keyCols.size(); j++) {
+                value[rel->keyCols[j]] = k[j];
+            }
+            return true;
+        }
+
+        bool elemMatches(uint32_t e) {
+            const RamDomain* p = rel->elems.row(e);
+            if (payMask != 0) {
+                for (std::size_t j = 0; j < rel->payCols.size(); j++) {
+                    if (((payMask >> j) & 1) && p[j] != bound[rel->payCols[j]]) return false;
+                }
+            }
+            for (std::size_t j = 0; j < rel->payCols.size(); j++) {
+                value[rel->payCols[j]] = p[j];
+            }
+            return true;
+        }
+
+        /** Move to the first matching tuple at or after (idx, cur). */
+        void settle() {
+            while (true) {
+                while (cur != end) {
+                    if (elemMatches(*cur)) return;
+                    ++cur;
+                }
+                ++idx;
+                if (!startEntries()) return;
+            }
+        }
+
+        /** Load entries from idx on until one passes the key filter; false at the end. */
+        bool startEntries() {
+            while (idx < to) {
+                if (loadEntry()) return true;
+                ++idx;
+            }
+            cur = nullptr;
+            end = nullptr;
+            idx = to;
+            return false;
+        }
+
+        void first() {
+            if (startEntries()) settle();
+        }
+    };
+
+    class Range {
+    public:
+        iterator begin() const {
+            iterator it = proto();
+            it.idx = from;
+            it.first();
+            return it;
+        }
+        iterator end() const {
+            iterator it = proto();
+            it.idx = to;
+            return it;
+        }
+        bool empty() const {
+            return begin() == end();
+        }
+        std::vector<Range> partition(std::size_t parts = 0) const {
+            if (parts == 0) parts = 400;
+            std::vector<Range> res;
+            std::size_t n = to - from;
+            if (n == 0) return res;
+            std::size_t step = std::max<std::size_t>(1, (n + parts - 1) / parts);
+            for (std::size_t a = from; a < to; a += step) {
+                Range r = *this;
+                r.from = a;
+                r.to = std::min(to, a + step);
+                res.push_back(r);
+            }
+            return res;
+        }
+
+    private:
+        friend class SetLayoutRelation;
+        const SetLayoutRelation* rel = nullptr;
+        std::shared_ptr<std::vector<Entry>> entries;
+        std::shared_ptr<std::vector<uint32_t>> store;
+        bool single = false;
+        Entry one{0, nullptr, nullptr};
+        t_tuple bound{};
+        uint64_t keyMask = 0;
+        uint64_t payMask = 0;
+        std::size_t from = 0;
+        std::size_t to = 0;
+
+        iterator proto() const {
+            iterator it;
+            it.rel = rel;
+            it.entries = entries.get();
+            it.to = to;
+            it.single = single;
+            it.one = one;
+            it.bound = bound;
+            it.keyMask = keyMask;
+            it.payMask = payMask;
+            return it;
+        }
+    };
+
+    // ------------------------------------------------------------------ reads
+
+    std::size_t size() const {
+        return numTuples;
+    }
+
+    bool empty() const {
+        return numTuples == 0;
+    }
+
+    bool contains(const t_tuple& t) const {
+        RamDomain kv[Arity];
+        RamDomain pv[Arity];
+        splitTuple(t, kv, pv);
+        uint32_t s = keys.find(kv);
+        if (s == NONE) return false;
+        uint32_t e = elems.find(pv);
+        if (e == NONE) return false;
+        const uint32_t* b;
+        const uint32_t* en;
+        span(s, b, en);
+        return std::binary_search(b, en, e);
+    }
+
+    /** All tuples. */
+    Range scan() const {
+        Range r;
+        r.rel = this;
+        r.from = 0;
+        r.to = keys.rows();
+        return r;
+    }
+
+    /** Tuples matching `lower` on the equality columns of search number `routeNo`. */
+    Range range(std::size_t routeNo, const t_tuple& lower) const {
+        const RouteInfo& ri = routes[routeNo];
+        Range r;
+        r.rel = this;
+        r.bound = lower;
+        RamDomain kv[Arity];
+        RamDomain pv[Arity];
+        splitTuple(lower, kv, pv);
+        switch (ri.route) {
+            case Route::Scan:
+                r.from = 0;
+                r.to = keys.rows();
+                return r;
+            case Route::Key: {
+                r.payMask = ri.payMask;
+                // at most one entry, kept inline: no allocation
+                uint32_t s = keys.find(kv);
+                r.single = true;
+                r.to = 0;
+                if (s != NONE) {
+                    Entry en{s, nullptr, nullptr};
+                    span(s, en.b, en.e);
+                    if (ri.allPayload) {
+                        // exact tuple: binary search the element
+                        uint32_t e = elems.find(pv);
+                        const uint32_t* p = e == NONE ? en.e : std::lower_bound(en.b, en.e, e);
+                        if (p != en.e && *p == e) {
+                            r.one = Entry{s, p, p + 1};
+                            r.to = 1;
+                        }
+                    } else {
+                        r.one = en;
+                        r.to = 1;
+                    }
+                }
+                return r;
+            }
+            case Route::KeyProj: {
+                r.keyMask = ri.keyMask;
+                r.payMask = ri.payMask;
+                auto ents = std::make_shared<std::vector<Entry>>();
+                if (const auto* g = keys.lookupProjection(ri.proj, kv)) {
+                    ents->reserve(g->size());
+                    for (uint32_t s : *g) {
+                        Entry en{s, nullptr, nullptr};
+                        span(s, en.b, en.e);
+                        ents->push_back(en);
+                    }
+                }
+                r.entries = ents;
+                r.to = ents->size();
+                return r;
+            }
+            case Route::PayloadExact:
+            case Route::PayloadProj: {
+                r.keyMask = ri.keyMask;
+                auto store = std::make_shared<std::vector<uint32_t>>();
+                if (ri.route == Route::PayloadExact) {
+                    uint32_t e = elems.find(pv);
+                    if (e != NONE) store->push_back(e);
+                } else if (const auto* g = elems.lookupProjection(ri.proj, pv)) {
+                    *store = *g;
+                }
+                auto ents = std::make_shared<std::vector<Entry>>();
+                for (const uint32_t& e : *store) {
+                    holders(e, [&](uint32_t s) { ents->push_back(Entry{s, &e, &e + 1}); });
+                }
+                r.store = store;
+                r.entries = ents;
+                r.to = ents->size();
+                return r;
+            }
+        }
+        return r;
+    }
+
+    iterator begin() const {
+        return scan().begin();
+    }
+    iterator end() const {
+        return scan().end();
+    }
+
+    std::vector<Range> partition() const {
+        return scan().partition();
+    }
+
+    // ------------------------------------------------------------------ fingerprints (for batch-skip)
+
+    /** Fingerprint of the element set of a key; 0 if the key is absent. Equal sets have equal fingerprints. */
+    uint64_t keyFingerprint(const RamDomain* keyValues) const {
+        uint32_t s = keys.find(keyValues);
+        if (s == NONE) return 0;
+        return slotFingerprint(s);
+    }
+
+    uint64_t slotFingerprint(uint32_t s) const {
+        return keyState[s] == YOUNG ? youngFp[s] : sets[keyState[s]].fp;
+    }
+
+    /** Frozen set id of a key (NONE if absent or young). Keys with the same set id have equal sets. */
+    uint32_t keySetId(const RamDomain* keyValues) const {
+        uint32_t s = keys.find(keyValues);
+        if (s == NONE || keyState[s] == YOUNG) return NONE;
+        return keyState[s];
+    }
+
+    uint64_t setFingerprint(uint32_t setId) const {
+        return sets[setId].fp;
+    }
+
+    // ------------------------------------------------------------------ writes
+
+    bool insert(const t_tuple& t) {
+        std::lock_guard<std::mutex> lock(writeMutex);
+        RamDomain kv[Arity];
+        RamDomain pv[Arity];
+        splitTuple(t, kv, pv);
+        uint32_t s = keySlot(kv);
+        uint32_t e = elemId(pv);
+        if (keyState[s] != YOUNG) {
+            const uint32_t* b;
+            const uint32_t* en;
+            setSpan(keyState[s], b, en);
+            if (std::binary_search(b, en, e)) return false;
+            demote(s);
+        }
+        auto& v = young[s];
+        auto it = std::lower_bound(v.begin(), v.end(), e);
+        if (it != v.end() && *it == e) return false;
+        v.insert(it, e);
+        added(s, e);
+        return true;
+    }
+
+    /**
+     * Insert all tuples of src (any iterable of tuples), then close the round: run the
+     * generational pass. Called when no other thread uses this relation.
+     */
+    template <typename Src>
+    void mergeFrom(const Src& src) {
+        std::vector<std::pair<uint32_t, uint32_t>> pairs;
+        {
+            RamDomain kv[Arity];
+            RamDomain pv[Arity];
+            for (const auto& t : src) {
+                t_tuple tt;
+                for (std::size_t i = 0; i < Arity; i++) tt[i] = t[i];
+                splitTuple(tt, kv, pv);
+                pairs.emplace_back(keySlot(kv), elemId(pv));
+            }
+        }
+        std::sort(pairs.begin(), pairs.end());
+        pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+        std::vector<uint32_t> fresh;
+        std::vector<uint32_t> merged;
+        for (std::size_t i = 0; i < pairs.size();) {
+            const uint32_t s = pairs[i].first;
+            std::size_t j = i;
+            fresh.clear();
+            const uint32_t* cb;
+            const uint32_t* ce;
+            span(s, cb, ce);
+            for (; j < pairs.size() && pairs[j].first == s; j++) {
+                if (!std::binary_search(cb, ce, pairs[j].second)) {
+                    fresh.push_back(pairs[j].second);
+                }
+            }
+            i = j;
+            if (fresh.empty()) continue;
+            if (keyState[s] != YOUNG) demote(s);
+            auto& v = young[s];
+            merged.clear();
+            merged.reserve(v.size() + fresh.size());
+            std::merge(v.begin(), v.end(), fresh.begin(), fresh.end(), std::back_inserter(merged));
+            v.assign(merged.begin(), merged.end());
+            for (uint32_t e : fresh) added(s, e);
+        }
+        endRound();
+    }
+
+    /** Close a round: age keys and run the generational pass. */
+    void endRound() {
+        round++;
+        stats.rounds++;
+        if (gcOn) gc();
+        if (logOn) log();
+    }
+
+    void purge() {
+        std::lock_guard<std::mutex> lock(writeMutex);
+        keys.clear();
+        elems.clear();
+        keyState.clear();
+        keyState.shrink_to_fit();
+        young.clear();
+        young.shrink_to_fit();
+        youngFp.clear();
+        youngFp.shrink_to_fit();
+        lastChange.clear();
+        lastChange.shrink_to_fit();
+        youngSlots.clear();
+        youngSlots.shrink_to_fit();
+        sets.clear();
+        sets.shrink_to_fit();
+        arena.clear();
+        arena.shrink_to_fit();
+        intern.clear();
+        revOld.clear();
+        revOld.shrink_to_fit();
+        revYoung.clear();
+        revYoung.shrink_to_fit();
+        numTuples = 0;
+        youngEntries = 0;
+    }
+
+    // ------------------------------------------------------------------ statistics
+
+    struct Snapshot {
+        std::size_t tuples, keys, elems, youngKeys, oldKeys, youngEntries, liveSets, deadSets, liveSetEntries,
+                deadSetEntries, memoryBytes;
+    };
+
+    Snapshot snapshot() const {
+        Snapshot sn{};
+        sn.tuples = numTuples;
+        sn.keys = keys.rows();
+        sn.elems = elems.rows();
+        sn.youngKeys = youngSlots.size();
+        sn.oldKeys = keys.rows() - youngSlots.size();
+        sn.youngEntries = youngEntries;
+        for (const auto& st : sets) {
+            if (st.refs > 0) {
+                sn.liveSets++;
+                sn.liveSetEntries += st.size;
+            } else {
+                sn.deadSets++;
+                sn.deadSetEntries += st.size;
+            }
+        }
+        sn.memoryBytes = memoryBytes();
+        return sn;
+    }
+
+    std::size_t memoryBytes() const {
+        std::size_t b = keys.memoryBytes() + elems.memoryBytes();
+        b += keyState.capacity() * 4 + lastChange.capacity() * 4 + youngFp.capacity() * 8 +
+             youngSlots.capacity() * 4 + young.capacity() * sizeof(std::vector<uint32_t>);
+        for (const auto& v : young) b += v.capacity() * 4;
+        b += sets.capacity() * sizeof(FrozenSet) + intern.memoryBytes();
+        b += arena.capacity() * 4;
+        for (const auto& st : sets) b += st.keys.capacity() * 4;
+        b += revOld.capacity() * sizeof(std::vector<uint32_t>) +
+             revYoung.capacity() * sizeof(std::vector<uint32_t>);
+        for (const auto& v : revOld) b += v.capacity() * 4;
+        for (const auto& v : revYoung) b += v.capacity() * 4;
+        return b;
+    }
+
+    const setlayout::Stats& getStats() const {
+        return stats;
+    }
+
+    void printStatistics(std::ostream& o) const {
+        auto sn = snapshot();
+        o << " arity " << Arity << " setlayout keys " << keyCols.size() << " tuples " << sn.tuples << " keys "
+          << sn.keys << " elements " << sn.elems << " young keys " << sn.youngKeys << " old keys " << sn.oldKeys
+          << " live sets " << sn.liveSets << " set entries " << sn.liveSetEntries << " young entries "
+          << sn.youngEntries << " bytes " << sn.memoryBytes << "\n";
+    }
+
+    void log() const {
+        auto sn = snapshot();
+        std::fprintf(stderr,
+                "setlayout %s round %zu tuples %zu keys %zu elems %zu young_keys %zu old_keys %zu "
+                "young_entries %zu live_sets %zu live_set_entries %zu dead_sets %zu dead_set_entries %zu "
+                "promoted %zu demoted %zu intern_hits %zu promoted_total %zu demoted_total %zu bytes %zu\n",
+                name.c_str(), round, sn.tuples, sn.keys, sn.elems, sn.youngKeys, sn.oldKeys, sn.youngEntries,
+                sn.liveSets, sn.liveSetEntries, sn.deadSets, sn.deadSetEntries,
+                stats.promotions - lastLogged.promotions, stats.demotions - lastLogged.demotions,
+                stats.internHits - lastLogged.internHits, stats.promotions, stats.demotions, sn.memoryBytes);
+        lastLogged = stats;
+    }
+
+    /** Full self-check of all invariants (for tests). Returns an empty string when consistent. */
+    std::string check() const {
+        std::size_t tuples = 0;
+        std::size_t ye = 0;
+        std::size_t ys = 0;
+        std::vector<std::size_t> refs(sets.size(), 0);
+        for (uint32_t s = 0; s < keys.rows(); s++) {
+            const uint32_t* b;
+            const uint32_t* e;
+            span(s, b, e);
+            if (b == e) return "empty key set";
+            if (!std::is_sorted(b, e) || std::adjacent_find(b, e) != e) return "set not strictly sorted";
+            tuples += e - b;
+            uint64_t fp = 0;
+            for (auto* p = b; p != e; ++p) fp += setlayout::elemFingerprint(*p);
+            if (fp != slotFingerprint(s)) return "fingerprint mismatch";
+            if (keyState[s] == YOUNG) {
+                ys++;
+                ye += e - b;
+            } else {
+                refs[keyState[s]]++;
+                if (!young[s].empty()) return "old key with young storage";
+            }
+        }
+        if (tuples != numTuples) return "tuple count mismatch";
+        if (ye != youngEntries) return "young entry count mismatch";
+        if (ys != youngSlots.size()) return "young slot list mismatch";
+        for (std::size_t i = 0; i < sets.size(); i++) {
+            if (refs[i] != sets[i].refs) return "set refcount mismatch";
+        }
+        if (needReverse) {
+            // every (slot, e) pair appears exactly once through holders()
+            for (uint32_t e = 0; e < elems.rows(); e++) {
+                std::vector<uint32_t> hs;
+                holders(e, [&](uint32_t s) { hs.push_back(s); });
+                std::sort(hs.begin(), hs.end());
+                if (std::adjacent_find(hs.begin(), hs.end()) != hs.end()) return "duplicate holder";
+                for (uint32_t s : hs) {
+                    const uint32_t* b;
+                    const uint32_t* en;
+                    span(s, b, en);
+                    if (!std::binary_search(b, en, e)) return "holder without element";
+                }
+                std::size_t cnt = 0;
+                for (uint32_t s = 0; s < keys.rows(); s++) {
+                    const uint32_t* b;
+                    const uint32_t* en;
+                    span(s, b, en);
+                    cnt += std::binary_search(b, en, e) ? 1 : 0;
+                }
+                if (cnt != hs.size()) return "missing holder";
+            }
+        }
+        return "";
+    }
+
+    /** Rounds a key must stay unchanged before it is frozen (default 2, env SOUFFLE_SETLAYOUT_AGE). */
+    void setAge(std::size_t a) {
+        age = a;
+    }
+
+    std::size_t youngKeyCount() const {
+        return youngSlots.size();
+    }
+
+private:
+    struct RouteInfo {
+        Route route = Route::Scan;
+        std::size_t proj = 0;
+        uint64_t keyMask = 0;
+        uint64_t payMask = 0;
+        bool allPayload = false;
+    };
+
+    /** A frozen set: elements arena[off .. off+size), sorted. Frozen sets are never moved or freed. */
+    struct FrozenSet {
+        std::size_t off = 0;
+        uint32_t size = 0;
+        uint64_t fp = 0;
+        std::size_t refs = 0;
+        std::vector<uint32_t> keys;  // slots that held this set (lazy: valid iff keyState[slot] == id)
+    };
+
+    RouteInfo makeRoute(const std::string& sig) {
+        assert(sig.size() == Arity);
+        RouteInfo ri;
+        std::vector<std::size_t> boundKey;
+        std::vector<std::size_t> boundPay;
+        for (std::size_t j = 0; j < keyCols.size(); j++) {
+            if (sig[keyCols[j]] != '0') {
+                boundKey.push_back(j);
+                ri.keyMask |= uint64_t(1) << j;
+            }
+        }
+        for (std::size_t j = 0; j < payCols.size(); j++) {
+            if (sig[payCols[j]] != '0') {
+                boundPay.push_back(j);
+                ri.payMask |= uint64_t(1) << j;
+            }
+        }
+        ri.allPayload = boundPay.size() == payCols.size();
+        if (boundKey.size() == keyCols.size()) {
+            ri.route = Route::Key;
+            ri.keyMask = 0;
+        } else if (ri.allPayload) {
+            ri.route = Route::PayloadExact;
+            ri.payMask = 0;
+            needReverse = true;
+        } else if (!boundKey.empty()) {
+            ri.route = Route::KeyProj;
+            ri.proj = keys.addProjection(boundKey);
+        } else if (!boundPay.empty()) {
+            ri.route = Route::PayloadProj;
+            ri.proj = elems.addProjection(boundPay);
+            ri.payMask = 0;
+            needReverse = true;
+        } else {
+            ri.route = Route::Scan;
+        }
+        return ri;
+    }
+
+    void splitTuple(const t_tuple& t, RamDomain* kv, RamDomain* pv) const {
+        for (std::size_t j = 0; j < keyCols.size(); j++) kv[j] = t[keyCols[j]];
+        for (std::size_t j = 0; j < payCols.size(); j++) pv[j] = t[payCols[j]];
+    }
+
+    void span(uint32_t s, const uint32_t*& b, const uint32_t*& e) const {
+        if (keyState[s] == YOUNG) {
+            b = young[s].data();
+            e = b + young[s].size();
+        } else {
+            setSpan(keyState[s], b, e);
+        }
+    }
+
+    void setSpan(uint32_t sid, const uint32_t*& b, const uint32_t*& e) const {
+        b = arena.data() + sets[sid].off;
+        e = b + sets[sid].size;
+    }
+
+    /** Calls f(slot) for every key holding element e, each exactly once. */
+    template <typename F>
+    void holders(uint32_t e, F&& f) const {
+        for (uint32_t sid : revOld[e]) {
+            const FrozenSet& st = sets[sid];
+            if (st.refs == 0) continue;
+            for (uint32_t s : st.keys) {
+                if (keyState[s] == sid) f(s);
+            }
+        }
+        for (uint32_t s : revYoung[e]) {
+            f(s);
+        }
+    }
+
+    uint32_t keySlot(const RamDomain* kv) {
+        auto [s, created] = keys.findOrAdd(kv);
+        if (created) {
+            keyState.push_back(YOUNG);
+            young.emplace_back();
+            youngFp.push_back(0);
+            lastChange.push_back(static_cast<uint32_t>(round));
+            youngSlots.push_back(s);
+        }
+        return s;
+    }
+
+    uint32_t elemId(const RamDomain* pv) {
+        auto [e, created] = elems.findOrAdd(pv);
+        if (created && needReverse) {
+            revOld.emplace_back();
+            revYoung.emplace_back();
+        }
+        return e;
+    }
+
+    /** Book-keeping after element e was added to the young set of s. */
+    void added(uint32_t s, uint32_t e) {
+        youngFp[s] += setlayout::elemFingerprint(e);
+        lastChange[s] = static_cast<uint32_t>(round);
+        numTuples++;
+        youngEntries++;
+        if (needReverse) revYoung[e].push_back(s);
+    }
+
+    /** An old key is about to change: copy its frozen set into young storage. */
+    void demote(uint32_t s) {
+        const uint32_t sid = keyState[s];
+        FrozenSet& st = sets[sid];
+        const uint32_t* b;
+        const uint32_t* e;
+        setSpan(sid, b, e);
+        young[s].assign(b, e);
+        youngFp[s] = st.fp;
+        st.refs--;
+        keyState[s] = YOUNG;
+        youngSlots.push_back(s);
+        youngEntries += st.size;
+        if (needReverse) {
+            for (const uint32_t* p = b; p != e; ++p) revYoung[*p].push_back(s);
+        }
+        stats.demotions++;
+    }
+
+    void gc() {
+        std::vector<uint32_t> stillYoung;
+        std::vector<uint32_t> touchedElems;
+        std::size_t promoted = 0;
+        for (uint32_t s : youngSlots) {
+            // merges since the last change of s (round was already advanced)
+            if (round - 1 - lastChange[s] < age) {
+                stillYoung.push_back(s);
+                continue;
+            }
+            promote(s, touchedElems);
+            promoted++;
+        }
+        youngSlots.swap(stillYoung);
+        if (needReverse && promoted > 0) {
+            // drop the promoted keys from the young reverse lists
+            std::sort(touchedElems.begin(), touchedElems.end());
+            touchedElems.erase(std::unique(touchedElems.begin(), touchedElems.end()), touchedElems.end());
+            for (uint32_t e : touchedElems) {
+                auto& v = revYoung[e];
+                v.erase(std::remove_if(v.begin(), v.end(), [&](uint32_t s) { return keyState[s] != YOUNG; }),
+                        v.end());
+                if (v.empty()) std::vector<uint32_t>().swap(v);
+            }
+        }
+    }
+
+    void promote(uint32_t s, std::vector<uint32_t>& touchedElems) {
+        std::vector<uint32_t>& v = young[s];
+        const uint64_t fp = youngFp[s];
+        const uint64_t h = setlayout::mix64(fp);
+        uint32_t sid = intern.find(h, [&](uint32_t id) {
+            return sets[id].fp == fp && sets[id].size == v.size() &&
+                   std::equal(v.begin(), v.end(), arena.begin() + sets[id].off);
+        });
+        if (sid == NONE) {
+            sid = static_cast<uint32_t>(sets.size());
+            sets.emplace_back();
+            FrozenSet& st = sets.back();
+            st.off = arena.size();
+            st.size = static_cast<uint32_t>(v.size());
+            arena.insert(arena.end(), v.begin(), v.end());
+            st.fp = fp;
+            intern.insert(h, sid, [&](uint32_t id) { return setlayout::mix64(sets[id].fp); });
+            if (needReverse) {
+                for (uint32_t e : v) revOld[e].push_back(sid);
+            }
+            stats.setsCreated++;
+        } else {
+            stats.internHits++;
+        }
+        FrozenSet& st = sets[sid];
+        st.refs++;
+        if (needReverse) {
+            st.keys.push_back(s);
+            touchedElems.insert(touchedElems.end(), v.begin(), v.end());
+        }
+        keyState[s] = sid;
+        youngEntries -= v.size();
+        std::vector<uint32_t>().swap(v);
+        youngFp[s] = 0;
+        stats.promotions++;
+    }
+
+    std::string name;
+    std::vector<std::size_t> keyCols;
+    std::vector<std::size_t> payCols;
+    std::vector<RouteInfo> routes;
+    bool needReverse = false;
+
+    RowStore keys;
+    RowStore elems;
+
+    // per key slot
+    std::vector<uint32_t> keyState;            // frozen set id, or YOUNG
+    std::vector<std::vector<uint32_t>> young;  // young set (sorted), empty for old keys
+    std::vector<uint64_t> youngFp;             // fingerprint of the young set
+    std::vector<uint32_t> lastChange;          // round of the last change
+    std::vector<uint32_t> youngSlots;          // the young keys
+
+    // frozen sets
+    std::vector<FrozenSet> sets;
+    std::vector<uint32_t> arena;  // elements of all frozen sets, one allocation
+    IdTable intern;  // by fingerprint
+
+    // reverse index (needReverse only)
+    std::vector<std::vector<uint32_t>> revOld;    // element -> frozen sets containing it
+    std::vector<std::vector<uint32_t>> revYoung;  // element -> young keys containing it
+
+    std::size_t numTuples = 0;
+    std::size_t youngEntries = 0;
+    std::size_t round = 0;
+    std::size_t age = 2;
+    bool gcOn = true;
+    bool logOn = false;
+    setlayout::Stats stats;
+    mutable setlayout::Stats lastLogged;
+    std::mutex writeMutex;
+};
+
+}  // namespace souffle
