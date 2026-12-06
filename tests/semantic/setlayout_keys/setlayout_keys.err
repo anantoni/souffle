@@ -1,0 +1,13 @@
+Error: Set-layout key z is not an attribute of relation A in file setlayout_keys.dl at line 2
+.decl A(x:number, y:number) setlayout(z)
+------^----------------------------------
+Error: Set-layout key x repeated in file setlayout_keys.dl at line 3
+.decl B(x:number, y:number) setlayout(x, x)
+------^-------------------------------------
+Error: Set-layout relation C needs at least one key and at least one payload attribute in file setlayout_keys.dl at line 4
+.decl C(x:number, y:number) setlayout(x, y)
+------^-------------------------------------
+Error: Set-layout relation D needs at least one key and at least one payload attribute in file setlayout_keys.dl at line 5
+.decl D(x:number) setlayout(x)
+------^------------------------
+4 errors generated, evaluation aborted

@@ -164,6 +164,18 @@ public:
     void generateTypeStruct(GenDb& db) override;
 };
 
+/** Set layout: keys -> shared sets of elements (souffle/datastructure/SetLayout.h) */
+class SetLayoutRelation : public Relation {
+public:
+    SetLayoutRelation(const ram::Relation& ramRel, const ram::analysis::IndexCluster& indexSelection)
+            : Relation(ramRel, indexSelection) {}
+
+    void computeIndices() override;
+    std::string getTypeNamespace();
+    std::string getTypeName() override;
+    void generateTypeStruct(GenDb& db) override;
+};
+
 class EqrelRelation : public Relation {
 public:
     EqrelRelation(const ram::Relation& ramRel, const ram::analysis::IndexCluster& indexSelection)

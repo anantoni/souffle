@@ -62,6 +62,8 @@ Own<Relation> Relation::getSynthesiserRelation(
         rel = new BrieRelation(ramRel, indexSelection);
     } else if (ramRel.getRepresentation() == RelationRepresentation::EQREL) {
         rel = new EqrelRelation(ramRel, indexSelection);
+    } else if (ramRel.getRepresentation() == RelationRepresentation::SETLAYOUT) {
+        rel = new SetLayoutRelation(ramRel, indexSelection);
     } else if (ramRel.getRepresentation() == RelationRepresentation::INFO) {
         rel = new InfoRelation(ramRel, indexSelection);
     } else {
@@ -1329,6 +1331,119 @@ void BrieRelation::generateTypeStruct(GenDb& db) {
     }
 
     // end class
+    decl << "};\n";
+}
+
+// -------- Set-layout Relation --------
+
+/** Index orders are not used by the set layout; keep the analysis orders for reference */
+void SetLayoutRelation::computeIndices() {
+    computedIndices = indexSelection.getAllOrders();
+    masterIndex = 0;
+}
+
+std::string SetLayoutRelation::getTypeNamespace() {
+    // one type per relation: the relation name appears in its statistics and GC log
+    std::stringstream res;
+    res << "t_setlayout_" << getArity() << "__k" << join(relation.getLayoutKeys(), "_");
+    for (auto& search : indexSelection.getSearches()) {
+        res << "__" << search;
+    }
+    res << "__" << relation.getName();
+    return uniqueCppIdent(res.str());
+}
+
+std::string SetLayoutRelation::getTypeName() {
+    return getTypeNamespace() + "::Type";
+}
+
+void SetLayoutRelation::generateTypeStruct(GenDb& db) {
+    const std::size_t arity = getArity();
+    const auto& keys = relation.getLayoutKeys();
+    assert(!keys.empty() && keys.size() < arity && "set layout needs keys and payload");
+
+    fs::path basename(uniqueCppIdent(getTypeNamespace(), 20));
+    GenDatastructure& cl = db.getDatastructure("Type", basename, std::make_optional(getTypeNamespace()));
+    std::ostream& decl = cl.decl();
+    std::ostream& def = cl.def();
+    cl.addInclude("\"souffle/SouffleInterface.h\"");
+    cl.addInclude("\"souffle/datastructure/SetLayout.h\"");
+
+    std::vector<std::string> searches;
+    for (auto& search : indexSelection.getSearches()) {
+        std::stringstream ss;
+        ss << search;
+        assert(ss.str().find('2') == std::string::npos && "set layout searches bind columns by equality only");
+        searches.push_back(ss.str());
+    }
+
+    decl << "struct Type {\n";
+    decl << "static constexpr Relation::arity_type Arity = " << arity << ";\n";
+    decl << "using t_tuple = Tuple<RamDomain, " << arity << ">;\n";
+    decl << "using t_data = souffle::SetLayoutRelation<" << arity << ">;\n";
+    decl << "using iterator = t_data::iterator;\n";
+    decl << "using t_range = t_data::Range;\n";
+    decl << "struct context {};\n";
+    decl << "t_data data;\n";
+    decl << "Type();\n";
+    def << "using iterator = Type::iterator;\n";
+    def << "using context = Type::context;\n";
+
+    def << "Type::Type() : data(\"" << relation.getName() << "\", {" << join(keys, ",") << "}, {";
+    for (std::size_t i = 0; i < searches.size(); i++) {
+        def << (i > 0 ? "," : "") << "\"" << searches[i] << "\"";
+    }
+    def << "}) {}\n";
+
+    decl << "context createContext() { return context(); }\n";
+
+    // inserts
+    decl << "bool insert(const t_tuple& t) { return data.insert(t); }\n";
+    decl << "bool insert(const t_tuple& t, context&) { return data.insert(t); }\n";
+    decl << "bool insert(const RamDomain* ramDomain) {\n";
+    decl << "t_tuple t;\n";
+    decl << "std::copy(ramDomain, ramDomain + " << arity << ", t.begin());\n";
+    decl << "return data.insert(t);\n";
+    decl << "}\n";
+    std::vector<std::string> decls;
+    std::vector<std::string> params;
+    for (std::size_t i = 0; i < arity; i++) {
+        decls.push_back("RamDomain a" + std::to_string(i));
+        params.push_back("a" + std::to_string(i));
+    }
+    decl << "bool insert(" << join(decls, ",") << ") {\n";
+    decl << "return data.insert(t_tuple{{" << join(params, ",") << "}});\n";
+    decl << "}\n";
+
+    // a whole-relation copy into this relation (the merge of @new): one round of the layout
+    decl << "template <typename Src> void mergeFrom(const Src& src) { data.mergeFrom(src); }\n";
+
+    // reads
+    decl << "bool contains(const t_tuple& t, context&) const { return data.contains(t); }\n";
+    decl << "bool contains(const t_tuple& t) const { return data.contains(t); }\n";
+    decl << "std::size_t size() const { return data.size(); }\n";
+    decl << "bool empty() const { return data.empty(); }\n";
+
+    decl << "t_range lowerUpperRange_0(const t_tuple&, const t_tuple&, context&) const { return data.scan(); "
+            "}\n";
+    decl << "t_range lowerUpperRange_0(const t_tuple&, const t_tuple&) const { return data.scan(); }\n";
+    for (std::size_t i = 0; i < searches.size(); i++) {
+        if (searches[i] == "0") continue;
+        decl << "t_range lowerUpperRange_" << searches[i]
+             << "(const t_tuple& lower, const t_tuple&, context&) const { return data.range(" << i
+             << ", lower); }\n";
+        decl << "t_range lowerUpperRange_" << searches[i]
+             << "(const t_tuple& lower, const t_tuple&) const { return data.range(" << i << ", lower); }\n";
+    }
+
+    decl << "std::vector<t_range> partition() const { return data.partition(); }\n";
+    decl << "void purge() { data.purge(); }\n";
+    decl << "iterator begin() const { return data.begin(); }\n";
+    decl << "iterator end() const { return data.end(); }\n";
+    decl << "void printStatistics(std::ostream& o) const {\n";
+    decl << "o << \" " << relation.getName() << "\";\n";
+    decl << "data.printStatistics(o);\n";
+    decl << "}\n";
     decl << "};\n";
 }
 

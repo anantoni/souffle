@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <iosfwd>
 #include <set>
+#include <string>
 #include <vector>
 
 namespace souffle::ast {
@@ -94,6 +95,16 @@ public:
         this->representation = representation;
     }
 
+    /** Key attributes of a set-layout relation (names, in key order) */
+    const std::vector<std::string>& getLayoutKeys() const {
+        return layoutKeys;
+    }
+
+    /** Set the key attributes of a set-layout relation */
+    void setLayoutKeys(std::vector<std::string> keys) {
+        layoutKeys = std::move(keys);
+    }
+
     /** Check for a relation qualifier */
     bool hasQualifier(RelationQualifier q) const {
         return qualifiers.find(q) != qualifiers.end();
@@ -141,6 +152,9 @@ private:
 
     /** Datastructure to use for this relation */
     RelationRepresentation representation{RelationRepresentation::DEFAULT};
+
+    /** Key attributes for the set-layout representation */
+    std::vector<std::string> layoutKeys;
 
     std::optional<QualifiedName> isDeltaDebug;
 };

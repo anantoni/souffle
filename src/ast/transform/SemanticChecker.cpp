@@ -765,6 +765,34 @@ void SemanticCheckerImpl::checkRelation(const Relation& relation) {
         }
     }
 
+    // Check the key attributes of set-layout relations
+    if (relation.getRepresentation() == RelationRepresentation::SETLAYOUT) {
+        const auto& keys = relation.getLayoutKeys();
+        std::set<std::string> seen;
+        for (const auto& key : keys) {
+            const auto attributes = relation.getAttributes();
+            bool found = any_of(attributes, [&](const Attribute* a) { return a->getName() == key; });
+            if (!found) {
+                report.addError("Set-layout key " + key + " is not an attribute of relation " +
+                                        toString(relation.getQualifiedName()),
+                        relation.getSrcLoc());
+            }
+            if (!seen.insert(key).second) {
+                report.addError("Set-layout key " + key + " repeated", relation.getSrcLoc());
+            }
+        }
+        if (keys.empty() || seen.size() >= relation.getArity()) {
+            report.addError("Set-layout relation " + toString(relation.getQualifiedName()) +
+                                    " needs at least one key and at least one payload attribute",
+                    relation.getSrcLoc());
+        }
+        if (relation.getAuxiliaryArity() > 0) {
+            report.addError("Set-layout relation " + toString(relation.getQualifiedName()) +
+                                    " must not have lattice attributes",
+                    relation.getSrcLoc());
+        }
+    }
+
     // check subsumption relations
     bool hasSubsumptiveRule = visitExists(program, [&](const ast::SubsumptiveClause& sClause) {
         return sClause.getHead()->getQualifiedName() == relation.getQualifiedName();

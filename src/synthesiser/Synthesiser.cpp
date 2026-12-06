@@ -404,6 +404,20 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             if (!bulkFeatureOn("partitioned-merge")) {
                 return std::nullopt;
             }
+            return matchCopy(query, true);
+        }
+
+        /**
+         * A query that copies every tuple of one relation into a set-layout relation: returns
+         * (dst, src) names. Such a copy is the merge of @new into the full relation, the round
+         * boundary of the set layout (docs/set-layout.md).
+         */
+        std::optional<std::pair<std::string, std::string>> matchSetLayoutMerge(const Query& query) const {
+            return matchCopy(query, false);
+        }
+
+        /** FOR t IN src INSERT (t.0, .., t.n) INTO dst; bulk: both bulk-capable, else: dst set layout */
+        std::optional<std::pair<std::string, std::string>> matchCopy(const Query& query, bool bulk) const {
             const Operation* op = &query.getOperation();
             if (typeid(*op) != typeid(Scan) && typeid(*op) != typeid(ParallelScan)) {
                 return std::nullopt;
@@ -425,7 +439,10 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     return std::nullopt;
                 }
             }
-            if (!bulkCapable(*src) || !bulkCapable(*dst)) {
+            if (bulk && (!bulkCapable(*src) || !bulkCapable(*dst))) {
+                return std::nullopt;
+            }
+            if (!bulk && dst->getRepresentation() != RelationRepresentation::SETLAYOUT) {
                 return std::nullopt;
             }
             return std::make_pair(synthesiser.getRelationName(dst), synthesiser.getRelationName(src));
@@ -590,6 +607,13 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
 
         void visit_(type_identity<Query>, const Query& query, std::ostream& out) override {
             PRINT_BEGIN_COMMENT(out);
+
+            // copy of a whole relation into a set-layout relation: merge and close the round
+            if (auto merge = matchSetLayoutMerge(query)) {
+                out << merge->first << "->mergeFrom(*" << merge->second << ");\n";
+                PRINT_END_COMMENT(out);
+                return;
+            }
 
             // copy of a whole relation (e.g. new into full): partitioned bulk merge
             if (auto merge = matchMerge(query)) {

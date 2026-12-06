@@ -141,6 +141,7 @@
 %token INPUT_QUALIFIER           "relation qualifier input"
 %token PRINTSIZE_QUALIFIER       "relation qualifier printsize"
 %token BRIE_QUALIFIER            "BRIE datastructure qualifier"
+%token SETLAYOUT_QUALIFIER       "set-layout datastructure qualifier"
 %token BTREE_QUALIFIER           "BTREE datastructure qualifier"
 %token BTREE_DELETE_QUALIFIER    "BTREE_DELETE datastructure qualifier"
 %token EQREL_QUALIFIER           "equivalence relation qualifier"
@@ -285,6 +286,7 @@
 %type <VecOwn<ast::Attribute>>            record_type_list
 %type <VecOwn<ast::Relation>>             relation_decl
 %type <std::set<RelationTag>>                  relation_tags
+%type <std::vector<std::string>>               setlayout_keys
 %type <VecOwn<ast::Clause>>               rule
 %type <VecOwn<ast::Clause>>               rule_def
 %type <RuleBody>                          term
@@ -597,6 +599,9 @@ relation_decl
             rel->addQualifier(getRelationQualifierFromTag(tag));
           } else if (isRelationRepresentationTag(tag)) {
             rel->setRepresentation(getRelationRepresentationFromTag(tag));
+            if (tag == RelationTag::SETLAYOUT) {
+              rel->setLayoutKeys(driver.setLayoutKeys);
+            }
           } else {
             assert(false && "unhandled tag");
           }
@@ -606,6 +611,7 @@ relation_decl
         }
         rel->setAttributes(clone(attributes_list));
       }
+      driver.setLayoutKeys.clear();
     }
   | DECL IDENT[delta] EQUALS DEBUG_DELTA LPAREN IDENT[name] RPAREN relation_tags
     {
@@ -623,6 +629,21 @@ relation_decl
           }
         }
       }
+    }
+  ;
+
+/**
+ * Key attributes of a set-layout relation: setlayout(?ctx, ?var)
+ */
+setlayout_keys
+  : IDENT
+    {
+      $$.push_back($1);
+    }
+  | setlayout_keys COMMA IDENT
+    {
+      $$ = $1;
+      $$.push_back($3);
     }
   ;
 
@@ -722,6 +743,11 @@ relation_tags
   | relation_tags EQREL_QUALIFIER
     {
       $$ = driver.addReprTag(RelationTag::EQREL, @2, $1);
+    }
+  | relation_tags SETLAYOUT_QUALIFIER LPAREN setlayout_keys RPAREN
+    {
+      $$ = driver.addReprTag(RelationTag::SETLAYOUT, @2, $1);
+      driver.setLayoutKeys = $setlayout_keys;
     }
   /* Deprecated Qualifiers */
   | relation_tags OUTPUT_QUALIFIER
@@ -1916,6 +1942,7 @@ ident_token
   | AS                        { $$ = makeTokenTree(ast::TokenKind::Ident, "as"); }
   | AUTOINC                   { $$ = makeTokenTree(ast::TokenKind::Ident, "autoinc"); }
   | BRIE_QUALIFIER            { $$ = makeTokenTree(ast::TokenKind::Ident, "brie"); }
+  | SETLAYOUT_QUALIFIER       { $$ = makeTokenTree(ast::TokenKind::Ident, "setlayout"); }
   | BTREE_DELETE_QUALIFIER    { $$ = makeTokenTree(ast::TokenKind::Ident, "btree_delete"); }
   | BTREE_QUALIFIER           { $$ = makeTokenTree(ast::TokenKind::Ident, "btree"); }
   | BW_AND                    { $$ = makeTokenTree(ast::TokenKind::Ident, "band"); }

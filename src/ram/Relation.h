@@ -38,10 +38,13 @@ class Relation : public Node {
 public:
     Relation(std::string name, std::size_t arity, std::size_t auxiliaryArity,
             std::vector<std::string> attributeNames, std::vector<std::string> attributeTypes,
-            RelationRepresentation representation)
+            RelationRepresentation representation, std::vector<std::size_t> layoutKeys = {})
             : Node(NK_Relation), representation(representation), name(std::move(name)), arity(arity),
               auxiliaryArity(auxiliaryArity), attributeNames(std::move(attributeNames)),
-              attributeTypes(std::move(attributeTypes)) {
+              attributeTypes(std::move(attributeTypes)), layoutKeys(std::move(layoutKeys)) {
+        assert((this->representation != RelationRepresentation::SETLAYOUT ||
+                       (!this->layoutKeys.empty() && this->layoutKeys.size() < arity)) &&
+                "set-layout relation needs key columns and at least one payload column");
         assert(this->attributeNames.size() == arity && "arity mismatch for attributes");
         assert(this->attributeTypes.size() == arity && "arity mismatch for types");
         for (std::size_t i = 0; i < arity; i++) {
@@ -75,6 +78,11 @@ public:
         return representation;
     }
 
+    /** @brief Key columns (in key order) of a set-layout relation */
+    const std::vector<std::size_t>& getLayoutKeys() const {
+        return layoutKeys;
+    }
+
     /** @brief Is temporary relation (for semi-naive evaluation) */
     bool isTemp() const {
         return name.at(0) == '@';
@@ -96,7 +104,8 @@ public:
     }
 
     Relation* cloning() const override {
-        return new Relation(name, arity, auxiliaryArity, attributeNames, attributeTypes, representation);
+        return new Relation(
+                name, arity, auxiliaryArity, attributeNames, attributeTypes, representation, layoutKeys);
     }
 
     static bool classof(const Node* n) {
@@ -117,6 +126,13 @@ protected:
             }
             out << ")";
             out << " " << representation;
+            if (representation == RelationRepresentation::SETLAYOUT) {
+                out << "(";
+                for (std::size_t i = 0; i < layoutKeys.size(); i++) {
+                    out << (i > 0 ? "," : "") << attributeNames[layoutKeys[i]];
+                }
+                out << ")";
+            }
         } else {
             out << " nullary";
         }
@@ -126,7 +142,7 @@ protected:
         const auto& other = asAssert<Relation>(node);
         return representation == other.representation && name == other.name && arity == other.arity &&
                auxiliaryArity == other.auxiliaryArity && attributeNames == other.attributeNames &&
-               attributeTypes == other.attributeTypes;
+               attributeTypes == other.attributeTypes && layoutKeys == other.layoutKeys;
     }
 
 protected:
@@ -147,6 +163,9 @@ protected:
 
     /** Type of attributes */
     const std::vector<std::string> attributeTypes;
+
+    /** Key columns of a set-layout relation */
+    const std::vector<std::size_t> layoutKeys;
 };
 
 /**

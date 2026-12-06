@@ -851,8 +851,34 @@ Own<ram::Relation> UnitTranslator::createRamRelation(const ast::Relation* baseRe
         attributeTypeQualifiers.push_back(context->getAttributeTypeQualifier(attribute->getTypeName()));
     }
 
-    return mk<ram::Relation>(
-            ramRelationName, arity, auxArity, attributeNames, attributeTypeQualifiers, representation);
+    // set layout: resolve the key attributes to columns; fall back to the default
+    // representation where the layout cannot apply (derived relations whose attributes
+    // differ, lattices, provenance)
+    std::vector<std::size_t> layoutKeys;
+    if (representation == RelationRepresentation::SETLAYOUT) {
+        bool ok = auxArity == 0 && baseRelation->getAuxiliaryArity() == 0 &&
+                  !glb->config().has("provenance") && !baseRelation->getLayoutKeys().empty();
+        for (const auto& key : baseRelation->getLayoutKeys()) {
+            auto it = std::find(attributeNames.begin(), attributeNames.end(), key);
+            if (it == attributeNames.end()) {
+                ok = false;
+                break;
+            }
+            std::size_t col = static_cast<std::size_t>(it - attributeNames.begin());
+            if (std::find(layoutKeys.begin(), layoutKeys.end(), col) != layoutKeys.end()) {
+                ok = false;
+                break;
+            }
+            layoutKeys.push_back(col);
+        }
+        if (!ok || layoutKeys.size() >= arity) {
+            representation = RelationRepresentation::DEFAULT;
+            layoutKeys.clear();
+        }
+    }
+
+    return mk<ram::Relation>(ramRelationName, arity, auxArity, attributeNames, attributeTypeQualifiers,
+            representation, layoutKeys);
 }
 
 VecOwn<ram::Relation> UnitTranslator::createRamRelations(const std::vector<std::size_t>& sccOrdering) const {
@@ -866,8 +892,11 @@ VecOwn<ram::Relation> UnitTranslator::createRamRelations(const std::vector<std::
             ramRelations.push_back(createRamRelation(rel, mainName, mainRepresentation));
 
             const bool hasSubsumptiveClause = context->hasSubsumptiveClause(rel->getQualifiedName());
+            // the @new/@delta/... relations of a set-layout relation are plain B-trees
             RelationRepresentation auxiliaryRepresentation =
-                    (hasSubsumptiveClause ? RelationRepresentation::DEFAULT : mainRepresentation);
+                    (hasSubsumptiveClause || mainRepresentation == RelationRepresentation::SETLAYOUT
+                                    ? RelationRepresentation::DEFAULT
+                                    : mainRepresentation);
 
             if (rel->getAuxiliaryArity() > 0) {
                 // Add lub relation

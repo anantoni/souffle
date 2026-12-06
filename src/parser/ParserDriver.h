@@ -64,6 +64,9 @@ public:
             ast::QualifiedName name, ast::QualifiedName attr, SrcLocation loc);
     ast::QualifiedName mkQN(std::string_view);
 
+    /** Key attributes of the setlayout qualifier of the relation declaration being parsed */
+    std::vector<std::string> setLayoutKeys;
+
     std::set<RelationTag> addReprTag(RelationTag tag, SrcLocation tagLoc, std::set<RelationTag> tags);
     std::set<RelationTag> addDeprecatedTag(RelationTag tag, SrcLocation tagLoc, std::set<RelationTag> tags);
     std::set<RelationTag> addTag(RelationTag tag, SrcLocation tagLoc, std::set<RelationTag> tags);

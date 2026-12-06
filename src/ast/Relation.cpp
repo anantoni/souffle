@@ -66,6 +66,9 @@ void Relation::print(std::ostream& os) const {
     printAnnotations(os);
     os << ".decl " << getQualifiedName() << "(" << join(attributes, ", ") << ")" << join(qualifiers, " ")
        << " " << representation;
+    if (representation == RelationRepresentation::SETLAYOUT) {
+        os << "(" << join(layoutKeys, ", ") << ")";
+    }
     if (!functionalDependencies.empty()) {
         os << " choice-domain " << join(functionalDependencies, ", ");
     }
@@ -79,7 +82,8 @@ bool Relation::equal(const Node& node) const {
     return name == other.name && equal_targets(attributes, other.attributes) &&
            qualifiers == other.qualifiers &&
            equal_targets(functionalDependencies, other.functionalDependencies) &&
-           representation == other.representation && isDeltaDebug == other.isDeltaDebug;
+           representation == other.representation && layoutKeys == other.layoutKeys &&
+           isDeltaDebug == other.isDeltaDebug;
 }
 
 Relation* Relation::cloning() const {
@@ -88,6 +92,7 @@ Relation* Relation::cloning() const {
     res->qualifiers = qualifiers;
     res->functionalDependencies = clone(functionalDependencies);
     res->representation = representation;
+    res->layoutKeys = layoutKeys;
     res->isDeltaDebug = isDeltaDebug;
     return res;
 }

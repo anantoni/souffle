@@ -1,0 +1,7 @@
+// set-layout key errors
+.decl A(x:number, y:number) setlayout(z)
+.decl B(x:number, y:number) setlayout(x, x)
+.decl C(x:number, y:number) setlayout(x, y)
+.decl D(x:number) setlayout(x)
+A(1, 2). B(1, 2). C(1, 2). D(1).
+.output A, B, C, D
