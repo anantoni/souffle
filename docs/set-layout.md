@@ -142,7 +142,7 @@ rules read `R` and `@delta_R` and insert into `@new_R` (guarded by
     until then.
 - A frozen key that gains an element is demoted: its set is copied into young
   storage and its reference to the frozen set is dropped.
-- `age` defaults to 2 (`SOUFFLE_SETLAYOUT_AGE`); `SOUFFLE_SETLAYOUT_GC=off`
+- `age` defaults to 8 (`SOUFFLE_SETLAYOUT_AGE`; chosen by the sweep below); `SOUFFLE_SETLAYOUT_GC=off`
   keeps every key young (for comparison).
 - `SOUFFLE_SETLAYOUT_POLICY`: `fixed` (default) freezes after `age` unchanged
   merges; `sticky` never freezes a key again once it was demoted; `double`
@@ -173,8 +173,7 @@ sets were freed, so the end sizes include about 7.5 MB of dead sets at age 2.
   peak is set by the other relations.
 - `sticky` keeps 144k keys young for good and ends 4x larger. `double` leaves
   1,073 keys young and still demotes more than `fixed 8`.
-- `fixed 8` is the best trade-off on this data; the default stays 2 until
-  the timing runs decide.
+- `fixed 8` is the best trade-off on this data and is the default.
 
 Non-recursive set-layout relations are filled by single inserts and are not
 frozen (no round boundary is emitted for them yet).
@@ -276,7 +275,7 @@ here:
 | switch | effect |
 |---|---|
 | `setlayout(k1, .., kn)` (relation qualifier) | store the relation as keys -> sets |
-| `SOUFFLE_SETLAYOUT_AGE=n` (run time) | rounds a key must stay unchanged before it is frozen (default 2) |
+| `SOUFFLE_SETLAYOUT_AGE=n` (run time) | rounds a key must stay unchanged before it is frozen (default 8) |
 | `SOUFFLE_SETLAYOUT_GC=off` (run time) | never freeze |
 | `SOUFFLE_SETLAYOUT_POLICY=fixed\|sticky\|double` (run time) | when keys are frozen again after a demotion (default fixed) |
 | `SOUFFLE_SETLAYOUT_PAR_MIN=n` (run time) | smallest merge that runs in parallel (default 4096) |

@@ -1053,7 +1053,7 @@ public:
         return "";
     }
 
-    /** Rounds a key must stay unchanged before it is frozen (default 2, env SOUFFLE_SETLAYOUT_AGE). */
+    /** Rounds a key must stay unchanged before it is frozen (default 8, env SOUFFLE_SETLAYOUT_AGE). */
     void setAge(std::size_t a) {
         age = a;
     }
@@ -1457,7 +1457,7 @@ private:
     std::size_t deadEntries = 0;  // arena entries of dead, not yet freed sets
     std::size_t youngEntries = 0;
     std::size_t round = 0;
-    std::size_t age = 2;
+    std::size_t age = 8;
     std::size_t parMin = 4096;
     Policy policy = Policy::Fixed;
     std::vector<uint8_t> demotes;  // per key slot: demotions so far (saturating)
