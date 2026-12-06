@@ -228,6 +228,59 @@ The relation keeps set semantics over full tuples:
 test after every round. Output files list the same rows as B-tree relations
 but in a different order (key-slot order, not sorted).
 
+## Timing
+
+Setup: ursa (AMD EPYC 9555), cpus 32-47 (two 8-core L3 groups), their SMT
+siblings 160-175 idle, `numactl -m 0`, `OMP_WAIT_POLICY=passive`,
+`--io-jobs=16`, mimalloc, join plans. Median of 3 runs each, interleaved. Before
+every run a guard waited until 32-47 and 160-175 were idle (it waited 15 times
+for short unrelated jobs). Set layout: `VarPointsTo`, `OptArgVarPointsTo` and
+`OptRetVarPointsTo` declared `setlayout(?ctx, ?var)`, default policy (fixed,
+age 8). "Plain combined" is the `combined` branch binary of
+docs/parallel-eval.md; "branch, no qualifier" is this branch on the same
+program without the qualifier. "Outputs equal": runs whose 28 output relations
+have the same row sets as Soufflé 2.4.1.
+
+#### sunflow 1-object-sensitive
+
+| configuration | threads | runs | wall median (s) | wall min-max | peak RSS median (MB) | cpu median (s) | outputs equal |
+|---|---|---|---|---|---|---|---|
+| plain combined | 1 | 3 | 62.0 | 61.8-62.7 | 5583 | 86 | 3/3 |
+| branch, no qualifier | 1 | 3 | 62.3 | 62.3-62.7 | 5540 | 86 | 3/3 |
+| set layout (3 relations) | 1 | 3 | 55.3 | 54.8-55.4 | 3775 | 80 | 3/3 |
+| plain combined | 16 | 3 | 14.5 | 14.4-14.7 | 5852 | 138 | 3/3 |
+| branch, no qualifier | 16 | 3 | 14.6 | 14.4-14.8 | 5770 | 138 | 3/3 |
+| set layout (3 relations) | 16 | 3 | 15.6 | 15.6-15.8 | 3998 | 128 | 3/3 |
+
+#### spring, context-insensitive
+
+| configuration | threads | runs | wall median (s) | wall min-max | peak RSS median (MB) | cpu median (s) | outputs equal |
+|---|---|---|---|---|---|---|---|
+| plain combined | 1 | 3 | 85.5 | 85.5-85.9 | 7555 | 116 | 3/3 |
+| branch, no qualifier | 1 | 3 | 85.8 | 85.2-86.2 | 7396 | 116 | 3/3 |
+| set layout (3 relations) | 1 | 3 | 80.0 | 79.2-80.3 | 4713 | 111 | 3/3 |
+| plain combined | 16 | 3 | 16.4 | 16.3-16.4 | 7949 | 167 | 3/3 |
+| branch, no qualifier | 16 | 3 | 16.5 | 16.3-16.6 | 7884 | 167 | 3/3 |
+| set layout (3 relations) | 16 | 3 | 19.5 | 19.2-19.7 | 5101 | 162 | 3/3 |
+
+#### spring 2-type-sensitive+heap (memory case)
+
+| configuration | threads | runs | wall median (s) | wall min-max | peak RSS median (MB) | cpu median (s) | outputs equal |
+|---|---|---|---|---|---|---|---|
+| plain combined | 16 | 3 | 47.6 | 47.0-47.6 | 15856 | 479 | 3/3 |
+| set layout (3 relations) | 16 | 3 | 48.2 | 48.2-48.3 | 7425 | 417 | 3/3 |
+
+- Peak memory falls by 32% (sunflow), 36 to 38% (spring CI) and 53% (spring
+  2typeH: 15.9 GB to 7.4 GB).
+- At 1 thread set layout is faster: 11% on sunflow, 6% on spring CI.
+- At 16 threads it is slower: 7% on sunflow, 19% on spring CI; on spring 2typeH
+  it is 1% slower while using 13% less CPU time.
+- Without the qualifier the branch runs as fast as plain combined, so the
+  changes cost nothing when unused.
+- Likely causes of the 16-thread gap (not yet profiled): the serial parts of
+  the round boundary (numbering new keys and elements, interning and promotion)
+  and the per-tuple filter and copy in the set-layout iterators.
+
 ## What the prototype does not do yet
 
 - Young sets are sorted vectors (one heap block per young key), frozen sets
