@@ -21,7 +21,12 @@
 #include <cassert>
 #include <cstddef>
 #include <memory>
+#include <chrono>
+#include <cstdlib>
+#include <mutex>
 #include <new>
+#include <thread>
+#include <vector>
 
 // https://bugs.llvm.org/show_bug.cgi?id=41423
 #if defined(__cpp_lib_hardware_interference_size) && (__cpp_lib_hardware_interference_size != 201703L)
@@ -194,6 +199,160 @@ inline bool parallelWorthIt(const Partition& part) {
     }
     return false;
 }
+}  // namespace souffle
+
+namespace souffle {
+/**
+ * Block size of a SplittingLoop (env SOUFFLE_PAR_SPLIT_BLOCK, default 32): a running range is
+ * checked for idle threads after every block of this many outer tuples, and a range is split
+ * only if at least two blocks remain. 0 turns splitting off (plain dynamic chunk schedule).
+ */
+inline std::size_t parallelSplitBlock() {
+    static const std::size_t v = [] {
+        const char* e = std::getenv("SOUFFLE_PAR_SPLIT_BLOCK");
+        return e ? static_cast<std::size_t>(std::strtoull(e, nullptr, 10)) : std::size_t(32);
+    }();
+    return v;
+}
+
+/**
+ * A parallel loop over a partition (a list of tuple ranges) that splits ranges in flight.
+ *
+ * Every thread of the team calls run(). Threads first take whole chunks from a shared counter,
+ * as `omp for schedule(dynamic)` does. A chunk is processed in blocks; after each block the
+ * thread checks whether a thread of the team is idle (all chunks are taken). If so and no split
+ * range is waiting, it splits the rest of its range in half and offers the upper half. Idle
+ * threads take offered halves, and split them again the same way. A thread leaves run() when no
+ * thread is working and nothing is offered.
+ *
+ * This bounds the tail of a loop whose cost is concentrated in a few chunks, as happens when
+ * outer tuples with large inner ranges are next to each other in index order. When the load is
+ * balanced, nothing is split and the extra cost is one relaxed load per block.
+ *
+ * The body is called with sub-ranges of the chunks; every tuple is passed exactly once.
+ */
+template <class Chunk>
+class SplittingLoop {
+public:
+    explicit SplittingLoop(const std::vector<Chunk>& part, std::size_t block = parallelSplitBlock())
+            : part(part), block(block) {}
+
+    /** Number of times a range was split (for tests). */
+    std::size_t splits() const {
+        return pool_pushes;
+    }
+
+    template <class Body>
+    void run(Body&& body) {
+        working.fetch_add(1);
+        for (std::size_t i = next.fetch_add(1); i < part.size(); i = next.fetch_add(1)) {
+            process(part[i], body);
+        }
+        working.fetch_sub(1);
+        if (block == 0) {
+            return;
+        }
+        idle.fetch_add(1);
+        unsigned spins = 0;
+        while (true) {
+            if (offered.load() > 0) {
+                std::unique_lock<std::mutex> lock(mutex);
+                if (!pool.empty()) {
+                    Chunk c = pool.back();
+                    pool.pop_back();
+                    working.fetch_add(1);
+                    offered.fetch_sub(1);
+                    lock.unlock();
+                    idle.fetch_sub(1);
+                    process(c, body);
+                    idle.fetch_add(1);
+                    working.fetch_sub(1);
+                    spins = 0;
+                    continue;
+                }
+            }
+            // order matters: a range is offered only by a working thread, before it stops working
+            if (working.load() == 0 && offered.load() == 0) {
+                break;
+            }
+            backoff(spins++);
+        }
+        idle.fetch_sub(1);
+    }
+
+private:
+    template <class Body>
+    void process(const Chunk& chunk, Body& body) {
+        if (block == 0) {
+            Chunk all(chunk.begin(), chunk.end());
+            body(all);
+            return;
+        }
+        auto cur = chunk.begin();
+        auto end = chunk.end();
+        while (cur != end) {
+            auto stop = cur;
+            for (std::size_t k = 0; k < block && stop != end; ++k) {
+                ++stop;
+            }
+            Chunk blk(cur, stop);
+            body(blk);
+            cur = stop;
+            if (cur != end && idle.load(std::memory_order_relaxed) > 0 &&
+                    offered.load(std::memory_order_relaxed) == 0 &&
+                    next.load(std::memory_order_relaxed) >= part.size()) {
+                split(cur, end);
+            }
+        }
+    }
+
+    /** Offers the upper half of [cur, end) if at least two blocks remain; end becomes the middle. */
+    template <class Iter>
+    void split(const Iter& cur, Iter& end) {
+        std::size_t n = 0;
+        for (auto i = cur; i != end && n < 2 * block; ++i) {
+            ++n;
+        }
+        if (n < 2 * block) {
+            return;
+        }
+        for (auto i = cur; i != end; ++i) {
+            ++n;
+        }
+        n -= 2 * block;  // counted the first 2 blocks twice
+        auto mid = cur;
+        for (std::size_t k = 0; k < n / 2; ++k) {
+            ++mid;
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        pool.push_back(Chunk(mid, end));
+        ++pool_pushes;
+        offered.fetch_add(1);
+        end = mid;
+    }
+
+    static void backoff(unsigned spins) {
+        if (spins < 64) {
+#if defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#endif
+        } else if (spins < 2048) {
+            std::this_thread::yield();
+        } else {
+            std::this_thread::sleep_for(std::chrono::microseconds(20));
+        }
+    }
+
+    const std::vector<Chunk>& part;
+    const std::size_t block;
+    alignas(hardware_destructive_interference_size) std::atomic<std::size_t> next{0};
+    alignas(hardware_destructive_interference_size) std::atomic<int> idle{0};
+    std::atomic<int> working{0};
+    std::atomic<int> offered{0};
+    std::mutex mutex;
+    std::vector<Chunk> pool;
+    std::size_t pool_pushes = 0;
+};
 }  // namespace souffle
 
 namespace souffle {

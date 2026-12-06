@@ -679,6 +679,9 @@ std::vector<MainOption> getMainOptions() {
       {"no-batch-skip", nextOptChar++, "", "", false,
           "Compiled programs: never skip a push of a payload set into a target that already received "
           "the same set (see docs/batch-skip.md)."},
+      {"no-split-loops", nextOptChar++, "", "", false,
+          "Compiled programs: parallel scans hand out whole partition chunks only, instead of "
+          "splitting a running chunk when threads are idle."},
       {"adaptive-join", nextOptChar++, "", "", false,
           "Compile two join orders for semi-naive rule versions and pick one per iteration by relation sizes."},
       {"RamSIPS", nextOptChar++, "NAME", "", false,

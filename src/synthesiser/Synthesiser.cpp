@@ -1425,6 +1425,37 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             PRINT_END_COMMENT(out);
         }
 
+        /**
+         * Whether the outer loop of a parallel scan may run as a souffle::SplittingLoop, which
+         * calls the loop body on sub-ranges of the partition chunks. A Break directly in the
+         * outer loop would then leave the current sub-range instead of the current chunk, so
+         * loops containing a Break keep the plain chunk loop.
+         */
+        bool splittable(const TupleOperation& op) {
+            if (glb.config().has("no-split-loops")) {
+                return false;
+            }
+            bool found = false;
+            visit(op, [&](const Break&) { found = true; });
+            return !found;
+        }
+
+        /** Emits the parallel region of a scan over "part" as a souffle::SplittingLoop. */
+        void emitSplittingLoop(const TupleOperation& op, std::ostream& out) {
+            out << "souffle::SplittingLoop<std::decay_t<decltype(part)>::value_type> loop(part);\n";
+            out << "PARALLEL_START_IF(souffle::parallelWorthIt(part))\n";
+            out << preamble.str();
+            out << "loop.run([&](auto& blk) {\n";
+            out << "try{\n";
+            out << "for(const auto& env0 : blk) {\n";
+
+            visit_(type_identity<TupleOperation>(), op, out);
+
+            out << "}\n";
+            out << "} catch(std::exception &e) { signalHandler->error(e.what());}\n";
+            out << "});\n";
+        }
+
         void visit_(type_identity<ParallelScan>, const ParallelScan& pscan, std::ostream& out) override {
             const auto* rel = synthesiser.lookup(pscan.getRelation());
             const auto& relName = synthesiser.getRelationName(rel);
@@ -1439,26 +1470,30 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             PRINT_BEGIN_COMMENT(out);
 
             out << "auto part = " << relName << "->partition();\n";
-            out << "PARALLEL_START_IF(souffle::parallelWorthIt(part))\n";
-            out << preamble.str();
-            out << R"cpp(
-                   #if defined _OPENMP && _OPENMP < 200805
-                           auto count = std::distance(part.begin(), part.end());
-                           auto base = part.begin();
-                           pfor_nowait(int index  = 0; index < count; index++) {
-                               auto it = base + index;
-                   #else
-                           pfor_nowait(auto it = part.begin(); it < part.end(); it++) {
-                   #endif
-                   )cpp";
-            out << "try{\n";
-            out << "for(const auto& env0 : *it) {\n";
+            if (splittable(pscan)) {
+                emitSplittingLoop(pscan, out);
+            } else {
+                out << "PARALLEL_START_IF(souffle::parallelWorthIt(part))\n";
+                out << preamble.str();
+                out << R"cpp(
+                       #if defined _OPENMP && _OPENMP < 200805
+                               auto count = std::distance(part.begin(), part.end());
+                               auto base = part.begin();
+                               pfor_nowait(int index  = 0; index < count; index++) {
+                                   auto it = base + index;
+                       #else
+                               pfor_nowait(auto it = part.begin(); it < part.end(); it++) {
+                       #endif
+                       )cpp";
+                out << "try{\n";
+                out << "for(const auto& env0 : *it) {\n";
 
-            visit_(type_identity<TupleOperation>(), pscan, out);
+                visit_(type_identity<TupleOperation>(), pscan, out);
 
-            out << "}\n";
-            out << "} catch(std::exception &e) { signalHandler->error(e.what());}\n";
-            out << "}\n";
+                out << "}\n";
+                out << "} catch(std::exception &e) { signalHandler->error(e.what());}\n";
+                out << "}\n";
+            }
 
             PRINT_END_COMMENT(out);
         }
@@ -1723,26 +1758,30 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 << "lowerUpperRange_" << keys << "(" << rangeBounds.first.str() << ","
                 << rangeBounds.second.str() << ");\n";
             out << "auto part = range.partition();\n";
-            out << "PARALLEL_START_IF(souffle::parallelWorthIt(part))\n";
-            out << preamble.str();
-            out << R"cpp(
-                   #if defined _OPENMP && _OPENMP < 200805
-                           auto count = std::distance(part.begin(), part.end());
-                           auto base = part.begin();
-                           pfor_nowait(int index  = 0; index < count; index++) {
-                               auto it = base + index;
-                   #else
-                           pfor_nowait(auto it = part.begin(); it < part.end(); it++) {
-                   #endif
-                   )cpp";
-            out << "try{\n";
-            out << "for(const auto& env0 : *it) {\n";
+            if (splittable(piscan)) {
+                emitSplittingLoop(piscan, out);
+            } else {
+                out << "PARALLEL_START_IF(souffle::parallelWorthIt(part))\n";
+                out << preamble.str();
+                out << R"cpp(
+                       #if defined _OPENMP && _OPENMP < 200805
+                               auto count = std::distance(part.begin(), part.end());
+                               auto base = part.begin();
+                               pfor_nowait(int index  = 0; index < count; index++) {
+                                   auto it = base + index;
+                       #else
+                               pfor_nowait(auto it = part.begin(); it < part.end(); it++) {
+                       #endif
+                       )cpp";
+                out << "try{\n";
+                out << "for(const auto& env0 : *it) {\n";
 
-            visit_(type_identity<TupleOperation>(), piscan, out);
+                visit_(type_identity<TupleOperation>(), piscan, out);
 
-            out << "}\n";
-            out << "} catch(std::exception &e) { signalHandler->error(e.what());}\n";
-            out << "}\n";
+                out << "}\n";
+                out << "} catch(std::exception &e) { signalHandler->error(e.what());}\n";
+                out << "}\n";
+            }
 
             PRINT_END_COMMENT(out);
         }
