@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <memory>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <mutex>
 #include <new>
@@ -249,7 +250,7 @@ public:
         for (std::size_t i = next.fetch_add(1); i < part.size(); i = next.fetch_add(1)) {
             process(part[i], body);
         }
-        working.fetch_sub(1);
+        stopWorking();
         if (block == 0) {
             return;
         }
@@ -267,7 +268,7 @@ public:
                     idle.fetch_sub(1);
                     process(c, body);
                     idle.fetch_add(1);
-                    working.fetch_sub(1);
+                    stopWorking();
                     spins = 0;
                     continue;
                 }
@@ -276,7 +277,18 @@ public:
             if (working.load() == 0 && offered.load() == 0) {
                 break;
             }
-            backoff(spins++);
+            if (spins < spinLimit) {
+                ++spins;
+#if defined(__x86_64__) || defined(__i386__)
+                __builtin_ia32_pause();
+#endif
+                continue;
+            }
+            // spun long enough: sleep until a range is offered or nobody works any more
+            std::unique_lock<std::mutex> lock(mutex);
+            sleepers.fetch_add(1);
+            wakeup.wait(lock, [&] { return !pool.empty() || working.load() == 0; });
+            sleepers.fetch_sub(1);
         }
         idle.fetch_sub(1);
     }
@@ -289,57 +301,85 @@ private:
             body(all);
             return;
         }
+        using clock = std::chrono::steady_clock;
+        const auto t0 = clock::now();
+        std::size_t done = 0;    // tuples processed in this range
+        std::size_t left = 0;    // tuples left in [cur, end), once counted (0: not counted)
         auto cur = chunk.begin();
         auto end = chunk.end();
         while (cur != end) {
             auto stop = cur;
-            for (std::size_t k = 0; k < block && stop != end; ++k) {
+            std::size_t k = 0;
+            for (; k < block && stop != end; ++k) {
                 ++stop;
             }
             Chunk blk(cur, stop);
             body(blk);
             cur = stop;
-            if (cur != end && offered.load(std::memory_order_relaxed) < idle.load(std::memory_order_relaxed) &&
-                    next.load(std::memory_order_relaxed) >= part.size()) {
-                split(cur, end);
+            done += k;
+            if (left != 0) {
+                left -= k;
             }
+            // idle > 0 implies that all chunks are taken. `idle` is written only at the end of the
+            // loop, so this check does not touch the cache line of `next`, which the chunk grabs
+            // keep moving between cores.
+            if (cur == end || idle.load(std::memory_order_relaxed) <= offered.load(std::memory_order_relaxed)) {
+                continue;
+            }
+            if (left == 0) {
+                for (auto i = cur; i != end; ++i) {
+                    ++left;
+                }
+            }
+            if (left < 2 * block) {
+                continue;
+            }
+            // split only if the half handed over is worth a hand-over, at this range's pace so far
+            const double elapsed = std::chrono::duration<double>(clock::now() - t0).count();
+            if (elapsed / static_cast<double>(done) * static_cast<double>(left / 2) < minSplitSeconds) {
+                continue;
+            }
+            auto mid = cur;
+            for (std::size_t j = 0; j < left - left / 2; ++j) {
+                ++mid;
+            }
+            offer(Chunk(mid, end));
+            end = mid;
+            left -= left / 2;
         }
     }
 
-    /** Offers the upper half of [cur, end) if at least two blocks remain; end becomes the middle. */
-    template <class Iter>
-    void split(const Iter& cur, Iter& end) {
-        std::size_t n = 0;
-        for (auto i = cur; i != end && n < 2 * block; ++i) {
-            ++n;
-        }
-        if (n < 2 * block) {
-            return;
-        }
-        for (auto i = cur; i != end; ++i) {
-            ++n;
-        }
-        n -= 2 * block;  // counted the first 2 blocks twice
-        auto mid = cur;
-        for (std::size_t k = 0; k < n / 2; ++k) {
-            ++mid;
-        }
+    /** Puts a range into the pool and wakes a sleeping idle thread. */
+    void offer(Chunk&& c) {
         std::lock_guard<std::mutex> lock(mutex);
-        pool.push_back(Chunk(mid, end));
+        pool.push_back(std::move(c));
         ++pool_pushes;
         offered.fetch_add(1);
-        end = mid;
-    }
-
-    static void backoff(unsigned spins) {
-        if (spins < 1024) {
-#if defined(__x86_64__) || defined(__i386__)
-            __builtin_ia32_pause();
-#endif
-        } else {
-            std::this_thread::sleep_for(std::chrono::microseconds(20));
+        if (sleepers.load() > 0) {
+            wakeup.notify_one();
         }
     }
+
+    /**
+     * Ends a stretch of work. The last working thread wakes sleeping idle threads so they can
+     * leave run(). The atomics are sequentially consistent: either this thread sees a sleeper
+     * registered, or the sleeper sees working == 0 before it waits.
+     */
+    void stopWorking() {
+        if (working.fetch_sub(1) == 1 && sleepers.load() > 0) {
+            std::lock_guard<std::mutex> lock(mutex);
+            wakeup.notify_all();
+        }
+    }
+
+    /**
+     * Smallest estimated work, in seconds, of a half that is handed to an idle thread. Below
+     * that, waking a thread and moving the range costs more than it saves.
+     */
+    static constexpr double minSplitSeconds = 50e-6;
+
+    /** Pause iterations an idle thread spins before it sleeps on the condition variable. */
+    static constexpr unsigned spinLimit = 4096;
 
     const std::vector<Chunk>& part;
     const std::size_t block;
@@ -347,7 +387,9 @@ private:
     alignas(hardware_destructive_interference_size) std::atomic<int> idle{0};
     std::atomic<int> working{0};
     std::atomic<int> offered{0};
+    std::atomic<int> sleepers{0};
     std::mutex mutex;
+    std::condition_variable wakeup;
     std::vector<Chunk> pool;
     std::size_t pool_pushes = 0;
 };
