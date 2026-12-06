@@ -45,20 +45,36 @@ entries).
 - The `@new` and `@delta` relations of a recursive set-layout relation are
   plain B-trees.
 
-### Automatic choice (not implemented)
+### Automatic choice (`--auto-setlayout`)
 
-Later the split can be chosen without a qualifier:
+`--auto-setlayout` (or `.pragma "auto-setlayout" ""`) marks relations itself;
+relations with an explicit representation are left alone. It runs after the
+AST transformations (ast/transform/AutoSetLayout.cpp).
 
-1. **From the rule text.** For a recursive relation `R`, a column is a payload
-   candidate when every recursive rule for `R` copies it unchanged from a body
-   atom of the same SCC (`VarPointsTo(hctx, value, ctx, to) :- ...,
-   VarPointsTo(hctx, value, ctx2, from)` passes `hctx` and `value` through; `ctx`
-   and `var` change). The rest are keys. Non-recursive rules (allocation sites)
-   do not count: they only seed the sets.
-2. **Confirmed by data.** On a sample (the first rounds, or a profile run),
-   count keys and distinct sets. Use the layout only when distinct sets are far
-   fewer than keys and the mean set size is large enough that sharing pays for
-   the per-key overhead (about 40 bytes per key in this prototype).
+1. **From the rule text.** Candidates are the relations of recursive SCCs with
+   the default representation, arity 2 or more, no lattice attributes, no
+   choice domain, not input. Each recursive rule of a candidate that copies some
+   head columns unchanged from payload columns of one recursive body atom (the
+   atom that supplies the most of them) is a *propagation* rule and proposes
+   those columns; a rule with no such atom creates new elements (a *seed*, for
+   example an allocation site) and does not vote. A relation takes the proposal
+   most of its propagation rules make, against the current payloads of its SCC,
+   until nothing changes (at most 16 passes). Ties go to the lower columns, a
+   deterministic convention. The other columns are keys. Every choice is exact;
+   it only changes speed and memory.
+2. **Confirmed by data.** A run with `SOUFFLE_SETLAYOUT_VERDICT=FILE` appends
+   one line per set-layout relation after merge `SOUFFLE_SETLAYOUT_SAMPLE_ROUND`
+   (default 32) and a final one at exit (or when the relation is cleared):
+   tuples, keys, distinct sets (by fingerprint) and
+   ratio = tuples / (keys + entries of the distinct sets). The verdict is
+   `confirm` when the ratio is at least `SOUFFLE_SETLAYOUT_MIN_RATIO` (default 2),
+   else `reject`. `--auto-setlayout-verdicts=FILE` then skips the relations whose
+   last verdict is `reject`.
+
+A program cannot switch a relation's representation in the middle of a run:
+the generated code is typed for one representation, and switching would need a
+range type that wraps both. So the data check takes a second compilation, from
+a run on the same or a smaller input.
 
 ## The operations a relation must support, and how the layout serves them
 
@@ -323,6 +339,135 @@ Set layout is now no slower than plain combined at 16 threads. The memory
 saving is a few points smaller than before the fix (spring CI 36% -> 31%,
 2typeH 53% -> 47%), from the larger young reverse entries.
 
+## Heavy benchmark
+
+### Which relations
+
+Keys vs distinct sets on spring CI (final outputs, offline count; "stored" =
+keys + entries of the distinct sets):
+
+| relation | keys | tuples | keys | distinct sets | tuples per stored entry |
+|---|---|---|---|---|---|
+| InstanceFieldPointsTo | sig, basehctx, basevalue | 1,364,302 | 16,428 | 2,523 | 27.8 |
+| InstanceFieldPointsTo | sig | 1,364,302 | 4,362 | 3,844 | 1.1 |
+| ArrayIndexPointsTo | basehctx, basevalue | 208,359 | 1,062 | 503 | 17.4 |
+| OptArgVarPointsTo | ctx, var | 4,640,290 | 53,754 | 7,457 | 19.6 |
+| OptRetVarPointsTo | ctx, var | 1,335,417 | 11,666 | 3,228 | 28.5 |
+| LoadHeapInstanceField | ctx, to, sig | 162,324 | 33,974 | 3,142 | 3.0 |
+| StaticFieldPointsTo | sig | 7,053 | 3,394 | 1,265 | 1.3 |
+| CallGraphEdge | callerCtx, invocation | 155,367 | 93,725 | 18,982 | 1.3 |
+
+The heavy sweep marks five relations in every program: `VarPointsTo`,
+`OptArgVarPointsTo`, `OptRetVarPointsTo` (keys `?ctx, ?var`),
+`InstanceFieldPointsTo` (keys `?sig, ?basehctx, ?basevalue`) and
+`ArrayIndexPointsTo` (keys `?basehctx, ?basevalue`).
+
+### Results
+
+Every case the heavy benchmark finished (35), 16 threads, cpus 32-47,
+`numactl -m 0`, `--io-jobs=16`, the same idle guard as above. Median of 3 runs
+for cases whose plain run takes under 10 minutes, 1 run otherwise. Plain is the
+heavy benchmark's own `new` binary (the `combined` branch). "Equal": set-layout
+runs whose 28 output relations have the same row sets as plain and as the heavy
+benchmark's reference. The jython and alfresco programs use Doop's
+`--choice-bound` (a choice-domain relation), so even plain runs differ from one
+another and equality cannot be checked by hash.
+
+| case | runs | plain wall (s) | plain RSS (GB) | set layout wall (s) | set layout RSS (GB) | wall | RSS | equal | FlowLog wall (s)* | FlowLog RSS (GB)* |
+|---|---|---|---|---|---|---|---|---|---|---|
+| avrora-2typeH | 3 | 9.1 | 3.4 | 9.2 | 3.2 | +1% | -5% | 3/3 | 12.8 | 3.4 |
+| zxing-2typeH | 3 | 9.7 | 3.5 | 9.7 | 3.1 | -0% | -12% | 3/3 | 13.5 | 3.6 |
+| avrora-1cs | 3 | 10.5 | 4.9 | 10.8 | 4.0 | +3% | -18% | 3/3 | 14.2 | 4.8 |
+| sunflow-2typeH | 3 | 10.6 | 3.7 | 10.6 | 3.2 | -0% | -12% | 3/3 | 14.1 | 3.9 |
+| zxing-1cs | 3 | 12.0 | 5.5 | 12.2 | 4.1 | +2% | -27% | 3/3 | 15.8 | 5.8 |
+| pmd-2typeH | 3 | 13.5 | 5.1 | 13.7 | 4.3 | +1% | -16% | 3/3 | 17.9 | 5.1 |
+| sunflow-1cs | 3 | 14.2 | 6.6 | 14.0 | 4.4 | -1% | -34% | 3/3 | 19.0 | 7.3 |
+| pmd-1cs | 3 | 15.3 | 7.1 | 15.3 | 5.1 | +0% | -27% | 3/3 | 20.3 | 7.2 |
+| xalan-2typeH | 3 | 18.2 | 6.8 | 18.3 | 5.4 | +0% | -21% | 3/3 | 23.0 | 7.9 |
+| avrora-2objH | 3 | 18.6 | 5.6 | 16.7 | 5.0 | -10% | -11% | 3/3 | 25.9 | 5.4 |
+| zxing-2objH | 3 | 19.7 | 5.6 | 17.8 | 4.8 | -10% | -13% | 3/3 | 27.4 | 5.3 |
+| fop-2typeH | 3 | 22.5 | 7.4 | 22.2 | 6.1 | -1% | -17% | 3/3 | 27.3 | 7.2 |
+| sunflow-2objH | 3 | 23.0 | 5.9 | 20.4 | 5.3 | -12% | -11% | 3/3 | 31.4 | 6.0 |
+| xalan-1cs | 3 | 24.8 | 12.1 | 23.9 | 7.7 | -4% | -36% | 3/3 | 30.1 | 12.0 |
+| pmd-2objH | 3 | 27.5 | 7.7 | 24.1 | 6.6 | -12% | -15% | 3/3 | 34.9 | 7.4 |
+| graphchi-2typeH | 3 | 29.2 | 8.9 | 29.0 | 8.4 | -1% | -5% | 3/3 | 32.8 | 10.1 |
+| lucene-1cs | 3 | 29.4 | 13.7 | 30.8 | 7.5 | +5% | -45% | 3/3 | 37.9 | 16.3 |
+| batik-1cs | 3 | 29.8 | 14.1 | 30.8 | 8.1 | +3% | -42% | 3/3 | 39.1 | 15.9 |
+| graphchi-1cs | 3 | 30.4 | 10.7 | 30.2 | 8.9 | -1% | -17% | 3/3 | 34.3 | 10.2 |
+| jython-1cs | 3 | 34.7 | 9.3 | 35.0 | 8.8 | +1% | -5% | n/a: choice-domain, plain differs run to run | - | - |
+| batik-2typeH | 3 | 35.5 | 14.1 | 34.9 | 10.0 | -2% | -29% | 3/3 | 46.2 | 16.2 |
+| fop-1cs | 3 | 42.5 | 18.3 | 39.0 | 10.4 | -8% | -43% | 3/3 | 49.2 | 21.6 |
+| jython-2typeH | 3 | 46.4 | 10.1 | 46.4 | 8.8 | -0% | -12% | n/a: choice-domain, plain differs run to run | - | - |
+| spring-2typeH | 3 | 48.0 | 15.4 | 39.0 | 7.9 | -19% | -49% | 3/3 | 62.5 | 20.6 |
+| spring-1cs | 3 | 48.1 | 25.5 | 46.6 | 10.5 | -3% | -59% | 3/3 | 65.8 | 32.4 |
+| lucene-2typeH | 3 | 50.5 | 19.7 | 48.5 | 9.0 | -4% | -55% | 3/3 | 84.9 | 28.4 |
+| batik-2objH | 3 | 68.7 | 26.6 | 62.8 | 21.2 | -8% | -20% | 3/3 | 82.8 | 27.1 |
+| h2-1cs | 3 | 173.8 | 49.4 | 137.7 | 31.6 | -21% | -36% | 3/3 | 180.9 | 60.6 |
+| spring-2objH | 3 | 211.0 | 28.3 | 148.1 | 16.4 | -30% | -42% | 3/3 | 196.8 | 37.2 |
+| eclipse-1cs | 3 | 288.4 | 83.3 | 227.7 | 40.3 | -21% | -52% | 3/3 | 260.1 | 112.4 |
+| alfresco-1cs | 3 | 303.3 | 59.2 | 302.7 | 50.9 | -0% | -14% | n/a: choice-domain, plain differs run to run | - | - |
+| eclipse-2typeH | 3 | 339.4 | 118.2 | 291.1 | 42.9 | -14% | -64% | 3/3 | 467.0 | 159.5 |
+| alfresco-2typeH | 3 | 461.5 | 57.2 | 498.8 | 46.2 | +8% | -19% | n/a: choice-domain, plain differs run to run | - | - |
+| h2-2typeH | 1 | 1534.6 | 297.5 | 1068.3 | 148.5 | -30% | -50% | 1/1 | 1322.5 | 389.4 |
+| lucene-2objH | 1 | 2868.1 | 436.8 | 1840.8 | 148.2 | -36% | -66% | 1/1 | - | - |
+* FlowLog: one run from the heavy benchmark (cpus 64-127, numactl -m 1), not re-run here.
+
+- Memory falls in every case: 5% to 66%. It falls most where `VarPointsTo`
+  dominates: lucene 2objH 437 GB -> 148 GB, h2 2typeH 298 GB -> 149 GB,
+  eclipse 2typeH 118 GB -> 43 GB, spring 1cs 25.5 GB -> 10.5 GB.
+- Wall time: from 8% slower (alfresco 2typeH) to 36% faster (lucene 2objH).
+  Cases under 20 s are between 10% faster and 3% slower; every case above 100 s
+  except alfresco is 14% to 36% faster.
+- Against FlowLog (one run each from the heavy benchmark, on cpus 64-127, so
+  only a rough comparison): set layout is faster in every case FlowLog
+  finished and uses less memory in all of them.
+
+## Automatic choice: results
+
+`--auto-setlayout` on sunflow 1-obj, spring CI and sunflow 2objH (heavy program
+A-2objH). First pass: rule text only; second pass: the same with the verdicts
+of one run of the first-pass binary (`--auto-setlayout-verdicts`). All runs'
+28 outputs equal the references.
+
+| program | first pass marks | verdict rejects | kept |
+|---|---|---|---|
+| sunflow 1-obj | 27 | 11 | 16 |
+| spring CI | 46 | 27 | 19 |
+| sunflow 2objH | 27 | 10 | 17 |
+
+Against the manual choice:
+
+| relation | manual keys | automatic keys | ratio on spring CI (verdict) |
+|---|---|---|---|
+| VarPointsTo | ctx, var | ctx, var (same) | 38.3 |
+| OptArgVarPointsTo | ctx, var | ctx, var (same) | 19.6 |
+| OptRetVarPointsTo | ctx, var | ctx, var (same) | 28.5 |
+| ArrayIndexPointsTo | basehctx, basevalue | basehctx, basevalue (same) | 17.4 |
+| InstanceFieldPointsTo | sig, basehctx, basevalue | hctx, value, sig, basehctx (payload: basevalue only) | 5.2 (manual split: 27.8) |
+
+- The three `VarPointsTo` relations and `ArrayIndexPointsTo` get exactly the
+  manual keys.
+- `InstanceFieldPointsTo` gets a worse split. Its propagation rule copies
+  `(basehctx, basevalue)` from `StoreHeapInstanceField` and `(hctx, value)` from
+  `VarPointsTo` (a tie), and several mock-object rules copy only `basevalue`;
+  the vote picks the latter. The verdict confirms it (ratio 5.2 >= 2), because
+  the verdict checks only the split it is given, not alternatives.
+- The automatic choice also marks relations the manual choice left alone, with
+  high ratios on spring CI: `Instruction_Throws` (35), `ThrowPointsTo` (30),
+  `OptStoreIntoArray` (93), `configuration.ContextRequest`/`ContextResponse`
+  (6.5), `LoadHeapInstanceField` (3.0) and a few small ones.
+- The verdict rejects relations whose sets are not shared, for example
+  `CallGraphEdge`, `ReachableContext` and `OptArgAssign` (one element per key,
+  ratio 1.0), and empty ones.
+
+Not yet measured: the speed of the automatic choice on the timing cores. The
+second-pass correctness runs (cpus 16-31, shared with builds and tests) took
+16.1 s on sunflow 1-obj and 20.5 s on spring CI at 16 threads; the timed manual
+choice took 13.8 s and 16.5 s on idle cores. The conditions differ, so this is
+only a hint that marking 16-19 relations, several of them small, may cost more
+than it saves. A stricter verdict (higher ratio, a minimum size) is the next
+thing to try, then a timed comparison.
+
 ## What the prototype does not do yet
 
 - Young sets are sorted vectors (one heap block per young key), frozen sets
@@ -375,6 +520,10 @@ here:
 | `SOUFFLE_SETLAYOUT_POLICY=fixed\|sticky\|double` (run time) | when keys are frozen again after a demotion (default fixed) |
 | `SOUFFLE_SETLAYOUT_PAR_MIN=n` (run time) | smallest merge that runs in parallel (default 4096) |
 | `SOUFFLE_SETLAYOUT_STALE_DIV=n` (run time) | compact the young reverse lists when stale entries exceed live/n + 65,536 (default 8) |
+| `--auto-setlayout` (souffle) | choose set-layout relations and keys from the rule text |
+| `--auto-setlayout-verdicts=FILE` (souffle) | with `--auto-setlayout`: skip relations rejected in FILE |
+| `SOUFFLE_SETLAYOUT_VERDICT=FILE` (run time) | append sample and final verdicts (keys, distinct sets, ratio) to FILE |
+| `SOUFFLE_SETLAYOUT_SAMPLE_ROUND=n`, `SOUFFLE_SETLAYOUT_MIN_RATIO=x` (run time) | merge of the sample verdict (default 32); ratio needed to confirm (default 2) |
 | `SOUFFLE_SETLAYOUT_TIMES=1` (run time) | print per-phase merge and GC times of each set-layout relation at exit |
 | `SOUFFLE_SETLAYOUT_LOG=all` or `=<name part>` (run time) | one line per round on stderr: tuples, keys, elements, young/old keys, young entries, live, dead and freed sets, arena size, promotions and demotions, bytes |
 
@@ -388,4 +537,6 @@ here:
   relations (recursive, non-recursive, input; keys not a prefix) that uses every
   route. The interpreted run (B-trees) and the compiled run (set layout) must
   give the same outputs.
+- `evaluation/setlayout_auto`: the same program without qualifiers, with
+  `.pragma "auto-setlayout"`; checks the chosen relations (stderr) and outputs.
 - `semantic/setlayout_keys`: the qualifier's errors.
