@@ -39,6 +39,9 @@
 
 #include "souffle/RamTypes.h"
 #include "souffle/utility/ContainerUtil.h"
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cassert>
@@ -49,6 +52,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <type_traits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -311,6 +315,7 @@ public:
         }
         if (const char* a = std::getenv("SOUFFLE_SETLAYOUT_AGE")) age = std::strtoul(a, nullptr, 10);
         if (const char* g = std::getenv("SOUFFLE_SETLAYOUT_GC")) gcOn = std::string(g) != "off";
+        if (const char* m = std::getenv("SOUFFLE_SETLAYOUT_PAR_MIN")) parMin = std::strtoul(m, nullptr, 10);
         if (const char* l = std::getenv("SOUFFLE_SETLAYOUT_LOG")) {
             logOn = std::string(l) == "all" || std::string(l).find(this->name) != std::string::npos ||
                     std::string(l) == "1";
@@ -674,42 +679,108 @@ public:
      */
     template <typename Src>
     void mergeFrom(const Src& src) {
-        std::vector<std::pair<uint32_t, uint32_t>> pairs;
-        {
+        const std::size_t T = mergeThreads(src.size());
+        // parts[t][owner]: (slot, element) pairs found by thread t for the keys of `owner`
+        // (blocks of 64 slots, (slot / 64) % T, so owners do not share cache lines)
+        std::vector<std::vector<std::vector<std::pair<uint32_t, uint32_t>>>> parts(
+                T, std::vector<std::vector<std::pair<uint32_t, uint32_t>>>(T));
+        // tuples whose key or element is new: created serially below
+        std::vector<std::vector<t_tuple>> misses(T);
+
+        // 1. look up slots and element ids (read-only, in parallel over the source)
+        auto lookup = [&](std::size_t t, const auto& tup) {
+            t_tuple tt;
+            for (std::size_t i = 0; i < Arity; i++) tt[i] = tup[i];
             RamDomain kv[Arity];
             RamDomain pv[Arity];
-            for (const auto& t : src) {
-                t_tuple tt;
-                for (std::size_t i = 0; i < Arity; i++) tt[i] = t[i];
+            splitTuple(tt, kv, pv);
+            uint32_t s = keys.find(kv);
+            uint32_t e = s == NONE ? NONE : elems.find(pv);
+            if (s == NONE || e == NONE) {
+                misses[t].push_back(tt);
+            } else {
+                parts[t][(s >> 6) % T].emplace_back(s, e);
+            }
+        };
+        forEachPart(src, T, lookup);
+
+        // 2. create the new keys and elements (serial: the hash tables grow)
+        for (auto& m : misses) {
+            RamDomain kv[Arity];
+            RamDomain pv[Arity];
+            for (const auto& tt : m) {
                 splitTuple(tt, kv, pv);
-                pairs.emplace_back(keySlot(kv), elemId(pv));
+                uint32_t s = keySlot(kv);
+                uint32_t e = elemId(pv);
+                parts[0][(s >> 6) % T].emplace_back(s, e);
+            }
+            std::vector<t_tuple>().swap(m);
+        }
+
+        // 3. merge each key's new elements into its young set (in parallel, by key owner)
+        std::vector<MergeLocal> local(T, MergeLocal(needReverse ? T : 0));
+        auto mergeOwned = [&](std::size_t owner) {
+            MergeLocal& L = local[owner];
+            std::vector<std::pair<uint32_t, uint32_t>> pairs;
+            std::size_t n = 0;
+            for (std::size_t t = 0; t < T; t++) n += parts[t][owner].size();
+            pairs.reserve(n);
+            for (std::size_t t = 0; t < T; t++) {
+                pairs.insert(pairs.end(), parts[t][owner].begin(), parts[t][owner].end());
+                std::vector<std::pair<uint32_t, uint32_t>>().swap(parts[t][owner]);
+            }
+            std::sort(pairs.begin(), pairs.end());
+            pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+            std::vector<uint32_t> fresh;
+            std::vector<uint32_t> merged;
+            for (std::size_t i = 0; i < pairs.size();) {
+                const uint32_t s = pairs[i].first;
+                std::size_t j = i;
+                fresh.clear();
+                const uint32_t* cb;
+                const uint32_t* ce;
+                span(s, cb, ce);
+                for (; j < pairs.size() && pairs[j].first == s; j++) {
+                    if (!std::binary_search(cb, ce, pairs[j].second)) {
+                        fresh.push_back(pairs[j].second);
+                    }
+                }
+                i = j;
+                if (fresh.empty()) continue;
+                if (keyState[s] != YOUNG) demoteLocal(s, L);
+                auto& v = young[s];
+                merged.clear();
+                merged.reserve(v.size() + fresh.size());
+                std::merge(v.begin(), v.end(), fresh.begin(), fresh.end(), std::back_inserter(merged));
+                v.swap(merged);
+                for (uint32_t e : fresh) {
+                    youngFp[s] += setlayout::elemFingerprint(e);
+                    if (needReverse) L.revAdds[(e >> 4) % T].emplace_back(e, s);
+                }
+                lastChange[s] = static_cast<uint32_t>(round);
+                L.tuples += fresh.size();
+                L.youngEntries += fresh.size();
+            }
+        };
+        runParallel(T, mergeOwned);
+
+        // 4. book-keeping that touches shared state
+        for (auto& L : local) {
+            numTuples += L.tuples;
+            youngEntries += L.youngEntries;
+            for (auto [s, sid] : L.demoted) {
+                sets[sid].refs--;
+                youngSlots.push_back(s);
+                stats.demotions++;
             }
         }
-        std::sort(pairs.begin(), pairs.end());
-        pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
-        std::vector<uint32_t> fresh;
-        std::vector<uint32_t> merged;
-        for (std::size_t i = 0; i < pairs.size();) {
-            const uint32_t s = pairs[i].first;
-            std::size_t j = i;
-            fresh.clear();
-            const uint32_t* cb;
-            const uint32_t* ce;
-            span(s, cb, ce);
-            for (; j < pairs.size() && pairs[j].first == s; j++) {
-                if (!std::binary_search(cb, ce, pairs[j].second)) {
-                    fresh.push_back(pairs[j].second);
+        // 5. young reverse lists, in parallel by element owner ((e / 16) % T)
+        if (needReverse) {
+            runParallel(T, [&](std::size_t owner) {
+                for (auto& L : local) {
+                    for (auto [e, s] : L.revAdds[owner]) revYoung[e].push_back(s);
                 }
-            }
-            i = j;
-            if (fresh.empty()) continue;
-            if (keyState[s] != YOUNG) demote(s);
-            auto& v = young[s];
-            merged.clear();
-            merged.reserve(v.size() + fresh.size());
-            std::merge(v.begin(), v.end(), fresh.begin(), fresh.end(), std::back_inserter(merged));
-            v.assign(merged.begin(), merged.end());
-            for (uint32_t e : fresh) added(s, e);
+            });
         }
         endRound();
     }
@@ -878,6 +949,11 @@ public:
         age = a;
     }
 
+    /** Smallest merge that runs in parallel (default 4096, env SOUFFLE_SETLAYOUT_PAR_MIN). */
+    void setParMin(std::size_t n) {
+        parMin = n;
+    }
+
     std::size_t youngKeyCount() const {
         return youngSlots.size();
     }
@@ -1003,6 +1079,87 @@ private:
         if (needReverse) revYoung[e].push_back(s);
     }
 
+    /** Per-thread results of the parallel part of mergeFrom. */
+    struct MergeLocal {
+        explicit MergeLocal(std::size_t owners) : revAdds(owners) {}
+        std::size_t tuples = 0;
+        std::size_t youngEntries = 0;
+        std::vector<std::pair<uint32_t, uint32_t>> demoted;               // (slot, frozen set id)
+        std::vector<std::vector<std::pair<uint32_t, uint32_t>>> revAdds;  // by element owner: (e, slot)
+    };
+
+    /** Threads for a merge of n tuples: 1 below SOUFFLE_SETLAYOUT_PAR_MIN (default 4096) tuples. */
+    std::size_t mergeThreads(std::size_t n) const {
+#ifdef _OPENMP
+        if (n < parMin) return 1;
+        return std::max(1, omp_get_max_threads());
+#else
+        (void)n;
+        return 1;
+#endif
+    }
+
+    template <typename F>
+    static void runParallel(std::size_t T, F&& f) {
+        if (T == 1) {
+            f(0);
+            return;
+        }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static, 1) num_threads(static_cast<int>(T))
+        for (std::size_t t = 0; t < T; t++) {
+            f(t);
+        }
+#else
+        for (std::size_t t = 0; t < T; t++) f(t);
+#endif
+    }
+
+    template <typename S, typename = void>
+    struct HasPartition : std::false_type {};
+    template <typename S>
+    struct HasPartition<S, std::void_t<decltype(std::declval<const S&>().partition())>> : std::true_type {};
+
+    /** Calls f(thread, tuple) for every tuple of src; in parallel over src.partition() if it has one. */
+    template <typename Src, typename F>
+    static void forEachPart(const Src& src, std::size_t T, F&& f) {
+        if constexpr (HasPartition<Src>::value) {
+            if (T > 1) {
+                auto chunks = src.partition();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) num_threads(static_cast<int>(T))
+#endif
+                for (std::size_t c = 0; c < chunks.size(); c++) {
+#ifdef _OPENMP
+                    const std::size_t t = static_cast<std::size_t>(omp_get_thread_num());
+#else
+                    const std::size_t t = 0;
+#endif
+                    for (const auto& tup : chunks[c]) f(t, tup);
+                }
+                return;
+            }
+        }
+        for (const auto& tup : src) f(0, tup);
+    }
+
+    /** demote() for the parallel merge: shared counters are left to the caller (via L). */
+    void demoteLocal(uint32_t s, MergeLocal& L) {
+        const uint32_t sid = keyState[s];
+        const uint32_t* b;
+        const uint32_t* e;
+        setSpan(sid, b, e);
+        young[s].assign(b, e);
+        youngFp[s] = sets[sid].fp;
+        keyState[s] = YOUNG;
+        L.youngEntries += static_cast<std::size_t>(e - b);
+        L.demoted.emplace_back(s, sid);
+        if (needReverse) {
+            const std::size_t T = L.revAdds.size();
+            for (const uint32_t* p = b; p != e; ++p) L.revAdds[(*p >> 4) % T].emplace_back(*p, s);
+        }
+    }
+
     /** An old key is about to change: copy its frozen set into young storage. */
     void demote(uint32_t s) {
         const uint32_t sid = keyState[s];
@@ -1040,12 +1197,16 @@ private:
             // drop the promoted keys from the young reverse lists
             std::sort(touchedElems.begin(), touchedElems.end());
             touchedElems.erase(std::unique(touchedElems.begin(), touchedElems.end()), touchedElems.end());
-            for (uint32_t e : touchedElems) {
-                auto& v = revYoung[e];
-                v.erase(std::remove_if(v.begin(), v.end(), [&](uint32_t s) { return keyState[s] != YOUNG; }),
-                        v.end());
-                if (v.empty()) std::vector<uint32_t>().swap(v);
-            }
+            const std::size_t T = mergeThreads(touchedElems.size());
+            runParallel(T, [&](std::size_t t) {
+                for (std::size_t i = t; i < touchedElems.size(); i += T) {
+                    auto& v = revYoung[touchedElems[i]];
+                    v.erase(std::remove_if(v.begin(), v.end(),
+                                    [&](uint32_t s) { return keyState[s] != YOUNG; }),
+                            v.end());
+                    if (v.empty()) std::vector<uint32_t>().swap(v);
+                }
+            });
         }
     }
 
@@ -1115,6 +1276,7 @@ private:
     std::size_t youngEntries = 0;
     std::size_t round = 0;
     std::size_t age = 2;
+    std::size_t parMin = 4096;
     bool gcOn = true;
     bool logOn = false;
     setlayout::Stats stats;

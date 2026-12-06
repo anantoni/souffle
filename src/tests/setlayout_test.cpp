@@ -124,10 +124,15 @@ std::string verify(const Rel& rel, const std::set<t_tuple>& expected, std::mt199
 }  // namespace
 
 TEST(SetLayout, RoundsAgainstStdSet) {
+#ifdef _OPENMP
+    omp_set_num_threads(8);
+#endif
+    for (std::size_t parMin : {100000, 0})
     for (std::size_t age : {0, 1, 2, 5}) {
         std::mt19937 rng(static_cast<unsigned>(age + 7));
         Rel rel("test", {2, 3}, allMasks());
         rel.setAge(age);
+        rel.setParMin(parMin);  // 0: every merge runs in parallel
         std::set<t_tuple> expected;
         // a non-recursive start: single inserts
         for (int i = 0; i < 300; i++) {
@@ -189,6 +194,7 @@ TEST(SetLayout, ParallelReads) {
     std::mt19937 rng(11);
     Rel rel("par", {2, 3}, allMasks());
     rel.setAge(1);
+    rel.setParMin(0);
     std::set<t_tuple> expected;
     for (int round = 0; round < 10; round++) {
         std::vector<t_tuple> batch;
