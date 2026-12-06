@@ -116,9 +116,8 @@ Sets are compared exactly:
 - Equal set ids therefore mean equal sets.
 
 Cost: one pass over the set to hash it, one compare on a hit, and the rows of
-each distinct set. Stored sets of all rules: 101 MB on Doop sunflow 1-obj and
-110 MB on spring; no collisions. With the target tables (5.2 and 4.7 million
-keys), peak memory grows by about 0.5 to 0.8 GB at 16 threads.
+each distinct set. With every rule skipping, stored sets take 101 MB on Doop
+sunflow 1-obj and 110 MB on spring, with no collisions.
 
 `SOUFFLE_BATCH_SKIP_EXACT=0` uses the 128-bit hash alone (no rows kept, no
 compare). The exact mode counts collisions, so it doubles as the check of the
@@ -128,17 +127,41 @@ hash-only mode.
 
 - One state object per qualifying rule, a member of the stratum class. It is
   reset before the loop and freed after it.
-- Target table and intern table are sharded hash tables with one mutex per
-  shard. Counters are per thread and merged after each parallel loop.
-- E-delta version: per edge, the set of its route is built from P's index
-  range, with a per-thread route cache for the current query.
-- P-delta version: the delta of P is copied, sorted by route and payload, and
-  split into route groups (large copies are sorted with the GNU parallel
-  sort); the groups run in parallel, each group looks up its
-  edges in E and hashes its set when the first edge passes the gates.
-- Adaptive switch: after `SOUFFLE_BATCH_SKIP_MIN_ACTS` activations (default
-  200000), a rule whose hit rate is below `SOUFFLE_BATCH_SKIP_MIN_HIT` (default
-  0.05) stops skipping, frees its tables and runs the plain code.
+- Claims: a read-only table of the claims of finished queries, probed without
+  locks, plus a table for the running query (1024 shards, spin lock, open
+  addressing). After each query the running table moves into the read-only
+  one. Counters are per thread and merged after each parallel loop.
+- E-delta version: the plain loop over the edge delta. Per edge, the set of its
+  route is built from P's index range (with a per-thread route cache), then
+  claimed; a skipped edge runs nothing.
+- P-delta version, in one parallel region: scatter the delta into buckets by a
+  hash of the route; per bucket, sort by route and payload, split into route
+  groups and count each group's edges; cut the groups into work items of about
+  equal weight (rows x edges, a heavy group is split by edge ranges); run the
+  work items.
+- Adaptive switch: once a rule has done `SOUFFLE_BATCH_SKIP_MIN_ACTS`
+  activations (default 20000), it stops skipping when it has skipped less than
+  `SOUFFLE_BATCH_SKIP_MIN_HIT` of its matches (default 0.5). Before that, a rule
+  that has run `SOUFFLE_BATCH_SKIP_MIN_QUERIES` skipping queries (default 64)
+  stops when it has skipped less than 10% (small rules that run every
+  iteration otherwise pay the fixed cost of each skipping query). The check
+  also runs inside a query (each thread publishes every 4096 activations), so a
+  rule that never hits stops during its first large query. A rule that stops
+  frees its tables and runs the plain code.
+
+Why the default threshold is high: measured at 16 threads on sunflow, a rule
+that skips 25 to 50% of its matches is still slower than the plain code. The
+saved matches are cheap (mostly a failed head check), while each activation
+costs a claim and each P-delta query costs the grouping and its barriers. Only
+the top rule (74% skipped) pays for itself.
+
+## Profiling build
+
+Compile the generated program with `-DSOUFFLE_BATCH_SKIP_PROFILE` and run it
+with `SOUFFLE_BATCH_SKIP_STATS=1`. Per rule it prints the wall time of its
+skipping and plain queries, the grouping time, per shape the parallel region
+time and its imbalance (slowest thread minus mean), and per-thread sums of
+claim time, lock wait and intern time.
 
 ## Switches
 
@@ -147,7 +170,7 @@ hash-only mode.
 | `--no-batch-skip` (souffle, when compiling) | no batch-skip code |
 | `SOUFFLE_BATCH_SKIP=off` (run time) | plain code for every rule |
 | `SOUFFLE_BATCH_SKIP_EXACT=0` (run time) | hash-only set ids |
-| `SOUFFLE_BATCH_SKIP_MIN_ACTS=n`, `SOUFFLE_BATCH_SKIP_MIN_HIT=f` (run time) | adaptive switch |
+| `SOUFFLE_BATCH_SKIP_MIN_HIT=f`, `_MIN_ACTS=n`, `_MIN_QUERIES=n` (run time) | adaptive switch |
 | `SOUFFLE_BATCH_SKIP_STATS=1` (run time) | per-rule counters on stderr |
 | `SOUFFLE_BATCH_SKIP_REPORT=1` (souffle, when compiling) | which rule versions qualify, and why not |
 

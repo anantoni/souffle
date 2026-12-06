@@ -670,9 +670,11 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 // t0 = edge (delta), t1 = payload (index range per route)
                 const std::size_t R = plan.routeArity;
                 out << "auto part = " << outerName << "->partition();\n";
+                out << "BS_PROF(const uint64_t bsR0 = souffle::batchskip::nowNs();)\n";
                 out << "PARALLEL_START_IF(souffle::parallelWorthIt(part))\n";
                 out << preambleSS.str();
                 out << "souffle::batchskip::Local<" << W << "," << R << "> bsl;\n";
+                out << "BS_PROF(const uint64_t bsB0 = souffle::batchskip::nowNs();)\n";
                 out << R"cpp(
                    #if defined _OPENMP && _OPENMP < 200805
                            auto count = std::distance(part.begin(), part.end());
@@ -699,6 +701,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     emitConjunction(m.innerGates, out);
                     out << ")) continue;\n}\n";
                 }
+                out << "if (" << F << ".active()) {\n";
                 out << "const std::array<RamDomain," << R << "> bsRoute" << tupleOf("env0", m.edgeRoute) << ";\n";
                 out << "souffle::batchskip::SetRef bsRef;\nstd::size_t bsN;\n";
                 out << "auto bsC = bsl.cache.find(bsRoute);\n";
@@ -710,12 +713,18 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 out << "for(const auto& env1 : range) { bsl.rows.push_back(std::array<RamDomain," << W << ">"
                     << tupleOf("env1", m.payloadCols) << "); }\n";
                 out << "bsN = bsl.rows.size();\n";
+                out << "BS_PROF(const uint64_t bsI0 = souffle::batchskip::nowNs();)\n";
                 out << "if (bsN > 0) { bsRef = " << F << ".intern(bsl.rows); }\n";
+                out << "BS_PROF(bsl.st.internNs += souffle::batchskip::nowNs() - bsI0;)\n";
                 out << "bsl.cache.emplace(bsRoute, souffle::batchskip::Local<" << W << "," << R << ">::Cached{bsRef, bsN});\n";
                 out << "}\n";
                 out << "if (bsN == 0) continue;\n";
-                out << "if (!" << F << ".claim(bsl, " << keyT << tupleOf("env0", m.keyCols)
-                    << ", bsRef, bsN)) continue;\n";
+                out << "BS_PROF(const uint64_t bsC0 = souffle::batchskip::nowNs();)\n";
+                out << "const bool bsClaimed = " << F << ".claim(bsl, " << keyT << tupleOf("env0", m.keyCols)
+                    << ", bsRef, bsN);\n";
+                out << "BS_PROF(bsl.st.claimNs += souffle::batchskip::nowNs() - bsC0;)\n";
+                out << "if (!bsClaimed) continue;\n";
+                out << "}\n";
                 out << "auto range = " << rangeExpr(*m.inner) << ";\n";
                 out << "for(const auto& env1 : range) {\n";
                 dispatch(m.inner->getOperation(), out);
@@ -723,23 +732,74 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 out << "}\n";
                 out << "} catch(std::exception &e) { signalHandler->error(e.what());}\n";
                 out << "}\n";
+                out << "BS_PROF(bsl.st.busyNs = souffle::batchskip::nowNs() - bsB0;)\n";
                 out << F << ".merge(bsl);\n";
                 out << "PARALLEL_END\n";
+                out << "BS_PROF(" << F << ".profRegion(souffle::batchskip::nowNs() - bsR0, 0);)\n";
             } else {
-                // t0 = payload (delta), grouped by route; t1 = edge (index range per route)
+                // t0 = payload (delta), grouped by route; t1 = edge (index range per route).
+                // Phase 1 (parallel over the delta's chunks): scatter tuples into per-thread buckets by a
+                // hash of the route. Phase 2 (parallel over buckets): gather a bucket, sort it by route and
+                // payload, and process its route groups. A route group never spans two buckets.
                 const std::size_t AP = m.payloadArity;
-                out << "std::vector<Tuple<RamDomain," << AP << ">> bsRows;\n";
-                out << "bsRows.reserve(" << outerName << "->size());\n";
-                out << "for(const auto& t : *" << outerName << ") { bsRows.push_back(Tuple<RamDomain," << AP
-                    << ">" << tupleOf("t", [&] {
-                           std::vector<std::size_t> all;
-                           for (std::size_t c = 0; c < AP; c++) {
-                               all.push_back(c);
-                           }
-                           return all;
-                       }()) << "); }\n";
-                out << "souffle::batchskip::sortRows(bsRows, [](const Tuple<RamDomain," << AP
-                    << ">& a, const Tuple<RamDomain," << AP << ">& b) {\n";
+                const std::string rowT = "Tuple<RamDomain," + std::to_string(AP) + ">";
+                std::vector<std::size_t> allCols;
+                for (std::size_t c = 0; c < AP; c++) {
+                    allCols.push_back(c);
+                }
+                std::stringstream routeCols;
+                routeCols << "std::array<std::size_t," << m.payloadRoute.size() << ">{{";
+                for (std::size_t i = 0; i < m.payloadRoute.size(); i++) {
+                    routeCols << (i ? "," : "") << m.payloadRoute[i];
+                }
+                routeCols << "}}";
+                // Phase 1 (parallel over the delta's chunks): scatter tuples into per-thread buckets by a hash
+                // of the route. Phase 2 (parallel over buckets): gather, sort by route and payload, split into
+                // route groups and count each group's edges. Phase 3: cut groups into work items of about equal
+                // weight (rows x edges). Phase 4 (parallel over work items): claim and run.
+                out << "auto part = " << outerName << "->partition();\n";
+                out << "const std::size_t bsNT = static_cast<std::size_t>(souffle::batchskip::maxThreads());\n";
+                out << "const std::size_t bsNB = souffle::batchskip::bucketsFor(" << outerName
+                    << "->size(), bsNT);\n";
+                out << "std::vector<std::vector<" << rowT << ">> bsBk(bsNT * bsNB);\n";
+                out << "std::vector<" << rowT << "> bsAll;\n";
+                out << "std::vector<std::size_t> bsOff(bsNB + 1, 0);\n";
+                out << "std::vector<std::vector<souffle::batchskip::GroupTask>> bsGT(bsNT);\n";
+                out << "std::vector<souffle::batchskip::SliceTask> bsTasks;\n";
+                out << "BS_PROF(const uint64_t bsR0 = souffle::batchskip::nowNs();)\n";
+                out << "PARALLEL_START_IF(bsNB > 1 && souffle::parallelWorthIt(part))\n";
+                out << preambleSS.str();
+                out << "souffle::batchskip::Local<" << W << ",1> bsl;\n";
+                out << "BS_PROF(const uint64_t bsB0 = souffle::batchskip::nowNs();)\n";
+                out << "const std::size_t bsTid = static_cast<std::size_t>(souffle::batchskip::threadIndex());\n";
+                out << R"cpp(
+                   #if defined _OPENMP && _OPENMP < 200805
+                           auto count = std::distance(part.begin(), part.end());
+                           auto base = part.begin();
+                           pfor(int index  = 0; index < count; index++) {
+                               auto it = base + index;
+                   #else
+                           pfor(auto it = part.begin(); it < part.end(); it++) {
+                   #endif
+                   )cpp";
+                out << "for(const auto& t : *it) {\n";
+                out << "const " << rowT << " bsT" << tupleOf("t", allCols) << ";\n";
+                out << "bsBk[bsTid * bsNB + souffle::batchskip::hashAt(bsT, " << routeCols.str()
+                    << ") % bsNB].push_back(bsT);\n";
+                out << "}\n}\n";
+                out << "\n#ifdef _OPENMP\n#pragma omp single\n#endif\n{\n";
+                out << "for (std::size_t b = 0; b < bsNB; b++) { std::size_t n = 0; for (std::size_t t = 0; t < bsNT; "
+                       "t++) n += bsBk[t * bsNB + b].size(); bsOff[b + 1] = bsOff[b] + n; }\n";
+                out << "bsAll.resize(bsOff[bsNB]);\n}\n";
+                out << "pfor(std::size_t bsb = 0; bsb < bsNB; bsb++) {\n";
+                out << "try{\n";
+                out << "std::size_t bsP = bsOff[bsb];\n";
+                out << "for (std::size_t bst = 0; bst < bsNT; bst++) { auto& v = bsBk[bst * bsNB + bsb]; "
+                       "std::copy(v.begin(), v.end(), bsAll.begin() + static_cast<std::ptrdiff_t>(bsP)); "
+                       "bsP += v.size(); std::vector<" << rowT << ">().swap(v); }\n";
+                out << "std::sort(bsAll.begin() + static_cast<std::ptrdiff_t>(bsOff[bsb]), bsAll.begin() + "
+                       "static_cast<std::ptrdiff_t>(bsOff[bsb + 1]), [](const "
+                    << rowT << "& a, const " << rowT << "& b) {\n";
                 for (auto c : m.payloadRoute) {
                     out << "if (a[" << c << "] != b[" << c << "]) return a[" << c << "] < b[" << c << "];\n";
                 }
@@ -747,43 +807,60 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     out << "if (a[" << c << "] != b[" << c << "]) return a[" << c << "] < b[" << c << "];\n";
                 }
                 out << "return false; });\n";
-                out << "std::vector<std::size_t> bsStart;\n";
-                out << "for (std::size_t i = 0; i < bsRows.size(); i++) {\n";
-                out << "if (i == 0";
+                out << "for (std::size_t bsB = bsOff[bsb], bsE = 0; bsB < bsOff[bsb + 1]; bsB = bsE) {\n";
+                out << "bsE = bsB + 1;\n";
+                out << "while (bsE < bsOff[bsb + 1]";
                 for (auto c : m.payloadRoute) {
-                    out << " || bsRows[i][" << c << "] != bsRows[i-1][" << c << "]";
+                    out << " && bsAll[bsE][" << c << "] == bsAll[bsB][" << c << "]";
                 }
-                out << ") bsStart.push_back(i);\n}\n";
-                out << "const std::size_t bsGroups = bsStart.size();\n";
-                out << "bsStart.push_back(bsRows.size());\n";
-                out << "PARALLEL_START_IF(bsGroups > 1 && bsRows.size() >= souffle::parallelMinTuples())\n";
-                out << preambleSS.str();
-                out << "souffle::batchskip::Local<" << W << ",1> bsl;\n";
-                out << "pfor_nowait(std::size_t bsg = 0; bsg < bsGroups; bsg++) {\n";
-                out << "try{\n";
-                out << "const std::size_t bsB = bsStart[bsg], bsE = bsStart[bsg+1], bsN = bsE - bsB;\n";
-                out << "const auto& env0 = bsRows[bsB];\n";
+                out << ") bsE++;\n";
+                out << "const auto& env0 = bsAll[bsB];\n";
                 if (!m.betweenGates.empty()) {
                     out << "if(!(";
                     emitConjunction(m.betweenGates, out);
                     out << ")) continue;\n";
                 }
+                out << "auto range = " << rangeExpr(*m.inner) << ";\n";
+                out << "std::size_t bsNE = 0;\nfor (auto bsIt = range.begin(); bsIt != range.end(); ++bsIt) bsNE++;\n";
+                out << "if (bsNE > 0) bsGT[bsTid].push_back(souffle::batchskip::GroupTask{bsB, bsE, bsNE});\n";
+                out << "}\n";
+                out << "} catch(std::exception &e) { signalHandler->error(e.what());}\n";
+                out << "}\n";
+                out << "\n#ifdef _OPENMP\n#pragma omp single\n#endif\n{\n";
+                out << "souffle::batchskip::planSlices(bsGT, bsTasks, bsNT);\n}\n";
+                out << "BS_PROF(if (bsTid == 0) { " << F << ".prof.prepNs += souffle::batchskip::nowNs() - bsR0; })\n";
+                out << "pfor_nowait(std::size_t bsk = 0; bsk < bsTasks.size(); bsk++) {\n";
+                out << "try{\n";
+                out << "const auto& bsTask = bsTasks[bsk];\n";
+                out << "const std::size_t bsB = bsTask.b, bsE = bsTask.e, bsN = bsE - bsB;\n";
+                out << "const auto& env0 = bsAll[bsB];\n";
                 out << "bool bsHave = false;\nsouffle::batchskip::SetRef bsRef;\n";
+                out << "std::size_t bsOrd = 0;\n";
                 out << "auto range = " << rangeExpr(*m.inner) << ";\n";
                 out << "for(const auto& env1 : range) {\n";
+                out << "const std::size_t bsO = bsOrd++;\n";
+                out << "if (bsO < bsTask.lo) continue;\n";
+                out << "if (bsO >= bsTask.hi) break;\n";
                 if (!m.innerGates.empty()) {
                     out << "if(!(";
                     emitConjunction(m.innerGates, out);
                     out << ")) continue;\n";
                 }
+                out << "if (" << F << ".active()) {\n";
                 out << "if (!bsHave) {\nbsl.rows.clear();\n";
                 out << "for (std::size_t bsi = bsB; bsi < bsE; bsi++) { bsl.rows.push_back(std::array<RamDomain,"
-                    << W << ">" << tupleOf("bsRows[bsi]", m.payloadCols) << "); }\n";
-                out << "bsRef = " << F << ".intern(bsl.rows);\nbsHave = true;\n}\n";
-                out << "if (!" << F << ".claim(bsl, " << keyT << tupleOf("env1", m.keyCols)
-                    << ", bsRef, bsN)) continue;\n";
+                    << W << ">" << tupleOf("bsAll[bsi]", m.payloadCols) << "); }\n";
+                out << "BS_PROF(const uint64_t bsI0 = souffle::batchskip::nowNs();)\n";
+                out << "bsRef = " << F << ".intern(bsl.rows);\nbsHave = true;\n";
+                out << "BS_PROF(bsl.st.internNs += souffle::batchskip::nowNs() - bsI0;)\n}\n";
+                out << "BS_PROF(const uint64_t bsC0 = souffle::batchskip::nowNs();)\n";
+                out << "const bool bsClaimed = " << F << ".claim(bsl, " << keyT << tupleOf("env1", m.keyCols)
+                    << ", bsRef, bsN);\n";
+                out << "BS_PROF(bsl.st.claimNs += souffle::batchskip::nowNs() - bsC0;)\n";
+                out << "if (!bsClaimed) continue;\n";
+                out << "}\n";
                 out << "for (std::size_t bsi = bsB; bsi < bsE; bsi++) {\n";
-                out << "const auto& env0 = bsRows[bsi];\n";
+                out << "const auto& env0 = bsAll[bsi];\n";
                 if (!m.betweenElement.empty()) {
                     out << "if(";
                     emitConjunction(m.betweenElement, out);
@@ -796,9 +873,11 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 out << "}\n";  // element loop
                 out << "}\n";  // edge loop
                 out << "} catch(std::exception &e) { signalHandler->error(e.what());}\n";
-                out << "}\n";  // pfor
+                out << "}\n";  // pfor over work items
+                out << "BS_PROF(bsl.st.busyNs = souffle::batchskip::nowNs() - bsB0;)\n";
                 out << F << ".merge(bsl);\n";
                 out << "PARALLEL_END\n";
+                out << "BS_PROF(" << F << ".profRegion(souffle::batchskip::nowNs() - bsR0, 1);)\n";
             }
             out << F << ".endQuery();\n";
             out << "}\n();\n";
@@ -981,10 +1060,16 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
 
             // batch skip: skipping form while the rule's state is active, plain form otherwise
             if (auto bs = batchSkipPlans.find(&query); bs != batchSkipPlans.end()) {
-                out << "if (" << bs->second.field << ".active()) {\n";
+                const auto& bsF = bs->second.field;
+                out << "{\n";
+                out << "BS_PROF(const uint64_t bsQ0 = souffle::batchskip::nowNs();)\n";
+                out << "const bool bsQS = " << bsF << ".active();\n";
+                out << "if (bsQS) {\n";
                 emitBatchSkipQuery(query, bs->second, out);
                 out << "} else {\n";
                 emitPlainQuery(query, out);
+                out << "}\n";
+                out << "BS_PROF(" << bsF << ".profQuery(bsQS, souffle::batchskip::nowNs() - bsQ0);)\n";
                 out << "}\n";
                 PRINT_END_COMMENT(out);
                 return;

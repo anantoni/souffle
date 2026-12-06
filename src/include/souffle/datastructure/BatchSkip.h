@@ -23,8 +23,9 @@
  * Run-time switches (environment):
  *   SOUFFLE_BATCH_SKIP=off          never skip
  *   SOUFFLE_BATCH_SKIP_EXACT=0      ids from the 128-bit hash only (no stored rows, no compare)
- *   SOUFFLE_BATCH_SKIP_MIN_ACTS=n   activations before the adaptive check (default 200000)
- *   SOUFFLE_BATCH_SKIP_MIN_HIT=f    turn a rule off when its hit rate is below f (default 0.05)
+ *   SOUFFLE_BATCH_SKIP_MIN_ACTS=n   activations before the adaptive check (default 20000)
+ *   SOUFFLE_BATCH_SKIP_MIN_QUERIES=n  before that, after n skipping queries, off below 10% (default 64)
+ *   SOUFFLE_BATCH_SKIP_MIN_HIT=f    turn a rule off when it skips less than this share of matches (default 0.5)
  *   SOUFFLE_BATCH_SKIP_STATS=1      print per-rule counters to stderr at the end of the loop
  *
  ***********************************************************************/
@@ -36,6 +37,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -46,10 +48,6 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
-#if defined(_OPENMP) && defined(__GNUC__) && !defined(__clang__)
-#include <parallel/algorithm>
-#define SOUFFLE_BATCH_SKIP_PSORT 1
-#endif
 
 namespace souffle::batchskip {
 
@@ -58,6 +56,19 @@ inline uint64_t mix64(uint64_t x) {
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
     x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
     return x ^ (x >> 31);
+}
+
+/** Profiling build (-DSOUFFLE_BATCH_SKIP_PROFILE): per-phase timers in the generated code. */
+#ifdef SOUFFLE_BATCH_SKIP_PROFILE
+#define BS_PROF(...) __VA_ARGS__
+#else
+#define BS_PROF(...)
+#endif
+
+inline uint64_t nowNs() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+                                         .count());
 }
 
 inline uint64_t word(RamDomain v) {
@@ -79,6 +90,26 @@ struct LocalStats {
     uint64_t skippedElems = 0;
     uint64_t performedElems = 0;
     uint64_t cacheHits = 0;
+    uint64_t pendActs = 0;  // not yet published to the rule's in-query counters
+    uint64_t pendHits = 0;
+    uint64_t pendElems = 0;
+    uint64_t pendSkipped = 0;
+    // profiling build only
+    uint64_t busyNs = 0;
+    uint64_t claimNs = 0;
+    uint64_t claimWaitNs = 0;
+    uint64_t internNs = 0;
+};
+
+/** Per-rule phase times (profiling build). */
+struct Prof {
+    uint64_t skipQueries = 0, plainQueries = 0;
+    uint64_t skipQueryNs = 0, plainQueryNs = 0;
+    uint64_t prepNs = 0;
+    // per shape: [0] edge outer (E delta), [1] payload outer (P delta)
+    uint64_t regions[2] = {0, 0}, regionNs[2] = {0, 0}, imbalanceNs[2] = {0, 0}, busyNs[2] = {0, 0};
+    uint64_t curMax = 0, curSum = 0, curCnt = 0;
+    uint64_t claimNs = 0, claimWaitNs = 0, internNs = 0;
 };
 
 /** Per-thread scratch: canonical rows of the current set, a route cache, and counters. */
@@ -102,16 +133,93 @@ struct Local {
     LocalStats st;
 };
 
-/** Sort rows; in parallel (GNU parallel mode) when large and called outside a parallel region. */
-template <class V, class Cmp>
-void sortRows(V& v, Cmp cmp) {
-#ifdef SOUFFLE_BATCH_SKIP_PSORT
-    if (v.size() >= 20000) {
-        __gnu_parallel::sort(v.begin(), v.end(), cmp);
-        return;
-    }
+/** Small spin lock for short critical sections. */
+struct SpinLock {
+    std::atomic<bool> f{false};
+    void lock() {
+        for (;;) {
+            if (!f.exchange(true, std::memory_order_acquire)) {
+                return;
+            }
+            while (f.load(std::memory_order_relaxed)) {
+#if defined(__x86_64__) || defined(__i386__)
+                __builtin_ia32_pause();
 #endif
-    std::sort(v.begin(), v.end(), cmp);
+            }
+        }
+    }
+    void unlock() {
+        f.store(false, std::memory_order_release);
+    }
+};
+
+inline int threadIndex() {
+#ifdef _OPENMP
+    return omp_get_thread_num();
+#else
+    return 0;
+#endif
+}
+
+inline int maxThreads() {
+#ifdef _OPENMP
+    return omp_get_max_threads();
+#else
+    return 1;
+#endif
+}
+
+/** Hash of the given columns of a row (route of a payload tuple). */
+template <std::size_t N, class Row>
+inline uint64_t hashAt(const Row& r, const std::array<std::size_t, N>& cols) {
+    uint64_t h = 0x8f1bbcdc6ed9eba1ULL;
+    for (std::size_t i = 0; i < N; i++) {
+        h = mix64(h ^ word(r[cols[i]]));
+    }
+    return h;
+}
+
+/** Number of route buckets used to group a payload delta in parallel. */
+inline std::size_t bucketsFor(std::size_t n, std::size_t threads) {
+    if (threads <= 1 || n < 2) {
+        return 1;
+    }
+    return n < 4096 ? threads : threads * 8;
+}
+
+/** A route group of the sorted payload delta: rows [b, e), n edges. */
+struct GroupTask {
+    std::size_t b, e, n;
+};
+
+/** Work item: edges with ordinals [lo, hi) of the route group with rows [b, e). */
+struct SliceTask {
+    std::size_t b, e, lo, hi;
+};
+
+/**
+ * Split route groups into work items of about equal weight (rows x edges), so that one heavy group
+ * does not hold up a parallel loop. A group's slices partition its edges.
+ */
+inline void planSlices(const std::vector<std::vector<GroupTask>>& groups, std::vector<SliceTask>& tasks,
+        std::size_t threads) {
+    tasks.clear();
+    uint64_t total = 0;
+    for (const auto& v : groups) {
+        for (const auto& g : v) {
+            total += static_cast<uint64_t>(g.e - g.b) * g.n;
+        }
+    }
+    const uint64_t target = total / (threads * 16 + 1) + 1;
+    for (const auto& v : groups) {
+        for (const auto& g : v) {
+            const uint64_t w = static_cast<uint64_t>(g.e - g.b) * g.n;
+            const auto k = static_cast<std::size_t>(std::min<uint64_t>(w / target + 1, g.n));
+            for (std::size_t j = 0; j < k; j++) {
+                tasks.push_back(SliceTask{g.b, g.e, j * g.n / k, (j + 1) * g.n / k});
+            }
+        }
+    }
 }
 
 template <std::size_t K, std::size_t W>
@@ -130,12 +238,14 @@ public:
         const char* ex = std::getenv("SOUFFLE_BATCH_SKIP_EXACT");
         exact = !(ex != nullptr && std::strcmp(ex, "0") == 0);
         const char* ma = std::getenv("SOUFFLE_BATCH_SKIP_MIN_ACTS");
-        minActs = ma != nullptr ? std::strtoull(ma, nullptr, 10) : 200000;
+        minActs = ma != nullptr ? std::strtoull(ma, nullptr, 10) : 20000;
+        const char* mq = std::getenv("SOUFFLE_BATCH_SKIP_MIN_QUERIES");
+        minQueries = mq != nullptr ? std::strtoull(mq, nullptr, 10) : 64;
         const char* mh = std::getenv("SOUFFLE_BATCH_SKIP_MIN_HIT");
-        minHit = mh != nullptr ? std::strtod(mh, nullptr) : 0.05;
+        minHit = mh != nullptr ? std::strtod(mh, nullptr) : 0.50;
         const char* ps = std::getenv("SOUFFLE_BATCH_SKIP_STATS");
         printStats = ps != nullptr && std::strcmp(ps, "0") != 0;
-        decided = false;
+        BS_PROF(noSkip = std::getenv("SOUFFLE_BATCH_SKIP_PROF_NOSKIP") != nullptr;)
     }
 
     bool active() const {
@@ -180,49 +290,108 @@ public:
         return SetRef{(static_cast<uint64_t>(&sh - sets) << 40) | idx, 0};
     }
 
-    /** Record an activation: true when it must run (first time for this key and set), false to skip. */
+    /**
+     * Record an activation: true when it must run (first time for this key and set, or the rule has been
+     * switched off), false to skip.
+     */
     template <std::size_t R>
     bool claim(Local<W, R>& loc, const std::array<RamDomain, K>& key, const SetRef& s, std::size_t n) {
+        if (!active()) {
+            return true;
+        }
         loc.st.acts++;
         Key k{key, s};
-        const std::size_t h = KeyHash{}(k);
-        TShard& sh = table[h >> (sizeof(std::size_t) * 8 - SHARD_BITS)];
+        const uint64_t h = KeyHash{}(k) | 1;
         bool inserted;
-        {
-            std::lock_guard<std::mutex> lock(sh.m);
-            inserted = sh.keys.insert(k).second;
+        if (frozen.contains(k, h)) {
+            inserted = false;
+        } else {
+            TShard& sh = table[h >> (64 - TSHARD_BITS)];
+            BS_PROF(const uint64_t t0 = nowNs();)
+            sh.lk.lock();
+            BS_PROF(loc.st.claimWaitNs += nowNs() - t0;)
+            inserted = sh.insert(k, h);
+            sh.lk.unlock();
         }
+        loc.st.pendElems += n;
+        BS_PROF(if (noSkip) { inserted = true; })
         if (inserted) {
             loc.st.performedElems += n;
         } else {
             loc.st.hits++;
+            loc.st.pendHits++;
             loc.st.skippedElems += n;
+            loc.st.pendSkipped += n;
+        }
+        if (++loc.st.pendActs == 4096) {
+            publish(loc.st);
         }
         return inserted;
     }
 
+    /** In-query adaptive check: publish a thread's recent counts; switch the rule off if it rarely hits. */
+    void publish(LocalStats& ls) {
+        const uint64_t a = gActs.fetch_add(ls.pendActs, std::memory_order_relaxed) + ls.pendActs;
+        const uint64_t e = gElems.fetch_add(ls.pendElems, std::memory_order_relaxed) + ls.pendElems;
+        const uint64_t k = gSkipped.fetch_add(ls.pendSkipped, std::memory_order_relaxed) + ls.pendSkipped;
+        ls.pendActs = ls.pendHits = ls.pendElems = ls.pendSkipped = 0;
+        if (a >= minActs && static_cast<double>(k) < minHit * static_cast<double>(e)) {
+            decided.store(2);
+            on.store(false, std::memory_order_relaxed);
+        }
+    }
+
     template <std::size_t R>
-    void merge(const Local<W, R>& loc) {
+    void merge(Local<W, R>& loc) {
+        if (loc.st.pendActs > 0 && active()) {
+            publish(loc.st);
+        }
         std::lock_guard<std::mutex> lock(statsLock);
         st.acts += loc.st.acts;
         st.hits += loc.st.hits;
         st.skippedElems += loc.st.skippedElems;
         st.performedElems += loc.st.performedElems;
         st.cacheHits += loc.st.cacheHits;
+        prof.curSum += loc.st.busyNs;
+        prof.curMax = std::max(prof.curMax, loc.st.busyNs);
+        prof.curCnt++;
+        prof.claimNs += loc.st.claimNs;
+        prof.claimWaitNs += loc.st.claimWaitNs;
+        prof.internNs += loc.st.internNs;
     }
 
-    /** After each run of a skipping query (serial): adaptive off-switch. */
+    Prof prof;
+
+    /** After each run of a skipping query (serial): adaptive off-switch, freeing the tables once off. */
     void endQuery() {
         queries++;
-        if (decided || st.acts < minActs) {
-            return;
+        if (decided.load() != 2) {
+            // enough activations: keep skipping only above minHit; many queries with few activations:
+            // stop only when almost nothing is skipped (the share is not yet representative)
+            const double elems = static_cast<double>(st.skippedElems + st.performedElems);
+            const double skipped = static_cast<double>(st.skippedElems);
+            if (st.acts >= minActs) {
+                decided.store(skipped < minHit * elems ? 2 : 1);
+            } else if (queries >= minQueries && skipped < 0.1 * elems) {
+                decided.store(2);
+            }
         }
-        decided = true;
-        if (static_cast<double>(st.hits) < minHit * static_cast<double>(st.acts)) {
-            disabledAt = st.acts;
-            report("off (low hit rate)");
+        if (decided.load() != 2) {
+            // move this query's claims into the read-only table that the next queries probe without locks
+            for (auto& sh : table) {
+                for (std::size_t i = 0; i < sh.hs.size(); i++) {
+                    if (sh.hs[i] != 0) {
+                        frozen.insert(sh.keys[i], sh.hs[i]);
+                    }
+                }
+                sh.reset();
+            }
+        }
+        if (decided.load() == 2 && !freed) {
             on.store(false);
+            report("off (low hit rate)");
             freeTables();
+            freed = true;
         }
     }
 
@@ -235,6 +404,8 @@ public:
 private:
     static constexpr std::size_t SHARD_BITS = 6;
     static constexpr std::size_t SHARDS = std::size_t(1) << SHARD_BITS;
+    static constexpr std::size_t TSHARD_BITS = 10;
+    static constexpr std::size_t TSHARDS = std::size_t(1) << TSHARD_BITS;
 
     struct Rec {
         uint64_t b;
@@ -266,10 +437,109 @@ private:
             return static_cast<std::size_t>(h);
         }
     };
-    struct TShard {
-        std::mutex m;
-        std::unordered_set<Key, KeyHash> keys;
+    /** One shard of the target table: open addressing, slot hash 0 = empty. */
+    struct alignas(64) TShard {
+        SpinLock lk;
+        std::vector<uint64_t> hs;
+        std::vector<Key> keys;
+        std::size_t n = 0;
+        bool insert(const Key& k, uint64_t h) {
+            if (2 * (n + 1) > hs.size()) {
+                grow();
+            }
+            const std::size_t mask = hs.size() - 1;
+            std::size_t i = static_cast<std::size_t>(h) & mask;
+            while (hs[i] != 0) {
+                if (hs[i] == h && keys[i] == k) {
+                    return false;
+                }
+                i = (i + 1) & mask;
+            }
+            hs[i] = h;
+            keys[i] = k;
+            n++;
+            return true;
+        }
+        void grow() {
+            std::vector<uint64_t> oh;
+            std::vector<Key> ok;
+            oh.swap(hs);
+            ok.swap(keys);
+            const std::size_t cap = oh.empty() ? 16 : 2 * oh.size();
+            hs.assign(cap, 0);
+            keys.resize(cap);
+            for (std::size_t j = 0; j < oh.size(); j++) {
+                if (oh[j] != 0) {
+                    std::size_t i = static_cast<std::size_t>(oh[j]) & (cap - 1);
+                    while (hs[i] != 0) {
+                        i = (i + 1) & (cap - 1);
+                    }
+                    hs[i] = oh[j];
+                    keys[i] = ok[j];
+                }
+            }
+        }
+        void reset() {
+            std::vector<uint64_t>().swap(hs);
+            std::vector<Key>().swap(keys);
+            n = 0;
+        }
     };
+
+    /** Claims of finished queries: open addressing, read without locks during a query. */
+    struct Frozen {
+        std::vector<uint64_t> hs;
+        std::vector<Key> keys;
+        std::size_t n = 0;
+        bool contains(const Key& k, uint64_t h) const {
+            if (hs.empty()) {
+                return false;
+            }
+            const std::size_t mask = hs.size() - 1;
+            std::size_t i = static_cast<std::size_t>(h) & mask;
+            while (hs[i] != 0) {
+                if (hs[i] == h && keys[i] == k) {
+                    return true;
+                }
+                i = (i + 1) & mask;
+            }
+            return false;
+        }
+        void insert(const Key& k, uint64_t h) {
+            if (2 * (n + 1) > hs.size()) {
+                grow();
+            }
+            const std::size_t mask = hs.size() - 1;
+            std::size_t i = static_cast<std::size_t>(h) & mask;
+            while (hs[i] != 0) {
+                i = (i + 1) & mask;
+            }
+            hs[i] = h;
+            keys[i] = k;
+            n++;
+        }
+        void grow() {
+            std::vector<uint64_t> oh;
+            std::vector<Key> ok;
+            oh.swap(hs);
+            ok.swap(keys);
+            const std::size_t cap = oh.empty() ? 1024 : 2 * oh.size();
+            hs.assign(cap, 0);
+            keys.resize(cap);
+            n = 0;
+            for (std::size_t j = 0; j < oh.size(); j++) {
+                if (oh[j] != 0) {
+                    insert(ok[j], oh[j]);
+                }
+            }
+        }
+        void reset() {
+            std::vector<uint64_t>().swap(hs);
+            std::vector<Key>().swap(keys);
+            n = 0;
+        }
+    };
+    Frozen frozen;
 
     void freeTables() {
         for (auto& sh : sets) {
@@ -278,8 +548,9 @@ private:
             std::vector<std::array<RamDomain, W>>().swap(sh.rows);
         }
         for (auto& sh : table) {
-            std::unordered_set<Key, KeyHash>().swap(sh.keys);
+            sh.reset();
         }
+        frozen.reset();
     }
 
     void clear() {
@@ -288,9 +559,15 @@ private:
             sh.lookups = sh.found = sh.collisions = 0;
         }
         st = LocalStats{};
+        prof = Prof{};
         queries = 0;
         disabledAt = 0;
-        decided = false;
+        decided.store(0);
+        gActs.store(0);
+        gHits.store(0);
+        gElems.store(0);
+        gSkipped.store(0);
+        freed = false;
     }
 
     void report(const char* when) {
@@ -305,8 +582,9 @@ private:
             nsets += sh.recs.size();
             nrows += sh.rows.size();
         }
+        nkeys = frozen.n;
         for (auto& sh : table) {
-            nkeys += sh.keys.size();
+            nkeys += sh.n;
         }
         const uint64_t elems = st.skippedElems + st.performedElems;
         std::fprintf(stderr,
@@ -320,19 +598,37 @@ private:
                 (unsigned long long)lookups, (unsigned long long)found, (unsigned long long)collisions,
                 (unsigned long long)nsets, (unsigned long long)nrows,
                 nrows * sizeof(std::array<RamDomain, W>) / 1e6, (unsigned long long)nkeys);
+#ifdef SOUFFLE_BATCH_SKIP_PROFILE
+        const auto& p = prof;
+        std::fprintf(stderr,
+                "  prof: skip_queries=%llu %.3fs plain_queries=%llu %.3fs prep=%.3fs claim=%.3fs claim_wait=%.3fs "
+                "intern=%.3fs (thread sums)\n  prof E-outer: regions=%llu region=%.3fs busy_mean=%.3fs imbalance=%.3fs\n"
+                "  prof P-outer: regions=%llu region=%.3fs busy_mean=%.3fs imbalance=%.3fs\n",
+                (unsigned long long)p.skipQueries, p.skipQueryNs / 1e9, (unsigned long long)p.plainQueries,
+                p.plainQueryNs / 1e9, p.prepNs / 1e9, p.claimNs / 1e9, p.claimWaitNs / 1e9, p.internNs / 1e9,
+                (unsigned long long)p.regions[0], p.regionNs[0] / 1e9, p.busyNs[0] / 1e9, p.imbalanceNs[0] / 1e9,
+                (unsigned long long)p.regions[1], p.regionNs[1] / 1e9, p.busyNs[1] / 1e9, p.imbalanceNs[1] / 1e9);
+#endif
     }
 
     Shard sets[SHARDS];
-    TShard table[SHARDS];
+    TShard table[TSHARDS];
     std::mutex statsLock;
     LocalStats st;
     std::string name;
     std::atomic<bool> on{true};
     bool exact = true;
-    bool decided = false;
+    std::atomic<int> decided{0};  // 0 undecided, 1 keep skipping, 2 off
+    std::atomic<uint64_t> gActs{0};
+    std::atomic<uint64_t> gHits{0};
+    std::atomic<uint64_t> gElems{0};
+    std::atomic<uint64_t> gSkipped{0};
+    bool freed = false;
+    bool noSkip = false;  // profiling build: do all table work but never skip
     bool printStats = false;
-    uint64_t minActs = 200000;
-    double minHit = 0.05;
+    uint64_t minActs = 20000;
+    uint64_t minQueries = 64;
+    double minHit = 0.50;
     uint64_t queries = 0;
     uint64_t disabledAt = 0;
 };
