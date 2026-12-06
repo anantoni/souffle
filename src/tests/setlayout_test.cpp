@@ -127,6 +127,7 @@ TEST(SetLayout, RoundsAgainstStdSet) {
 #ifdef _OPENMP
     omp_set_num_threads(8);
 #endif
+    std::size_t freedTotal = 0;
     for (auto policy : {Rel::Policy::Fixed, Rel::Policy::Sticky, Rel::Policy::Double})
     for (std::size_t parMin : {100000, 0})
     for (std::size_t age : {0, 1, 2, 5}) {
@@ -184,12 +185,15 @@ TEST(SetLayout, RoundsAgainstStdSet) {
                 break;
             }
         }
+        freedTotal += rel.getStats().setsFreed;
         rel.purge();
         EXPECT_EQ(rel.size(), 0u);
         EXPECT_TRUE(rel.empty());
         EXPECT_EQ(rel.check(), "");
         EXPECT_TRUE(rel.scan().empty());
     }
+    // dead frozen sets were freed somewhere
+    EXPECT_LT(0u, freedTotal);
 }
 
 TEST(SetLayout, ParallelReads) {

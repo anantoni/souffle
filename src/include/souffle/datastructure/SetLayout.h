@@ -280,6 +280,7 @@ struct Stats {
     std::size_t demotions = 0;   // old -> young ("promotions back")
     std::size_t internHits = 0;  // promotions that reused an existing set
     std::size_t setsCreated = 0;
+    std::size_t setsFreed = 0;
 };
 
 }  // namespace setlayout
@@ -780,7 +781,7 @@ public:
             numTuples += L.tuples;
             youngEntries += L.youngEntries;
             for (auto [s, sid] : L.demoted) {
-                sets[sid].refs--;
+                if (--sets[sid].refs == 0) deadEntries += sets[sid].size;
                 youngSlots.push_back(s);
                 stats.demotions++;
             }
@@ -831,13 +832,14 @@ public:
         revYoung.shrink_to_fit();
         numTuples = 0;
         youngEntries = 0;
+        deadEntries = 0;
     }
 
     // ------------------------------------------------------------------ statistics
 
     struct Snapshot {
         std::size_t tuples, keys, elems, youngKeys, oldKeys, youngEntries, liveSets, deadSets, liveSetEntries,
-                deadSetEntries, memoryBytes;
+                deadSetEntries, freedSets, memoryBytes;
     };
 
     Snapshot snapshot() const {
@@ -849,7 +851,9 @@ public:
         sn.oldKeys = keys.rows() - youngSlots.size();
         sn.youngEntries = youngEntries;
         for (const auto& st : sets) {
-            if (st.refs > 0) {
+            if (st.freed) {
+                sn.freedSets++;
+            } else if (st.refs > 0) {
                 sn.liveSets++;
                 sn.liveSetEntries += st.size;
             } else {
@@ -893,9 +897,9 @@ public:
         std::fprintf(stderr,
                 "setlayout %s round %zu tuples %zu keys %zu elems %zu young_keys %zu old_keys %zu "
                 "young_entries %zu live_sets %zu live_set_entries %zu dead_sets %zu dead_set_entries %zu "
-                "promoted %zu demoted %zu intern_hits %zu promoted_total %zu demoted_total %zu bytes %zu\n",
+                "freed_sets %zu arena %zu promoted %zu demoted %zu intern_hits %zu promoted_total %zu demoted_total %zu bytes %zu\n",
                 name.c_str(), round, sn.tuples, sn.keys, sn.elems, sn.youngKeys, sn.oldKeys, sn.youngEntries,
-                sn.liveSets, sn.liveSetEntries, sn.deadSets, sn.deadSetEntries,
+                sn.liveSets, sn.liveSetEntries, sn.deadSets, sn.deadSetEntries, sn.freedSets, arena.size(),
                 stats.promotions - lastLogged.promotions, stats.demotions - lastLogged.demotions,
                 stats.internHits - lastLogged.internHits, stats.promotions, stats.demotions, sn.memoryBytes);
         lastLogged = stats;
@@ -928,8 +932,20 @@ public:
         if (tuples != numTuples) return "tuple count mismatch";
         if (ye != youngEntries) return "young entry count mismatch";
         if (ys != youngSlots.size()) return "young slot list mismatch";
+        std::size_t dead = 0;
         for (std::size_t i = 0; i < sets.size(); i++) {
             if (refs[i] != sets[i].refs) return "set refcount mismatch";
+            if (sets[i].freed && (sets[i].refs != 0 || sets[i].size != 0)) return "freed set in use";
+            if (!sets[i].freed && sets[i].refs == 0) dead += sets[i].size;
+            if (!sets[i].freed && sets[i].off + sets[i].size > arena.size()) return "set outside arena";
+        }
+        if (dead != deadEntries) return "dead entry count mismatch";
+        if (needReverse) {
+            for (const auto& v : revOld) {
+                for (uint32_t sid : v) {
+                    if (sets[sid].freed) return "freed set in reverse index";
+                }
+            }
         }
         if (needReverse) {
             // every (slot, e) pair appears exactly once through holders()
@@ -990,6 +1006,7 @@ private:
         uint32_t size = 0;
         uint64_t fp = 0;
         std::size_t refs = 0;
+        bool freed = false;          // dead and removed from the arena, the intern table and revOld
         std::vector<uint32_t> keys;  // slots that held this set (lazy: valid iff keyState[slot] == id)
     };
 
@@ -1188,7 +1205,7 @@ private:
         setSpan(sid, b, e);
         young[s].assign(b, e);
         youngFp[s] = st.fp;
-        st.refs--;
+        if (--st.refs == 0) deadEntries += st.size;
         keyState[s] = YOUNG;
         if (demotes[s] < 255) demotes[s]++;
         youngSlots.push_back(s);
@@ -1228,6 +1245,58 @@ private:
                 }
             });
         }
+        if (deadEntries > 0 && deadEntries * 4 >= arena.size()) freeDeadSets();
+    }
+
+    /**
+     * Free the frozen sets no key holds any more (when they are a quarter of the arena or more):
+     * compact the arena, rebuild the intern table, and drop them from the reverse index. Also
+     * drops stale entries from the key lists of the live sets.
+     */
+    void freeDeadSets() {
+        std::vector<uint32_t> newArena;
+        newArena.reserve(arena.size() - deadEntries);
+        std::vector<uint32_t> touched;  // elements of freed sets
+        intern.clear();
+        for (uint32_t sid = 0; sid < sets.size(); sid++) {
+            FrozenSet& st = sets[sid];
+            if (st.freed) continue;
+            const uint32_t* b = arena.data() + st.off;
+            if (st.refs == 0) {
+                if (needReverse) touched.insert(touched.end(), b, b + st.size);
+                st.freed = true;
+                st.size = 0;
+                st.off = 0;
+                std::vector<uint32_t>().swap(st.keys);
+                stats.setsFreed++;
+                continue;
+            }
+            const std::size_t off = newArena.size();
+            newArena.insert(newArena.end(), b, b + st.size);
+            st.off = off;
+            intern.insert(setlayout::mix64(st.fp), sid, [&](uint32_t id) { return setlayout::mix64(sets[id].fp); });
+            if (needReverse) {
+                auto& ks = st.keys;
+                ks.erase(std::remove_if(ks.begin(), ks.end(), [&](uint32_t k) { return keyState[k] != sid; }),
+                        ks.end());
+                ks.shrink_to_fit();
+            }
+        }
+        arena.swap(newArena);
+        deadEntries = 0;
+        if (needReverse) {
+            std::sort(touched.begin(), touched.end());
+            touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
+            const std::size_t T = mergeThreads(touched.size());
+            runParallel(T, [&](std::size_t t) {
+                for (std::size_t i = t; i < touched.size(); i += T) {
+                    auto& v = revOld[touched[i]];
+                    v.erase(std::remove_if(v.begin(), v.end(), [&](uint32_t sid) { return sets[sid].freed; }),
+                            v.end());
+                    v.shrink_to_fit();
+                }
+            });
+        }
     }
 
     /** Merges without change before key slot s is frozen. */
@@ -1262,6 +1331,7 @@ private:
             stats.setsCreated++;
         } else {
             stats.internHits++;
+            if (sets[sid].refs == 0) deadEntries -= sets[sid].size;  // a dead set comes back
         }
         FrozenSet& st = sets[sid];
         st.refs++;
@@ -1302,6 +1372,7 @@ private:
     std::vector<std::vector<uint32_t>> revYoung;  // element -> young keys containing it
 
     std::size_t numTuples = 0;
+    std::size_t deadEntries = 0;  // arena entries of dead, not yet freed sets
     std::size_t youngEntries = 0;
     std::size_t round = 0;
     std::size_t age = 2;
