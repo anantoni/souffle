@@ -151,6 +151,7 @@ set(SOUFFLE_SOURCES
     ram/analysis/Complexity.cpp
     ram/analysis/Index.cpp
     ram/analysis/Level.cpp
+    ram/utility/BatchSkip.cpp
     ram/analysis/Relation.cpp
     ram/transform/IfExistsConversion.cpp
     ram/transform/CollapseFilters.cpp

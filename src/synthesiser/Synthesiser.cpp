@@ -92,6 +92,7 @@
 #include "ram/UserDefinedAggregator.h"
 #include "ram/UserDefinedOperator.h"
 #include "ram/analysis/Index.h"
+#include "ram/utility/BatchSkip.h"
 #include "ram/utility/Utils.h"
 #include "ram/utility/Visitor.h"
 #include "souffle/BinaryConstraintOps.h"
@@ -110,6 +111,8 @@
 #include <algorithm>
 #include <cassert>
 #include <cctype>
+#include <cstdlib>
+#include <iostream>
 #include <functional>
 #include <iomanip>
 #include <iterator>
@@ -448,6 +451,359 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             return std::make_pair(synthesiser.getRelationName(dst), synthesiser.getRelationName(src));
         }
 
+        // -- batch skip (souffle/datastructure/BatchSkip.h, docs/batch-skip.md) --
+
+        struct BatchSkipPlan {
+            std::string field;
+            ram::batchskip::Match m;
+            std::size_t routeArity = 0;
+        };
+        std::map<const Query*, BatchSkipPlan> batchSkipPlans;
+        std::size_t batchSkipCounter = 0;
+
+        static std::string joinCols(const std::vector<std::size_t>& v) {
+            std::stringstream ss;
+            ss << "(";
+            for (std::size_t i = 0; i < v.size(); i++) {
+                ss << (i ? "," : "") << v[i];
+            }
+            ss << ")";
+            return ss.str();
+        }
+
+        static std::string firstLine(const std::string& msg) {
+            auto nl = msg.find('\n');
+            return nl == std::string::npos ? msg : msg.substr(0, nl);
+        }
+
+        /** first line of a rule message and its source location (the last line) */
+        static std::string ruleLabel(const std::string& msg) {
+            auto last = msg.rfind('\n');
+            return firstLine(msg) + (last == std::string::npos ? std::string() : " " + msg.substr(last + 1));
+        }
+
+        static std::string baseRelName(const std::string& name) {
+            for (const std::string p : {"@delta_", "@new_"}) {
+                if (name.rfind(p, 0) == 0) {
+                    return name.substr(p.size());
+                }
+            }
+            return name;
+        }
+
+        bool batchSkipRelationOk(const std::string& name) const {
+            const auto* rel = synthesiser.lookup(name);
+            return rel->getAuxiliaryArity() == 0 && rel->getArity() > 0 &&
+                   rel->getRepresentation() != RelationRepresentation::BTREE_DELETE &&
+                   rel->getRepresentation() != RelationRepresentation::INFO;
+        }
+
+        /**
+         * Find the queries of a loop that qualify for batch skip. Versions of one rule (same debug
+         * message) share one state object, so they must agree on the payload and edge atoms; the
+         * key is the union of the key columns of the versions.
+         * Returns (field name, rule message) of each state object.
+         */
+        std::vector<std::pair<std::string, std::string>> planBatchSkip(const Loop& loop) {
+            std::vector<std::pair<std::string, std::string>> fields;
+            if (!bulkFeatureOn("batch-skip")) {
+                return fields;
+            }
+            const bool rep = std::getenv("SOUFFLE_BATCH_SKIP_REPORT") != nullptr;
+            auto arityOf = [&](const std::string& name) { return synthesiser.lookup(name)->getArity(); };
+            std::map<std::string, std::vector<std::pair<const Query*, ram::batchskip::Match>>> byRule;
+            std::vector<std::string> order;
+            visit(loop.getBody(), [&](const DebugInfo& dbg) {
+                const auto* q = as<Query>(dbg.getStatement());
+                if (q == nullptr) {
+                    return;
+                }
+                std::string why;
+                auto m = ram::batchskip::analyse(*q, arityOf, why);
+                if (m && !(batchSkipRelationOk(m->payloadRel) && batchSkipRelationOk(m->edgeRel) &&
+                                 batchSkipRelationOk(m->headRel))) {
+                    m.reset();
+                    why = "relation representation not supported";
+                }
+                if (rep) {
+                    std::cerr << "batch-skip: " << ruleLabel(dbg.getMessage()) << "\n  ";
+                    if (m) {
+                        std::cerr << "version ok: outer " << (m->outerIsPayload ? "P" : "E") << " P=" << m->payloadRel
+                                  << joinCols(m->payloadRoute) << " payload" << joinCols(m->payloadCols)
+                                  << " E=" << m->edgeRel << joinCols(m->edgeRoute) << " key"
+                                  << joinCols(m->keyCols) << "\n";
+                    } else {
+                        std::cerr << "version refused: " << why << "\n";
+                    }
+                }
+                if (m) {
+                    if (!contains(byRule, dbg.getMessage())) {
+                        order.push_back(dbg.getMessage());
+                    }
+                    byRule[dbg.getMessage()].emplace_back(q, std::move(*m));
+                }
+            });
+            for (const auto& msg : order) {
+                auto& versions = byRule[msg];
+                // signature of the (P, E) choice; keep the most common one
+                auto sig = [&](const ram::batchskip::Match& m) {
+                    std::vector<std::pair<std::size_t, std::size_t>> pairs;
+                    for (std::size_t i = 0; i < m.payloadRoute.size(); i++) {
+                        pairs.emplace_back(m.payloadRoute[i], m.edgeRoute[i]);
+                    }
+                    std::sort(pairs.begin(), pairs.end());
+                    std::stringstream ss;
+                    ss << baseRelName(m.payloadRel) << "|" << baseRelName(m.edgeRel) << "|"
+                       << joinCols(m.payloadCols);
+                    for (auto [a, b] : pairs) {
+                        ss << a << "=" << b << ";";
+                    }
+                    return ss.str();
+                };
+                std::map<std::string, std::size_t> count;
+                for (const auto& v : versions) {
+                    count[sig(v.second)]++;
+                }
+                std::string best;
+                std::size_t bestN = 0;
+                for (const auto& v : versions) {
+                    const auto c = count[sig(v.second)];
+                    if (c > bestN) {
+                        bestN = c;
+                        best = sig(v.second);
+                    }
+                }
+                std::set<std::size_t> keys;
+                for (const auto& v : versions) {
+                    if (sig(v.second) == best) {
+                        keys.insert(v.second.keyCols.begin(), v.second.keyCols.end());
+                    }
+                }
+                const std::string field = "bs_rule_" + std::to_string(batchSkipCounter++);
+                std::size_t W = 0;
+                for (auto& v : versions) {
+                    if (sig(v.second) != best) {
+                        continue;
+                    }
+                    BatchSkipPlan plan;
+                    plan.field = field;
+                    plan.m = v.second;
+                    plan.m.keyCols.assign(keys.begin(), keys.end());
+                    plan.routeArity = plan.m.payloadRoute.size();
+                    W = plan.m.payloadCols.size();
+                    batchSkipPlans[v.first] = std::move(plan);
+                }
+                synthesiser.currentClass->addInclude("\"souffle/datastructure/BatchSkip.h\"");
+                synthesiser.currentClass->addField("souffle::batchskip::Rule<" + std::to_string(keys.size()) + "," +
+                                                           std::to_string(W) + ">",
+                        field, Visibility::Private);
+                fields.emplace_back(field, msg);
+                if (rep) {
+                    std::cerr << "batch-skip: rule " << field << " " << ruleLabel(msg) << ": " << bestN
+                              << " version(s), key" << joinCols(std::vector<std::size_t>(keys.begin(), keys.end()))
+                              << "\n";
+                }
+            }
+            return fields;
+        }
+
+        std::string rangeExpr(const IndexOperation& iscan) {
+            const auto* rel = synthesiser.lookup(iscan.getRelation());
+            std::stringstream ss;
+            auto bounds = getPaddedRangeBounds(*rel, iscan.getRangePattern().first, iscan.getRangePattern().second);
+            ss << synthesiser.getRelationName(rel) << "->lowerUpperRange_" << isa->getSearchSignature(&iscan) << "("
+               << bounds.first.str() << "," << bounds.second.str() << ",READ_OP_CONTEXT("
+               << synthesiser.getOpContextName(*rel) << "))";
+            return ss.str();
+        }
+
+        void emitConjunction(const std::vector<const Condition*>& conds, std::ostream& out) {
+            for (std::size_t i = 0; i < conds.size(); i++) {
+                out << (i ? " && " : "") << "(";
+                dispatch(*conds[i], out);
+                out << ")";
+            }
+        }
+
+        std::string tupleOf(const std::string& env, const std::vector<std::size_t>& cols) {
+            std::stringstream ss;
+            ss << "{{";
+            for (std::size_t i = 0; i < cols.size(); i++) {
+                ss << (i ? "," : "") << env << "[" << cols[i] << "]";
+            }
+            ss << "}}";
+            return ss.str();
+        }
+
+        /** The skipping form of a query; the caller emits the plain form as the fallback. */
+        void emitBatchSkipQuery(const Query& query, const BatchSkipPlan& plan, std::ostream& out) {
+            const auto& m = plan.m;
+            const std::string& F = plan.field;
+            const std::size_t K = m.keyCols.size();
+            const std::size_t W = m.payloadCols.size();
+            const std::string outerName = synthesiser.getRelationName(synthesiser.lookup(
+                    as<RelationOperation>(m.outer)->getRelation()));
+
+            const Operation* next = &query.getOperation();
+            std::vector<const Condition*> topConds;
+            if (const auto* filter = as<Filter>(query.getOperation())) {
+                next = &filter->getOperation();
+                topConds.push_back(&filter->getCondition());
+            }
+            (void)next;
+
+            std::stringstream preambleSS;
+            for (const ram::Relation* rel : synthesiser.getReferencedRelations(query.getOperation())) {
+                preambleSS << "CREATE_OP_CONTEXT(" << synthesiser.getOpContextName(*rel) << ","
+                           << synthesiser.getRelationName(*rel) << "->createContext());\n";
+            }
+
+            out << "[&](){\n";
+            if (!topConds.empty()) {
+                out << "{\n" << preambleSS.str() << "if(!(";
+                dispatch(*topConds[0], out);
+                out << ")) return;\n}\n";
+            }
+
+            const std::string keyT = "std::array<RamDomain," + std::to_string(K) + ">";
+            if (!m.outerIsPayload) {
+                // t0 = edge (delta), t1 = payload (index range per route)
+                const std::size_t R = plan.routeArity;
+                out << "auto part = " << outerName << "->partition();\n";
+                out << "PARALLEL_START_IF(souffle::parallelWorthIt(part))\n";
+                out << preambleSS.str();
+                out << "souffle::batchskip::Local<" << W << "," << R << "> bsl;\n";
+                out << R"cpp(
+                   #if defined _OPENMP && _OPENMP < 200805
+                           auto count = std::distance(part.begin(), part.end());
+                           auto base = part.begin();
+                           pfor_nowait(int index  = 0; index < count; index++) {
+                               auto it = base + index;
+                   #else
+                           pfor_nowait(auto it = part.begin(); it < part.end(); it++) {
+                   #endif
+                   )cpp";
+                out << "try{\n";
+                out << "for(const auto& env0 : *it) {\n";
+                if (!m.betweenGates.empty()) {
+                    out << "if(!(";
+                    emitConjunction(m.betweenGates, out);
+                    out << ")) continue;\n";
+                }
+                if (!m.innerGates.empty()) {
+                    out << "{\nTuple<RamDomain," << m.payloadArity << "> env1{};\n";
+                    for (std::size_t i = 0; i < m.payloadRoute.size(); i++) {
+                        out << "env1[" << m.payloadRoute[i] << "] = env0[" << m.edgeRoute[i] << "];\n";
+                    }
+                    out << "if(!(";
+                    emitConjunction(m.innerGates, out);
+                    out << ")) continue;\n}\n";
+                }
+                out << "const std::array<RamDomain," << R << "> bsRoute" << tupleOf("env0", m.edgeRoute) << ";\n";
+                out << "souffle::batchskip::SetRef bsRef;\nstd::size_t bsN;\n";
+                out << "auto bsC = bsl.cache.find(bsRoute);\n";
+                out << "if (bsC != bsl.cache.end()) { bsRef = bsC->second.ref; bsN = bsC->second.n; "
+                       "bsl.st.cacheHits++; }\n";
+                out << "else {\n";
+                out << "auto range = " << rangeExpr(*m.inner) << ";\n";
+                out << "bsl.rows.clear();\n";
+                out << "for(const auto& env1 : range) { bsl.rows.push_back(std::array<RamDomain," << W << ">"
+                    << tupleOf("env1", m.payloadCols) << "); }\n";
+                out << "bsN = bsl.rows.size();\n";
+                out << "if (bsN > 0) { bsRef = " << F << ".intern(bsl.rows); }\n";
+                out << "bsl.cache.emplace(bsRoute, souffle::batchskip::Local<" << W << "," << R << ">::Cached{bsRef, bsN});\n";
+                out << "}\n";
+                out << "if (bsN == 0) continue;\n";
+                out << "if (!" << F << ".claim(bsl, " << keyT << tupleOf("env0", m.keyCols)
+                    << ", bsRef, bsN)) continue;\n";
+                out << "auto range = " << rangeExpr(*m.inner) << ";\n";
+                out << "for(const auto& env1 : range) {\n";
+                dispatch(m.inner->getOperation(), out);
+                out << "}\n";
+                out << "}\n";
+                out << "} catch(std::exception &e) { signalHandler->error(e.what());}\n";
+                out << "}\n";
+                out << F << ".merge(bsl);\n";
+                out << "PARALLEL_END\n";
+            } else {
+                // t0 = payload (delta), grouped by route; t1 = edge (index range per route)
+                const std::size_t AP = m.payloadArity;
+                out << "std::vector<Tuple<RamDomain," << AP << ">> bsRows;\n";
+                out << "bsRows.reserve(" << outerName << "->size());\n";
+                out << "for(const auto& t : *" << outerName << ") { bsRows.push_back(Tuple<RamDomain," << AP
+                    << ">" << tupleOf("t", [&] {
+                           std::vector<std::size_t> all;
+                           for (std::size_t c = 0; c < AP; c++) {
+                               all.push_back(c);
+                           }
+                           return all;
+                       }()) << "); }\n";
+                out << "std::sort(bsRows.begin(), bsRows.end(), [](const Tuple<RamDomain," << AP
+                    << ">& a, const Tuple<RamDomain," << AP << ">& b) {\n";
+                for (auto c : m.payloadRoute) {
+                    out << "if (a[" << c << "] != b[" << c << "]) return a[" << c << "] < b[" << c << "];\n";
+                }
+                for (auto c : m.payloadCols) {
+                    out << "if (a[" << c << "] != b[" << c << "]) return a[" << c << "] < b[" << c << "];\n";
+                }
+                out << "return false; });\n";
+                out << "std::vector<std::size_t> bsStart;\n";
+                out << "for (std::size_t i = 0; i < bsRows.size(); i++) {\n";
+                out << "if (i == 0";
+                for (auto c : m.payloadRoute) {
+                    out << " || bsRows[i][" << c << "] != bsRows[i-1][" << c << "]";
+                }
+                out << ") bsStart.push_back(i);\n}\n";
+                out << "const std::size_t bsGroups = bsStart.size();\n";
+                out << "bsStart.push_back(bsRows.size());\n";
+                out << "PARALLEL_START_IF(bsGroups > 1)\n";
+                out << preambleSS.str();
+                out << "souffle::batchskip::Local<" << W << ",1> bsl;\n";
+                out << "pfor_nowait(std::size_t bsg = 0; bsg < bsGroups; bsg++) {\n";
+                out << "try{\n";
+                out << "const std::size_t bsB = bsStart[bsg], bsE = bsStart[bsg+1], bsN = bsE - bsB;\n";
+                out << "const auto& env0 = bsRows[bsB];\n";
+                if (!m.betweenGates.empty()) {
+                    out << "if(!(";
+                    emitConjunction(m.betweenGates, out);
+                    out << ")) continue;\n";
+                }
+                out << "bool bsHave = false;\nsouffle::batchskip::SetRef bsRef;\n";
+                out << "auto range = " << rangeExpr(*m.inner) << ";\n";
+                out << "for(const auto& env1 : range) {\n";
+                if (!m.innerGates.empty()) {
+                    out << "if(!(";
+                    emitConjunction(m.innerGates, out);
+                    out << ")) continue;\n";
+                }
+                out << "if (!bsHave) {\nbsl.rows.clear();\n";
+                out << "for (std::size_t bsi = bsB; bsi < bsE; bsi++) { bsl.rows.push_back(std::array<RamDomain,"
+                    << W << ">" << tupleOf("bsRows[bsi]", m.payloadCols) << "); }\n";
+                out << "bsRef = " << F << ".intern(bsl.rows);\nbsHave = true;\n}\n";
+                out << "if (!" << F << ".claim(bsl, " << keyT << tupleOf("env1", m.keyCols)
+                    << ", bsRef, bsN)) continue;\n";
+                out << "for (std::size_t bsi = bsB; bsi < bsE; bsi++) {\n";
+                out << "const auto& env0 = bsRows[bsi];\n";
+                if (!m.betweenElement.empty()) {
+                    out << "if(";
+                    emitConjunction(m.betweenElement, out);
+                    out << ") {\n";
+                }
+                dispatch(m.inner->getOperation(), out);
+                if (!m.betweenElement.empty()) {
+                    out << "}\n";
+                }
+                out << "}\n";  // element loop
+                out << "}\n";  // edge loop
+                out << "} catch(std::exception &e) { signalHandler->error(e.what());}\n";
+                out << "}\n";  // pfor
+                out << F << ".merge(bsl);\n";
+                out << "PARALLEL_END\n";
+            }
+            out << F << ".endQuery();\n";
+            out << "}\n();\n";
+        }
+
     public:
         CodeEmitter(Synthesiser& syn) : synthesiser(syn), glb(synthesiser.glb) {
             rec = [&](auto& out, const auto* value) {
@@ -623,6 +979,22 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 return;
             }
 
+            // batch skip: skipping form while the rule's state is active, plain form otherwise
+            if (auto bs = batchSkipPlans.find(&query); bs != batchSkipPlans.end()) {
+                out << "if (" << bs->second.field << ".active()) {\n";
+                emitBatchSkipQuery(query, bs->second, out);
+                out << "} else {\n";
+                emitPlainQuery(query, out);
+                out << "}\n";
+                PRINT_END_COMMENT(out);
+                return;
+            }
+            emitPlainQuery(query, out);
+            PRINT_END_COMMENT(out);
+        }
+
+        void emitPlainQuery(const Query& query, std::ostream& out) {
+
             // split terms of conditions of outer filter operation
             // into terms that require a context and terms that
             // do not require a context
@@ -707,8 +1079,6 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             if (freeOfCtx.size() > 0) {
                 out << "}\n";
             }
-
-            PRINT_END_COMMENT(out);
         }
 
         void visit_(type_identity<Clear>, const Clear& clear, std::ostream& out) override {
@@ -790,12 +1160,19 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     out << "souffle::bulk::InsertBuffer<Tuple<RamDomain," << arity << ">> " << buf << ";\n";
                 }
             }
+            const auto skipRules = planBatchSkip(loop);
+            for (const auto& [field, msg] : skipRules) {
+                out << field << ".begin(" << raw_str(ruleLabel(msg)) << ");\n";
+            }
             out << "iter = 0;\n";
             out << "for(;;) {\n";
             dispatch(loop.getBody(), out);
             out << "iter++;\n";
             out << "}\n";
             out << "iter = 0;\n";
+            for (const auto& [field, msg] : skipRules) {
+                out << field << ".finish();\n";
+            }
             if (!buffers.empty()) {
                 out << "}\n";
             }

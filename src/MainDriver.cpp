@@ -676,6 +676,9 @@ std::vector<MainOption> getMainOptions() {
       {"no-insert-buffers", nextOptChar++, "", "", false,
           "Compiled programs: rules insert new tuples directly into the shared B-trees instead of "
           "per-thread buffers."},
+      {"no-batch-skip", nextOptChar++, "", "", false,
+          "Compiled programs: never skip a push of a payload set into a target that already received "
+          "the same set (see docs/batch-skip.md)."},
       {"adaptive-join", nextOptChar++, "", "", false,
           "Compile two join orders for semi-naive rule versions and pick one per iteration by relation sizes."},
       {"RamSIPS", nextOptChar++, "NAME", "", false,
