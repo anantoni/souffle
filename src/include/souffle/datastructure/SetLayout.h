@@ -297,6 +297,13 @@ public:
     static constexpr uint32_t NONE = IdTable::NONE;
     static constexpr uint32_t YOUNG = 0xFFFFFFFEu;  // keyState of a young key
 
+    /**
+     * When a young key is frozen. Fixed: after `age` merges without change. Sticky: like Fixed,
+     * but a key that was demoted once stays young. Double: the age doubles with every demotion
+     * of the key.
+     */
+    enum class Policy { Fixed, Sticky, Double };
+
     /** One search the relation must answer: the columns bound by equality. */
     enum class Route { Scan, Key, PayloadExact, PayloadProj, KeyProj };
 
@@ -316,6 +323,10 @@ public:
         if (const char* a = std::getenv("SOUFFLE_SETLAYOUT_AGE")) age = std::strtoul(a, nullptr, 10);
         if (const char* g = std::getenv("SOUFFLE_SETLAYOUT_GC")) gcOn = std::string(g) != "off";
         if (const char* m = std::getenv("SOUFFLE_SETLAYOUT_PAR_MIN")) parMin = std::strtoul(m, nullptr, 10);
+        if (const char* p = std::getenv("SOUFFLE_SETLAYOUT_POLICY")) {
+            std::string ps(p);
+            policy = ps == "sticky" ? Policy::Sticky : ps == "double" ? Policy::Double : Policy::Fixed;
+        }
         if (const char* l = std::getenv("SOUFFLE_SETLAYOUT_LOG")) {
             logOn = std::string(l) == "all" || std::string(l).find(this->name) != std::string::npos ||
                     std::string(l) == "1";
@@ -805,6 +816,8 @@ public:
         youngFp.shrink_to_fit();
         lastChange.clear();
         lastChange.shrink_to_fit();
+        demotes.clear();
+        demotes.shrink_to_fit();
         youngSlots.clear();
         youngSlots.shrink_to_fit();
         sets.clear();
@@ -949,6 +962,10 @@ public:
         age = a;
     }
 
+    void setPolicy(Policy p) {
+        policy = p;
+    }
+
     /** Smallest merge that runs in parallel (default 4096, env SOUFFLE_SETLAYOUT_PAR_MIN). */
     void setParMin(std::size_t n) {
         parMin = n;
@@ -1056,6 +1073,7 @@ private:
             young.emplace_back();
             youngFp.push_back(0);
             lastChange.push_back(static_cast<uint32_t>(round));
+            demotes.push_back(0);
             youngSlots.push_back(s);
         }
         return s;
@@ -1152,6 +1170,7 @@ private:
         young[s].assign(b, e);
         youngFp[s] = sets[sid].fp;
         keyState[s] = YOUNG;
+        if (demotes[s] < 255) demotes[s]++;
         L.youngEntries += static_cast<std::size_t>(e - b);
         L.demoted.emplace_back(s, sid);
         if (needReverse) {
@@ -1171,6 +1190,7 @@ private:
         youngFp[s] = st.fp;
         st.refs--;
         keyState[s] = YOUNG;
+        if (demotes[s] < 255) demotes[s]++;
         youngSlots.push_back(s);
         youngEntries += st.size;
         if (needReverse) {
@@ -1185,7 +1205,7 @@ private:
         std::size_t promoted = 0;
         for (uint32_t s : youngSlots) {
             // merges since the last change of s (round was already advanced)
-            if (round - 1 - lastChange[s] < age) {
+            if (round - 1 - lastChange[s] < requiredAge(s)) {
                 stillYoung.push_back(s);
                 continue;
             }
@@ -1207,6 +1227,15 @@ private:
                     if (v.empty()) std::vector<uint32_t>().swap(v);
                 }
             });
+        }
+    }
+
+    /** Merges without change before key slot s is frozen. */
+    std::size_t requiredAge(uint32_t s) const {
+        switch (policy) {
+            case Policy::Sticky: return demotes[s] > 0 ? std::size_t(-1) : age;
+            case Policy::Double: return age << std::min<std::size_t>(demotes[s], 20);
+            default: return age;
         }
     }
 
@@ -1277,6 +1306,8 @@ private:
     std::size_t round = 0;
     std::size_t age = 2;
     std::size_t parMin = 4096;
+    Policy policy = Policy::Fixed;
+    std::vector<uint8_t> demotes;  // per key slot: demotions so far (saturating)
     bool gcOn = true;
     bool logOn = false;
     setlayout::Stats stats;

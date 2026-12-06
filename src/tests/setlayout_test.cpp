@@ -127,11 +127,13 @@ TEST(SetLayout, RoundsAgainstStdSet) {
 #ifdef _OPENMP
     omp_set_num_threads(8);
 #endif
+    for (auto policy : {Rel::Policy::Fixed, Rel::Policy::Sticky, Rel::Policy::Double})
     for (std::size_t parMin : {100000, 0})
     for (std::size_t age : {0, 1, 2, 5}) {
         std::mt19937 rng(static_cast<unsigned>(age + 7));
         Rel rel("test", {2, 3}, allMasks());
         rel.setAge(age);
+        rel.setPolicy(policy);
         rel.setParMin(parMin);  // 0: every merge runs in parallel
         std::set<t_tuple> expected;
         // a non-recursive start: single inserts
@@ -160,7 +162,7 @@ TEST(SetLayout, RoundsAgainstStdSet) {
             EXPECT_EQ(verify(rel, expected, rng), "");
         }
         auto sn = rel.snapshot();
-        if (age <= 2) {
+        if (age <= 2 && policy == Rel::Policy::Fixed) {
             // keys froze, and identical sets were shared
             EXPECT_LT(0u, sn.oldKeys);
             EXPECT_LT(sn.liveSets, sn.oldKeys);
