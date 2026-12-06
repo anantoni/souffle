@@ -139,21 +139,36 @@ hash-only mode.
   groups and count each group's edges; cut the groups into work items of about
   equal weight (rows x edges, a heavy group is split by edge ranges); run the
   work items.
-- Adaptive switch: once a rule has done `SOUFFLE_BATCH_SKIP_MIN_ACTS`
-  activations (default 20000), it stops skipping when it has skipped less than
-  `SOUFFLE_BATCH_SKIP_MIN_HIT` of its matches (default 0.5). Before that, a rule
-  that has run `SOUFFLE_BATCH_SKIP_MIN_QUERIES` skipping queries (default 64)
-  stops when it has skipped less than 10% (small rules that run every
-  iteration otherwise pay the fixed cost of each skipping query). The check
-  also runs inside a query (each thread publishes every 4096 activations), so a
-  rule that never hits stops during its first large query. A rule that stops
-  frees its tables and runs the plain code.
+- Adaptive policy (`Rule::endQuery`, once per query of the rule):
+  - Verdicts need `SOUFFLE_BATCH_SKIP_MIN_ACTS` activations (default 20000).
+  - Never-fires exit: a rule that skips under `SOUFFLE_BATCH_SKIP_EXIT_HIT` of
+    its matches (default 10%) stops for good and frees its tables. Checked
+    after each query and inside queries (each thread reports every 4096
+    activations); also after `SOUFFLE_BATCH_SKIP_MIN_QUERIES` queries (32)
+    once it has a tenth of the activation minimum.
+  - While skipping, the rule is judged on its recent share of skipped matches
+    (sums decayed by `SOUFFLE_BATCH_SKIP_DECAY` per query, default 0.9, so
+    large queries weigh most). After `SOUFFLE_BATCH_SKIP_PROBE` skipping
+    queries (8), a recent share under `SOUFFLE_BATCH_SKIP_MIN_HIT` (0.5) turns
+    it off.
+  - While off, it runs the plain code and tries again after
+    `SOUFFLE_BATCH_SKIP_REPROBE` queries (32); each failed try doubles the
+    wait (up to 1024). Tables are kept while off, so a try still finds the
+    claims of earlier skipping periods.
+  - Before a verdict, a payload-delta query with more than
+    `SOUFFLE_BATCH_SKIP_FIRST_MAX_ROWS` outer tuples (100000) runs plain. Such
+    a query groups its whole delta before the first claim, so a rule that never
+    skips would pay that before the in-query check can stop it. Edge-delta
+    queries keep the plain loop order and may always skip.
 
-Why the default threshold is high: measured at 16 threads on sunflow, a rule
-that skips 25 to 50% of its matches is still slower than the plain code. The
-saved matches are cheap (mostly a failed head check), while each activation
-costs a claim and each P-delta query costs the grouping and its barriers. Only
-the top rule (74% skipped) pays for itself.
+Why a recent share: hit rates rise during a run as the tables fill. On the
+heavy analyses the top rules skip 35-50% of their matches in the first 20000
+activations but 78-87% over the run, and they save up to 40% of the run time.
+Judging the first activations once switched them off; the recent share lets
+them come back. At 16 threads a rule that skips under about half of its
+matches is still slower than the plain code (the saved matches are cheap,
+while every activation costs a claim and every payload-delta query costs the
+grouping), hence the 0.5 threshold.
 
 ## Profiling build
 
@@ -170,7 +185,7 @@ claim time, lock wait and intern time.
 | `--no-batch-skip` (souffle, when compiling) | no batch-skip code |
 | `SOUFFLE_BATCH_SKIP=off` (run time) | plain code for every rule |
 | `SOUFFLE_BATCH_SKIP_EXACT=0` (run time) | hash-only set ids |
-| `SOUFFLE_BATCH_SKIP_MIN_HIT=f`, `_MIN_ACTS=n`, `_MIN_QUERIES=n` (run time) | adaptive switch |
+| `SOUFFLE_BATCH_SKIP_MIN_HIT`, `_DECAY`, `_PROBE`, `_REPROBE`, `_MIN_ACTS`, `_MIN_QUERIES`, `_EXIT_HIT`, `_FIRST_MAX_ROWS` (run time) | adaptive policy, see above |
 | `SOUFFLE_BATCH_SKIP_STATS=1` (run time) | per-rule counters on stderr |
 | `SOUFFLE_BATCH_SKIP_REPORT=1` (souffle, when compiling) | which rule versions qualify, and why not |
 

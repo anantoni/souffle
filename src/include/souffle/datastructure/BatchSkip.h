@@ -20,13 +20,18 @@
  * holds the (key, set id) pairs of activations that ran. An activation whose
  * pair is already there is skipped.
  *
- * Run-time switches (environment):
- *   SOUFFLE_BATCH_SKIP=off          never skip
- *   SOUFFLE_BATCH_SKIP_EXACT=0      ids from the 128-bit hash only (no stored rows, no compare)
- *   SOUFFLE_BATCH_SKIP_MIN_ACTS=n   activations before the adaptive check (default 20000)
- *   SOUFFLE_BATCH_SKIP_MIN_QUERIES=n  before that, after n skipping queries, off below 10% (default 64)
- *   SOUFFLE_BATCH_SKIP_MIN_HIT=f    turn a rule off when it skips less than this share of matches (default 0.5)
- *   SOUFFLE_BATCH_SKIP_STATS=1      print per-rule counters to stderr at the end of the loop
+ * Run-time switches (environment), see Rule::endQuery for the policy:
+ *   SOUFFLE_BATCH_SKIP=off               never skip
+ *   SOUFFLE_BATCH_SKIP_EXACT=0           ids from the 128-bit hash only (no stored rows, no compare)
+ *   SOUFFLE_BATCH_SKIP_MIN_HIT=f         recent share of skipped matches below which a rule stops (0.5)
+ *   SOUFFLE_BATCH_SKIP_DECAY=f           per-query decay of the recent share (0.9)
+ *   SOUFFLE_BATCH_SKIP_PROBE=n           skipping queries before a rule may stop (8)
+ *   SOUFFLE_BATCH_SKIP_REPROBE=n         plain queries before a stopped rule tries again (32, doubling)
+ *   SOUFFLE_BATCH_SKIP_MIN_ACTS=n        activations before any verdict (20000)
+ *   SOUFFLE_BATCH_SKIP_MIN_QUERIES=n     or queries, with at least MIN_ACTS/10 activations (32)
+ *   SOUFFLE_BATCH_SKIP_EXIT_HIT=f        share below which a rule stops for good (0.1)
+ *   SOUFFLE_BATCH_SKIP_FIRST_MAX_ROWS=n  before MIN_ACTS, payload-delta queries larger than this run plain (100000)
+ *   SOUFFLE_BATCH_SKIP_STATS=1           print per-rule counters to stderr at the end of the loop
  *
  ***********************************************************************/
 
@@ -240,16 +245,44 @@ public:
         const char* ma = std::getenv("SOUFFLE_BATCH_SKIP_MIN_ACTS");
         minActs = ma != nullptr ? std::strtoull(ma, nullptr, 10) : 20000;
         const char* mq = std::getenv("SOUFFLE_BATCH_SKIP_MIN_QUERIES");
-        minQueries = mq != nullptr ? std::strtoull(mq, nullptr, 10) : 64;
+        minQueries = mq != nullptr ? std::strtoull(mq, nullptr, 10) : 32;
+        auto envD = [](const char* n, double d) {
+            const char* e = std::getenv(n);
+            return e != nullptr ? std::strtod(e, nullptr) : d;
+        };
+        exitHit = envD("SOUFFLE_BATCH_SKIP_EXIT_HIT", 0.10);
+        decay = envD("SOUFFLE_BATCH_SKIP_DECAY", 0.9);
+        probeLen = static_cast<uint64_t>(envD("SOUFFLE_BATCH_SKIP_PROBE", 8));
+        reprobe = static_cast<uint64_t>(envD("SOUFFLE_BATCH_SKIP_REPROBE", 32));
+        reprobeWait = reprobe;
+        probeMaxRows = static_cast<uint64_t>(envD("SOUFFLE_BATCH_SKIP_FIRST_MAX_ROWS", 100000));
         const char* mh = std::getenv("SOUFFLE_BATCH_SKIP_MIN_HIT");
         minHit = mh != nullptr ? std::strtod(mh, nullptr) : 0.50;
         const char* ps = std::getenv("SOUFFLE_BATCH_SKIP_STATS");
         printStats = ps != nullptr && std::strcmp(ps, "0") != 0;
         BS_PROF(noSkip = std::getenv("SOUFFLE_BATCH_SKIP_PROF_NOSKIP") != nullptr;)
+        if (!on.load()) {
+            decided.store(2);  // switched off at run time: never probe
+            freed = true;
+        }
     }
 
     bool active() const {
         return on.load(std::memory_order_relaxed);
+    }
+
+    /**
+     * Whether this query runs the skipping form. Before the rule has minActs activations, a
+     * payload-delta query (which groups its whole delta before the first claim) with more than
+     * probeMaxRows outer tuples runs plain: a rule that never skips would otherwise pay the grouping of
+     * a huge delta before the in-query check can stop it. Edge-delta queries keep the plain loop order
+     * and stop claiming as soon as the in-query check fires, so they always may skip.
+     */
+    bool useSkip(bool payloadOuter, std::size_t outerSize) const {
+        if (!active()) {
+            return false;
+        }
+        return !payloadOuter || st.acts >= minActs || outerSize <= probeMaxRows;
     }
 
     /** Id of the set in rows (rows are reordered into canonical order). */
@@ -335,8 +368,8 @@ public:
         const uint64_t e = gElems.fetch_add(ls.pendElems, std::memory_order_relaxed) + ls.pendElems;
         const uint64_t k = gSkipped.fetch_add(ls.pendSkipped, std::memory_order_relaxed) + ls.pendSkipped;
         ls.pendActs = ls.pendHits = ls.pendElems = ls.pendSkipped = 0;
-        if (a >= minActs && static_cast<double>(k) < minHit * static_cast<double>(e)) {
-            decided.store(2);
+        if (a >= minActs && static_cast<double>(k) < exitHit * static_cast<double>(e)) {
+            decided.store(2);  // never-fires exit: off for good
             on.store(false, std::memory_order_relaxed);
         }
     }
@@ -362,21 +395,64 @@ public:
 
     Prof prof;
 
-    /** After each run of a skipping query (serial): adaptive off-switch, freeing the tables once off. */
+    void profRegion(uint64_t ns, int shape) {
+        prof.regions[shape]++;
+        prof.regionNs[shape] += ns;
+        if (prof.curCnt > 0) {
+            prof.imbalanceNs[shape] += prof.curMax - prof.curSum / prof.curCnt;
+            prof.busyNs[shape] += prof.curSum / prof.curCnt;
+        }
+        prof.curMax = prof.curSum = prof.curCnt = 0;
+    }
+
+    void profQuery(bool skipping, uint64_t ns) {
+        if (skipping) {
+            prof.skipQueries++;
+            prof.skipQueryNs += ns;
+        } else {
+            prof.plainQueries++;
+            prof.plainQueryNs += ns;
+        }
+    }
+
+    /**
+     * Once per query of the rule (serial), whether it skipped or ran plain. Policy:
+     *  - exit for good (free the tables) when the rule skips under exitHit of its matches after minActs
+     *    activations or minQueries skipping queries (never-fires case; also checked inside queries);
+     *  - while skipping: after probeQueries skipping queries, turn off when the recent share of skipped
+     *    matches (decayed by `decay` per query, so large queries weigh most) is under minHit;
+     *  - while off: re-probe (skip again) after reprobeQueries queries. Tables are kept while off, so a
+     *    probe still finds the claims of earlier skipping periods.
+     */
     void endQuery() {
         queries++;
+        const uint64_t qe = st.skippedElems + st.performedElems - lastElems;
+        const uint64_t qs = st.skippedElems - lastSkipped;
+        lastElems = st.skippedElems + st.performedElems;
+        lastSkipped = st.skippedElems;
         if (decided.load() != 2) {
-            // enough activations: keep skipping only above minHit; many queries with few activations:
-            // stop only when almost nothing is skipped (the share is not yet representative)
             const double elems = static_cast<double>(st.skippedElems + st.performedElems);
             const double skipped = static_cast<double>(st.skippedElems);
-            if (st.acts >= minActs) {
-                decided.store(skipped < minHit * elems ? 2 : 1);
-            } else if (queries >= minQueries && skipped < 0.1 * elems) {
+            // never-fires exit: enough activations, or many queries with at least a tenth of that
+            const bool enough = st.acts >= minActs || (queries >= minQueries && st.acts >= minActs / 10);
+            if (enough && skipped < exitHit * elems) {
                 decided.store(2);
             }
         }
-        if (decided.load() != 2) {
+        if (decided.load() == 2) {
+            if (!freed) {
+                on.store(false);
+                report("off for good (rarely skips)");
+                freeTables();
+                freed = true;
+            }
+            return;
+        }
+        if (active()) {
+            skipQueries++;
+            probeQueries++;
+            recentElems = recentElems * decay + static_cast<double>(qe);
+            recentSkipped = recentSkipped * decay + static_cast<double>(qs);
             // move this query's claims into the read-only table that the next queries probe without locks
             for (auto& sh : table) {
                 for (std::size_t i = 0; i < sh.hs.size(); i++) {
@@ -386,12 +462,25 @@ public:
                 }
                 sh.reset();
             }
-        }
-        if (decided.load() == 2 && !freed) {
-            on.store(false);
-            report("off (low hit rate)");
-            freeTables();
-            freed = true;
+            if (st.acts >= minActs && probeQueries >= probeLen) {
+                if (recentSkipped < minHit * recentElems) {
+                    on.store(false);
+                    offQueries = 0;
+                    switchesOff++;
+                    // a failed probe waits twice as long before the next one
+                    reprobeWait = switchesOff == 1 ? reprobe : std::min<uint64_t>(reprobeWait * 2, 1024);
+                } else {
+                    reprobeWait = reprobe;
+                }
+            }
+        } else {
+            plainQueries++;
+            if (++offQueries >= reprobeWait) {
+                on.store(true);
+                probeQueries = 0;
+                recentElems = recentSkipped = 0;
+                reprobes++;
+            }
         }
     }
 
@@ -563,6 +652,10 @@ private:
         queries = 0;
         disabledAt = 0;
         decided.store(0);
+        lastElems = lastSkipped = skipQueries = plainQueries = probeQueries = offQueries = 0;
+        switchesOff = reprobes = 0;
+        reprobeWait = reprobe;
+        recentElems = recentSkipped = 0;
         gActs.store(0);
         gHits.store(0);
         gElems.store(0);
@@ -598,6 +691,9 @@ private:
                 (unsigned long long)lookups, (unsigned long long)found, (unsigned long long)collisions,
                 (unsigned long long)nsets, (unsigned long long)nrows,
                 nrows * sizeof(std::array<RamDomain, W>) / 1e6, (unsigned long long)nkeys);
+        std::fprintf(stderr, "  policy: skipping_queries=%llu plain_queries=%llu switched_off=%llu reprobes=%llu\n",
+                (unsigned long long)skipQueries, (unsigned long long)plainQueries, (unsigned long long)switchesOff,
+                (unsigned long long)reprobes);
 #ifdef SOUFFLE_BATCH_SKIP_PROFILE
         const auto& p = prof;
         std::fprintf(stderr,
@@ -627,7 +723,15 @@ private:
     bool noSkip = false;  // profiling build: do all table work but never skip
     bool printStats = false;
     uint64_t minActs = 20000;
-    uint64_t minQueries = 64;
+    uint64_t minQueries = 32;
+    double exitHit = 0.10;
+    double decay = 0.9;
+    uint64_t probeLen = 8;
+    uint64_t reprobe = 32;
+    uint64_t lastElems = 0, lastSkipped = 0, skipQueries = 0, plainQueries = 0, probeQueries = 0, offQueries = 0;
+    uint64_t switchesOff = 0, reprobes = 0, reprobeWait = 32;
+    uint64_t probeMaxRows = 100000;
+    double recentElems = 0, recentSkipped = 0;
     double minHit = 0.50;
     uint64_t queries = 0;
     uint64_t disabledAt = 0;

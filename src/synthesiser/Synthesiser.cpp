@@ -879,7 +879,6 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 out << "PARALLEL_END\n";
                 out << "BS_PROF(" << F << ".profRegion(souffle::batchskip::nowNs() - bsR0, 1);)\n";
             }
-            out << F << ".endQuery();\n";
             out << "}\n();\n";
         }
 
@@ -1063,13 +1062,17 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 const auto& bsF = bs->second.field;
                 out << "{\n";
                 out << "BS_PROF(const uint64_t bsQ0 = souffle::batchskip::nowNs();)\n";
-                out << "const bool bsQS = " << bsF << ".active();\n";
+                const std::string bsOuter = synthesiser.getRelationName(
+                        synthesiser.lookup(as<RelationOperation>(bs->second.m.outer)->getRelation()));
+                out << "const bool bsQS = " << bsF << ".useSkip(" << (bs->second.m.outerIsPayload ? "true" : "false")
+                    << ", " << bsOuter << "->size());\n";
                 out << "if (bsQS) {\n";
                 emitBatchSkipQuery(query, bs->second, out);
                 out << "} else {\n";
                 emitPlainQuery(query, out);
                 out << "}\n";
                 out << "BS_PROF(" << bsF << ".profQuery(bsQS, souffle::batchskip::nowNs() - bsQ0);)\n";
+                out << bsF << ".endQuery();\n";
                 out << "}\n";
                 PRINT_END_COMMENT(out);
                 return;
