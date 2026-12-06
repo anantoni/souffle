@@ -203,14 +203,14 @@ inline bool parallelWorthIt(const Partition& part) {
 
 namespace souffle {
 /**
- * Block size of a SplittingLoop (env SOUFFLE_PAR_SPLIT_BLOCK, default 32): a running range is
+ * Block size of a SplittingLoop (env SOUFFLE_PAR_SPLIT_BLOCK, default 2): a running range is
  * checked for idle threads after every block of this many outer tuples, and a range is split
  * only if at least two blocks remain. 0 turns splitting off (plain dynamic chunk schedule).
  */
 inline std::size_t parallelSplitBlock() {
     static const std::size_t v = [] {
         const char* e = std::getenv("SOUFFLE_PAR_SPLIT_BLOCK");
-        return e ? static_cast<std::size_t>(std::strtoull(e, nullptr, 10)) : std::size_t(32);
+        return e ? static_cast<std::size_t>(std::strtoull(e, nullptr, 10)) : std::size_t(2);
     }();
     return v;
 }
@@ -220,8 +220,9 @@ inline std::size_t parallelSplitBlock() {
  *
  * Every thread of the team calls run(). Threads first take whole chunks from a shared counter,
  * as `omp for schedule(dynamic)` does. A chunk is processed in blocks; after each block the
- * thread checks whether a thread of the team is idle (all chunks are taken). If so and no split
- * range is waiting, it splits the rest of its range in half and offers the upper half. Idle
+ * thread checks whether threads of the team are idle (all chunks are taken). If fewer ranges are
+ * on offer than threads are idle, it splits the rest of its range in half and offers the upper
+ * half. Idle
  * threads take offered halves, and split them again the same way. A thread leaves run() when no
  * thread is working and nothing is offered.
  *
@@ -298,8 +299,7 @@ private:
             Chunk blk(cur, stop);
             body(blk);
             cur = stop;
-            if (cur != end && idle.load(std::memory_order_relaxed) > 0 &&
-                    offered.load(std::memory_order_relaxed) == 0 &&
+            if (cur != end && offered.load(std::memory_order_relaxed) < idle.load(std::memory_order_relaxed) &&
                     next.load(std::memory_order_relaxed) >= part.size()) {
                 split(cur, end);
             }
@@ -332,12 +332,10 @@ private:
     }
 
     static void backoff(unsigned spins) {
-        if (spins < 64) {
+        if (spins < 1024) {
 #if defined(__x86_64__) || defined(__i386__)
             __builtin_ia32_pause();
 #endif
-        } else if (spins < 2048) {
-            std::this_thread::yield();
         } else {
             std::this_thread::sleep_for(std::chrono::microseconds(20));
         }
