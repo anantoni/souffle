@@ -113,6 +113,7 @@ set(SOUFFLE_SOURCES
     ast/transform/SemanticChecker.cpp
     ast/transform/SimplifyConstantBinaryConstraints.cpp
     ast/transform/SubsumptionQualifier.cpp
+    ast/transform/AutoSetLayout.cpp
     ast/transform/SimplifyAggregateTargetExpression.cpp
     ast/transform/Transformer.cpp
     ast/transform/TypeChecker.cpp

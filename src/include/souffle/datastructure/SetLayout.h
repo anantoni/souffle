@@ -325,6 +325,9 @@ public:
         if (const char* a = std::getenv("SOUFFLE_SETLAYOUT_AGE")) age = std::strtoul(a, nullptr, 10);
         if (const char* g = std::getenv("SOUFFLE_SETLAYOUT_GC")) gcOn = std::string(g) != "off";
         timesOn = std::getenv("SOUFFLE_SETLAYOUT_TIMES") != nullptr;
+        if (const char* v = std::getenv("SOUFFLE_SETLAYOUT_VERDICT")) verdictPath = v;
+        if (const char* r = std::getenv("SOUFFLE_SETLAYOUT_SAMPLE_ROUND")) sampleRound = std::strtoul(r, nullptr, 10);
+        if (const char* m = std::getenv("SOUFFLE_SETLAYOUT_MIN_RATIO")) minRatio = std::strtod(m, nullptr);
         if (const char* d = std::getenv("SOUFFLE_SETLAYOUT_STALE_DIV")) staleDiv = std::max(1ul, std::strtoul(d, nullptr, 10));
         if (const char* m = std::getenv("SOUFFLE_SETLAYOUT_PAR_MIN")) parMin = std::strtoul(m, nullptr, 10);
         if (const char* p = std::getenv("SOUFFLE_SETLAYOUT_POLICY")) {
@@ -338,6 +341,7 @@ public:
     }
 
     ~SetLayoutRelation() {
+        if (!verdictPath.empty() && !finalWritten) writeVerdict("final");
         if (timesOn) {
             std::fprintf(stderr,
                     "setlayout-times %s merges %zu lookup %.3f number %.3f merge %.3f book %.3f revadd %.3f "
@@ -900,12 +904,17 @@ public:
     void endRound() {
         round++;
         stats.rounds++;
+        if (!verdictPath.empty() && round == sampleRound) writeVerdict("sample");
         if (gcOn) gc();
         if (logOn) log();
     }
 
     void purge() {
         std::lock_guard<std::mutex> lock(writeMutex);
+        if (!verdictPath.empty() && !finalWritten && numTuples > 0) {
+            writeVerdict("final");  // intermediate relations are purged before the program ends
+            finalWritten = true;
+        }
         keys.clear();
         elems.clear();
         keyState.clear();
@@ -1510,6 +1519,44 @@ private:
     std::size_t age = 8;
     std::size_t parMin = 4096;
     bool timesOn = false;
+    std::string verdictPath;      // SOUFFLE_SETLAYOUT_VERDICT: append sample and final verdicts here
+    std::size_t sampleRound = 32;  // SOUFFLE_SETLAYOUT_SAMPLE_ROUND
+    bool finalWritten = false;
+    double minRatio = 2.0;         // SOUFFLE_SETLAYOUT_MIN_RATIO: confirm if tuples / stored >= this
+
+    /**
+     * Does the layout pay? Distinct sets are counted by fingerprint over all keys (young and
+     * frozen); stored = keys + entries of the distinct sets. Appends one line to verdictPath.
+     */
+    void writeVerdict(const char* kind) const {
+        std::vector<std::pair<uint64_t, uint32_t>> fps;
+        fps.reserve(keys.rows());
+        for (uint32_t s = 0; s < keys.rows(); s++) {
+            const uint32_t* b;
+            const uint32_t* e;
+            span(s, b, e);
+            fps.emplace_back(slotFingerprint(s), static_cast<uint32_t>(e - b));
+        }
+        std::sort(fps.begin(), fps.end());
+        std::size_t distinct = 0;
+        std::size_t entries = 0;
+        for (std::size_t i = 0; i < fps.size(); i++) {
+            if (i == 0 || fps[i].first != fps[i - 1].first) {
+                distinct++;
+                entries += fps[i].second;
+            }
+        }
+        const double stored = static_cast<double>(keys.rows() + entries);
+        const double ratio = stored > 0 ? static_cast<double>(numTuples) / stored : 0.0;
+        if (FILE* f = std::fopen(verdictPath.c_str(), "a")) {
+            std::fprintf(f,
+                    "setlayout-verdict %s %s %s round %zu tuples %zu keys %zu distinct_sets %zu set_entries %zu "
+                    "ratio %.2f\n",
+                    name.c_str(), ratio >= minRatio ? "confirm" : "reject", kind, round, numTuples, keys.rows(),
+                    distinct, entries, ratio);
+            std::fclose(f);
+        }
+    }
     double times[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // seconds per phase of mergeFrom and gc
     std::chrono::steady_clock::time_point tick0;
     void tick() {

@@ -60,6 +60,7 @@
 #include "ast/transform/SimplifyAggregateTargetExpression.h"
 #include "ast/transform/SimplifyConstantBinaryConstraints.h"
 #include "ast/transform/SubsumptionQualifier.h"
+#include "ast/transform/AutoSetLayout.h"
 #include "ast/transform/UniqueAggregationVariables.h"
 #include "ast2ram/TranslationStrategy.h"
 #include "ast2ram/UnitTranslator.h"
@@ -522,6 +523,9 @@ Own<ast::transform::PipelineTransformer> astTransformationPipeline(Global& glb) 
             std::move(magicPipeline), mk<ast::transform::RemoveEmptyRelationsTransformer>(),
             mk<ast::transform::AddNullariesToAtomlessAggregatesTransformer>(),
             mk<ast::transform::ExecutionPlanChecker>(), std::move(provenancePipeline),
+            mk<ast::transform::ConditionalTransformer>(
+                    glb.config().has("auto-setlayout") && !glb.config().has("provenance"),
+                    mk<ast::transform::AutoSetLayoutTransformer>()),
             mk<ast::transform::IOAttributesTransformer>());
     // clang-format on
 
@@ -663,6 +667,12 @@ std::vector<MainOption> getMainOptions() {
       {"no-partitioned-merge", nextOptChar++, "", "", false,
           "Compiled programs: merge relations (e.g. new into full) tuple by tuple instead of "
           "by key-range partitions."},
+      {"auto-setlayout", nextOptChar++, "", "", false,
+          "Compiled programs: store recursive relations whose rules pass some columns through "
+          "unchanged as set layout (keys -> shared sets), keys chosen from the rule text."},
+      {"auto-setlayout-verdicts", nextOptChar++, "FILE", "", false,
+          "With --auto-setlayout: skip relations rejected in <FILE> (written by a run with "
+          "SOUFFLE_SETLAYOUT_VERDICT=<FILE>)."},
       {"no-insert-buffers", nextOptChar++, "", "", false,
           "Compiled programs: rules insert new tuples directly into the shared B-trees instead of "
           "per-thread buffers."},

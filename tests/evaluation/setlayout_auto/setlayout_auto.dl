@@ -1,0 +1,67 @@
+.pragma "auto-setlayout" ""
+// --auto-setlayout (docs/set-layout.md): the same program as evaluation/setlayout without qualifiers;
+// the compiler picks the set-layout relations and keys from the rule text.
+// Both must give the same outputs. The rules exercise every kind of search:
+// all keys bound, part of the key bound, all payload bound, part of the payload bound,
+// key and payload partly bound (negation), full scans and counts.
+
+.decl Alloc(v:number, h:number, c:number)
+.input Alloc
+.decl Assign(to:number, from:number)
+.input Assign
+.decl CtxAssign(to:number, toCtx:number, from:number, fromCtx:number)
+.input CtxAssign
+.decl Store(base:number, f:number, from:number)
+.input Store
+.decl Load(to:number, base:number, f:number)
+.input Load
+.decl HeapOfInterest(h:number)
+.input HeapOfInterest
+
+.decl VarPointsTo(?hctx:number, ?value:number, ?ctx:number, ?var:number)
+.decl FieldPointsTo(baseHctx:number, base:number, f:number, hctx:number, h:number)
+
+VarPointsTo(0, h, c, v) :- Alloc(v, h, c).
+// part of the key bound (?var)
+VarPointsTo(hc, h, c, to) :- Assign(to, from), VarPointsTo(hc, h, c, from).
+// all keys bound
+VarPointsTo(hc, h, c2, to) :- CtxAssign(to, c2, from, c), VarPointsTo(hc, h, c, from).
+VarPointsTo(hc + 1, h, c, to) :- CtxAssign(to, c, from, c), VarPointsTo(hc, h, c, from), hc < 2.
+FieldPointsTo(hb, b, f, hc, h) :- Store(base, f, from), VarPointsTo(hc, h, c, from), VarPointsTo(hb, b, c, base).
+VarPointsTo(hc, h, c, to) :- Load(to, base, f), VarPointsTo(hb, b, c, base), FieldPointsTo(hb, b, f, hc, h).
+
+.decl Var(v:number)
+Var(v) :- Assign(v, _).
+Var(v) :- Assign(_, v).
+
+// all payload bound, key partly bound (?ctx)
+.decl Alias(v1:number, v2:number)
+Alias(v1, v2) :- VarPointsTo(hc, h, c, v1), VarPointsTo(hc, h, c, v2), v1 < v2.
+
+// part of the payload bound (?value)
+.decl ByHeap(h:number, v:number)
+ByHeap(h, v) :- HeapOfInterest(h), VarPointsTo(_, h, _, v).
+
+// negation with key and payload partly bound
+.decl NotPointing(v:number, h:number)
+NotPointing(v, h) :- HeapOfInterest(h), Var(v), !VarPointsTo(_, h, _, v).
+
+// counts over a partial-key search and over the whole relation
+.decl Count(v:number, n:number)
+Count(v, n) :- Var(v), n = count : { VarPointsTo(_, _, _, v) }.
+.decl Total(n:number)
+Total(n) :- n = count : { VarPointsTo(_, _, _, _) }.
+
+// non-recursive set-layout relation (single inserts), key = ?var only
+.decl Copy(?hctx:number, ?value:number, ?ctx:number, ?var:number)
+Copy(hc, h, c, v) :- VarPointsTo(hc, h, c, v), h < 20.
+.decl CopyCheck(v:number, h:number)
+CopyCheck(v, h) :- Copy(_, h, 1, v), !VarPointsTo(0, h, 0, v).
+
+// set-layout input relation, key not a prefix
+.decl InPT(a:number, b:number, c:number)
+.input InPT
+.decl InCheck(a:number, b:number, c:number)
+InCheck(a, b, c) :- InPT(a, b, c), VarPointsTo(_, b, _, a).
+
+.output VarPointsTo, FieldPointsTo, Alias, ByHeap, NotPointing, Count, Total, Copy, CopyCheck, InCheck
