@@ -29,7 +29,10 @@
  *   SOUFFLE_BATCH_SKIP_REPROBE=n         plain queries before a stopped rule tries again (32, doubling)
  *   SOUFFLE_BATCH_SKIP_MIN_ACTS=n        activations before any verdict (20000)
  *   SOUFFLE_BATCH_SKIP_MIN_QUERIES=n     or queries, with at least MIN_ACTS/10 activations (32)
- *   SOUFFLE_BATCH_SKIP_EXIT_HIT=f        share below which a rule stops for good (0.1)
+ *   SOUFFLE_BATCH_SKIP_EXIT_HIT=f        never-fires share: below it a rule stops at once, in queries too (0.1)
+ *   SOUFFLE_BATCH_SKIP_EXIT=final        never-fires stop is for good and frees the tables (old policy);
+ *                                        default "backoff": the stop is a back-off like any other, judged
+ *                                        per probe window, and the rule re-probes later
  *   SOUFFLE_BATCH_SKIP_FIRST_MAX_ROWS=n  before MIN_ACTS, payload-delta queries larger than this run plain (100000)
  *   SOUFFLE_BATCH_SKIP_STATS=1           print per-rule counters to stderr at the end of the loop
  *
@@ -255,6 +258,8 @@ public:
             return e != nullptr ? std::strtod(e, nullptr) : d;
         };
         exitHit = envD("SOUFFLE_BATCH_SKIP_EXIT_HIT", 0.10);
+        const char* xm = std::getenv("SOUFFLE_BATCH_SKIP_EXIT");
+        exitFinal = xm != nullptr && std::strcmp(xm, "final") == 0;
         decay = envD("SOUFFLE_BATCH_SKIP_DECAY", 0.9);
         probeLen = static_cast<uint64_t>(envD("SOUFFLE_BATCH_SKIP_PROBE", 8));
         reprobe = static_cast<uint64_t>(envD("SOUFFLE_BATCH_SKIP_REPROBE", 32));
@@ -366,14 +371,21 @@ public:
         return inserted;
     }
 
-    /** In-query adaptive check: publish a thread's recent counts; switch the rule off if it rarely hits. */
+    /**
+     * In-query adaptive check: publish a thread's recent counts; switch the rule off if it rarely hits.
+     * The counts cover the current probe window (since the rule last switched on).
+     */
     void publish(LocalStats& ls) {
         const uint64_t a = gActs.fetch_add(ls.pendActs, std::memory_order_relaxed) + ls.pendActs;
         const uint64_t e = gElems.fetch_add(ls.pendElems, std::memory_order_relaxed) + ls.pendElems;
         const uint64_t k = gSkipped.fetch_add(ls.pendSkipped, std::memory_order_relaxed) + ls.pendSkipped;
         ls.pendActs = ls.pendHits = ls.pendElems = ls.pendSkipped = 0;
         if (a >= minActs && static_cast<double>(k) < exitHit * static_cast<double>(e)) {
-            decided.store(2);  // never-fires exit: off for good
+            if (exitFinal) {
+                decided.store(2);  // never-fires exit: off for good
+            } else {
+                exitPending.store(true, std::memory_order_relaxed);  // endQuery books the back-off
+            }
             on.store(false, std::memory_order_relaxed);
         }
     }
@@ -422,12 +434,16 @@ public:
 
     /**
      * Once per query of the rule (serial), whether it skipped or ran plain. Policy:
-     *  - exit for good (free the tables) when the rule skips under exitHit of its matches after minActs
-     *    activations or minQueries skipping queries (never-fires case; also checked inside queries);
+     *  - never-fires stop: when the rule skips under exitHit of its matches in the current probe window
+     *    (since it last switched on) after minActs activations, or after minQueries skipping queries
+     *    (probeLen for a re-probe) with a tenth of minActs, it stops at once; also checked inside
+     *    queries. By default this is a back-off like the one below (tables kept, re-probe later), so a
+     *    rule whose hits come late in the run is not lost; SOUFFLE_BATCH_SKIP_EXIT=final makes it
+     *    for good and frees the tables (the old policy);
      *  - while skipping: after probeQueries skipping queries, turn off when the recent share of skipped
      *    matches (decayed by `decay` per query, so large queries weigh most) is under minHit;
-     *  - while off: re-probe (skip again) after reprobeQueries queries. Tables are kept while off, so a
-     *    probe still finds the claims of earlier skipping periods.
+     *  - while off: re-probe (skip again) after reprobeQueries queries; each stop doubles the wait (up to
+     *    1024). Tables are kept while off, so a probe still finds the claims of earlier skipping periods.
      */
     void endQuery() {
         queries++;
@@ -435,13 +451,27 @@ public:
         const uint64_t qs = st.skippedElems - lastSkipped;
         lastElems = st.skippedElems + st.performedElems;
         lastSkipped = st.skippedElems;
-        if (decided.load() != 2) {
-            const double elems = static_cast<double>(st.skippedElems + st.performedElems);
-            const double skipped = static_cast<double>(st.skippedElems);
-            // never-fires exit: enough activations, or many queries with at least a tenth of that
-            const bool enough = st.acts >= minActs || (queries >= minQueries && st.acts >= minActs / 10);
-            if (enough && skipped < exitHit * elems) {
-                decided.store(2);
+        const bool wasSkipping = active() || exitPending.load();
+        if (wasSkipping) {
+            winQueries++;
+        }
+        bool stop = false;  // never-fires stop, back-off mode
+        if (decided.load() != 2 && (wasSkipping || exitFinal)) {
+            // the old policy (exitFinal) judges the whole run so far; the back-off judges the window
+            const uint64_t wActs = st.acts - winActs0;
+            const double elems = static_cast<double>(st.skippedElems + st.performedElems - winElems0);
+            const double skipped = static_cast<double>(st.skippedElems - winSkipped0);
+            // never-fires: enough activations, or many queries with at least a tenth of that
+            const uint64_t qmin = winIndex == 0 ? minQueries : probeLen;
+            const uint64_t nq = exitFinal ? queries : winQueries;
+            const bool enough = wActs >= minActs || (nq >= qmin && wActs >= minActs / 10);
+            if (exitPending.exchange(false) || (enough && skipped < exitHit * elems)) {
+                if (exitFinal) {
+                    decided.store(2);
+                } else {
+                    stop = true;
+                    exits++;
+                }
             }
         }
         if (decided.load() == 2) {
@@ -453,7 +483,7 @@ public:
             }
             return;
         }
-        if (active()) {
+        if (active() || stop) {
             skipQueries++;
             probeQueries++;
             recentElems = recentElems * decay + static_cast<double>(qe);
@@ -467,13 +497,13 @@ public:
                 }
                 sh.reset();
             }
-            if (st.acts >= minActs && probeQueries >= probeLen) {
+            if (stop) {
+                on.store(false);
+                switchOff();
+            } else if (st.acts >= minActs && probeQueries >= probeLen) {
                 if (recentSkipped < minHit * recentElems) {
                     on.store(false);
-                    offQueries = 0;
-                    switchesOff++;
-                    // a failed probe waits twice as long before the next one
-                    reprobeWait = switchesOff == 1 ? reprobe : std::min<uint64_t>(reprobeWait * 2, 1024);
+                    switchOff();
                 } else {
                     reprobeWait = reprobe;
                 }
@@ -481,12 +511,30 @@ public:
         } else {
             plainQueries++;
             if (++offQueries >= reprobeWait) {
-                on.store(true);
                 probeQueries = 0;
                 recentElems = recentSkipped = 0;
                 reprobes++;
+                if (!exitFinal) {
+                    // new probe window for the never-fires check
+                    winActs0 = st.acts;
+                    winElems0 = st.skippedElems + st.performedElems;
+                    winSkipped0 = st.skippedElems;
+                    winQueries = 0;
+                    winIndex++;
+                    gActs.store(0);
+                    gElems.store(0);
+                    gSkipped.store(0);
+                }
+                on.store(true);
             }
         }
+    }
+
+    /** Book a switch-off (the caller has cleared `on`): a failed probe waits twice as long before the next. */
+    void switchOff() {
+        offQueries = 0;
+        switchesOff++;
+        reprobeWait = switchesOff == 1 ? reprobe : std::min<uint64_t>(reprobeWait * 2, 1024);
     }
 
     /** After the loop. */
@@ -660,6 +708,8 @@ private:
         lastElems = lastSkipped = skipQueries = plainQueries = probeQueries = offQueries = 0;
         switchesOff = reprobes = 0;
         reprobeWait = reprobe;
+        exitPending.store(false);
+        winActs0 = winElems0 = winSkipped0 = winQueries = winIndex = exits = 0;
         recentElems = recentSkipped = 0;
         gActs.store(0);
         gHits.store(0);
@@ -696,9 +746,11 @@ private:
                 (unsigned long long)lookups, (unsigned long long)found, (unsigned long long)collisions,
                 (unsigned long long)nsets, (unsigned long long)nrows,
                 nrows * sizeof(std::array<RamDomain, W>) / 1e6, (unsigned long long)nkeys);
-        std::fprintf(stderr, "  policy: skipping_queries=%llu plain_queries=%llu switched_off=%llu reprobes=%llu\n",
+        std::fprintf(stderr,
+                "  policy: skipping_queries=%llu plain_queries=%llu switched_off=%llu reprobes=%llu "
+                "never_fires_stops=%llu\n",
                 (unsigned long long)skipQueries, (unsigned long long)plainQueries, (unsigned long long)switchesOff,
-                (unsigned long long)reprobes);
+                (unsigned long long)reprobes, (unsigned long long)exits);
 #ifdef SOUFFLE_BATCH_SKIP_PROFILE
         const auto& p = prof;
         std::fprintf(stderr,
@@ -730,6 +782,11 @@ private:
     uint64_t minActs = 20000;
     uint64_t minQueries = 32;
     double exitHit = 0.10;
+    bool exitFinal = false;              // SOUFFLE_BATCH_SKIP_EXIT=final: never-fires stop is for good
+    std::atomic<bool> exitPending{false};  // set inside a query by the never-fires check (back-off mode)
+    // current probe window (since the rule last switched on): counters at its start
+    uint64_t winActs0 = 0, winElems0 = 0, winSkipped0 = 0, winQueries = 0, winIndex = 0;
+    uint64_t exits = 0;  // never-fires stops (back-off mode)
     double decay = 0.9;
     uint64_t probeLen = 8;
     uint64_t reprobe = 32;
