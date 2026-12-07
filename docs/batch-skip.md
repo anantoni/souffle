@@ -170,6 +170,58 @@ matches is still slower than the plain code (the saved matches are cheap,
 while every activation costs a claim and every payload-delta query costs the
 grouping), hence the 0.5 threshold.
 
+## Combined with set layout (branch `bs-sl`)
+
+On this branch batch skip also runs on programs with set-layout relations
+(docs/set-layout.md). The two features meet in one place: the payload set of an
+edge-delta version, read from the full payload relation.
+
+- If that relation has set layout and its keys are exactly the route columns
+  (no other column bound by the lookup), a frozen key's set id identifies the
+  payload set. Frozen sets are deduplicated by content and set ids are never
+  reused while the relation lives, so equal ids mean equal sets. The set id
+  replaces collecting, sorting and hashing the rows.
+- Young keys (no set id yet), payload-delta versions (the delta is a B-tree) and
+  relations without set layout use the fingerprint path as before.
+- Set ids and intern ids never match each other (`SetRef::b` carries a tag). A
+  set seen once through each path is claimed twice; that costs work, not
+  correctness.
+- Statistics: `layout_ids` counts payload sets identified by a set id.
+
+### Measurements
+
+16 threads on cpus 32-47 (`numactl -m 0`), 32 threads on 32-63; median of 3,
+four builds interleaved. Plain is the `combined` branch binary; set layout only
+is this branch with `--no-batch-skip`; batch skip only is this branch on the
+program without set-layout qualifiers. Set-layout builds mark the five
+relations of the heavy sweep (`VarPointsTo`, `OptArgVarPointsTo`,
+`OptRetVarPointsTo`, `InstanceFieldPointsTo`, `ArrayIndexPointsTo`). Wall time in
+seconds (change against plain) / peak RSS in GB. Every run's 28 outputs equal
+the reference (3/3 in every cell).
+
+| case | threads | plain | set layout only | batch skip only | both |
+|---|---|---|---|---|---|
+| spring-2objH | 16 | 212.9 / 28.3 | 145.7 (-32%) / 16.1 | 124.3 (-42%) / 28.2 | 125.5 (-41%) / 15.8 |
+| eclipse-1cs | 16 | 285.0 / 83.6 | 223.3 (-22%) / 41.3 | 217.6 (-24%) / 84.4 | 206.1 (-28%) / 42.8 |
+| h2-1cs | 16 | 174.2 / 49.5 | 136.8 (-21%) / 31.9 | 119.1 (-32%) / 49.0 | 118.7 (-32%) / 32.3 |
+| eclipse-2typeH | 16 | 341.3 / 117.8 | 287.0 (-16%) / 42.7 | 254.1 (-26%) / 117.8 | 254.2 (-26%) / 47.2 |
+| spring-2typeH | 16 | 47.3 / 15.4 | 38.6 (-18%) / 7.7 | 35.5 (-25%) / 15.6 | 35.3 (-26%) / 8.2 |
+| sunflow-2objH | 16 | 22.9 / 6.0 | 20.5 (-11%) / 5.3 | 19.6 (-15%) / 6.0 | 19.8 (-13%) / 5.0 |
+| sunflow 1-obj | 16 | 14.6 / 5.6 | 13.8 (-6%) / 4.0 | 14.3 (-2%) / 5.8 | 13.9 (-5%) / 4.1 |
+| spring CI | 16 | 16.5 / 7.6 | 16.5 (0%) / 5.3 | 16.8 (+2%) / 7.7 | 17.2 (+4%) / 5.2 |
+| spring-2objH | 32 | 167.4 / 28.3 | - | - | 88.6 (-47%) / 16.2 |
+| eclipse-1cs | 32 | 241.7 / 85.4 | - | - | 165.7 (-32%) / 44.2 |
+
+- Time: both together run about as fast as batch skip alone; only eclipse-1cs
+  gains from both (-28% against -24% and -22%). A likely reason, not measured:
+  the two features save overlapping work, the repeated pushes of the same sets.
+- Memory: both together keep set layout's saving (35% to 60% on the heavy
+  cases), a few points less than set layout alone because of the claim tables.
+- Set ids are used only in edge-delta versions; the largest rules run most of
+  their activations in payload-delta versions, whose delta is a B-tree. On
+  eclipse-1cs the largest rule (648M activations) never uses one.
+- spring CI is 4% slower with both; each feature alone is within 2%.
+
 ## Profiling build
 
 Compile the generated program with `-DSOUFFLE_BATCH_SKIP_PROFILE` and run it
