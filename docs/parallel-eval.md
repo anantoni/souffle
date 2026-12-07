@@ -139,9 +139,48 @@ Parallel scans now run as a `souffle::SplittingLoop`
 
 This is not Doop-specific: it reacts to time, not to keys or relations.
 
+### 6. Concurrent flushes and merges (compiled programs)
+
+Every iteration ends with one flush per buffered relation and one merge per new
+relation. Each used to be its own parallel region with several barriers. In the
+master-index phase of a partitioned insert only 10 to 12 of 16 threads were
+busy (spring-2objH: 17.4 s wall for 204 core-s).
+
+- The flushes before a loop exit form one `souffle::bulk::Group`.
+- In a run of merge, swap and clear statements, a merge moves into the group
+  if it conflicts neither with the statements before it in the run nor with
+  the merges already in the group. Conflicts are judged by the RAM relations
+  each statement reads and writes. The other statements keep their order after
+  the group.
+- `Group::run()` starts one parallel region with one task per operation. Each
+  phase of a partitioned insert is a task loop, so a thread that finishes its
+  part of one relation's phase works on another relation.
+
+Eclipse-1cs at 32 threads: 168.8 and 171.7 s without, 163.1 and 164.6 s with.
+
+### 7. Writing the outputs
+
+On eclipse-1cs the end of the run waited about 23 s for the outputs. Almost
+all of it was `VarPointsTo`: 403 million rows, about 187 GB of CSV. Its store
+can only start when its stratum ends, near the end of the run. One ext4 file
+takes about 7 to 8 GB/s however many threads write it, so the write itself is
+the floor. Two costs came on top of it:
+
+- The thread that copied tuples into blocks also wrote them, and while it
+  waited for a block it helped format other blocks. A separate writer thread
+  now only writes blocks in order. `VarPointsTo` took 30.0 s before and 25.5 s
+  after (7.3 GB/s).
+- Destroying the program object at exit freed every relation, which took 8 s
+  on eclipse, 5 s on h2 and 3 s on spring. Standalone compiled programs now
+  leave this to the operating system. They still destroy it when built with
+  AddressSanitizer, profiling or provenance.
+
+`SOUFFLE_IO_STATS=2` also lists the slowest stores, with the times each was
+queued, started and finished.
+
 ### Interpreter coverage
 
-The interpreter gets items 3 and 4, not item 5. It does not get the partitioned merge or the
+The interpreter gets items 3 and 4, not items 5 to 7. It does not get the partitioned merge or the
 insert buffers, because it uses its own relation classes.
 
 ## Switches
@@ -155,6 +194,8 @@ insert buffers, because it uses its own relation classes.
 | `SOUFFLE_PAR_MIN_TUPLES=n` (run time) | fork a parallel loop only with at least n outer tuples (default 1) |
 | `SOUFFLE_PAR_MIN_CHUNKS=n` (run time) | fork a parallel loop only with at least n chunks (default 0) |
 | `--no-split-loops` (souffle, when compiling) | parallel scans hand out whole chunks only, as before |
+| `--no-bulk-groups` (souffle, when compiling) | flushes and merges run one after another |
+| `SOUFFLE_BULK_GROUP=0` (run time) | the same, at run time |
 | `SOUFFLE_PAR_SPLIT_BLOCK=n` (run time) | outer tuples per block of a splitting loop (default 2); 0 turns splitting off |
 | `GOMP_SPINCOUNT=10000` (run time, GCC OpenMP) | optional, not a default: threads spin briefly before sleeping, which speeds up the many short parallel regions at the cost of CPU time |
 
@@ -265,3 +306,5 @@ are outside both, 24 s of it waiting for the output files to be written.
 - The unit test `test_split_loop` checks that a `SplittingLoop` passes every
   tuple exactly once, for chunk counts, block sizes and thread counts, and that
   a loop with its cost in one chunk gets split.
+- The unit test `test_bulk_insert` also runs six flushes and six merges of
+  different sizes in one `Group` and checks them against `std::set`.
