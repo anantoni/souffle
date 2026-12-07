@@ -221,6 +221,8 @@ the reference (3/3 in every cell).
   their activations in payload-delta versions, whose delta is a B-tree. On
   eclipse-1cs the largest rule (648M activations) never uses one.
 - spring CI is 4% slower with both; each feature alone is within 2%.
+- The 32-thread runs (cpus 32-63) overlapped another job's runs on cpus 48-63,
+  so treat those two rows as indicative only.
 
 ## Profiling build
 
