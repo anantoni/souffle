@@ -147,6 +147,22 @@ Own<ram::Statement> ClauseTranslator::translateRecursiveClause(
     clause.printForDebugInfo(ds);
     ds << "\nin file ";
     ds << clause.getSrcLoc();
+    // A version compiled as several plans (delta-first, adaptive join) is a sequence of queries:
+    // give each query its own DebugInfo, so the plans stay rule tasks that a concurrent rule group
+    // can take (a DebugInfo around a sequence is not a rule task and closes the group).
+    if (auto* seq = as<ram::Sequence>(rule)) {
+        bool allQueries = !seq->getStatements().empty();
+        for (const auto* stmt : seq->getStatements()) {
+            allQueries = allQueries && isA<ram::Query>(stmt);
+        }
+        if (allQueries) {
+            VecOwn<ram::Statement> plans;
+            for (auto* stmt : seq->getStatements()) {
+                plans.push_back(mk<ram::DebugInfo>(clone(stmt), ds.str()));
+            }
+            return mk<ram::Sequence>(mk<ram::Sequence>(std::move(plans)));
+        }
+    }
     rule = mk<ram::DebugInfo>(std::move(rule), ds.str());
 
     // Add to loop body
