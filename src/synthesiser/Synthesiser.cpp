@@ -638,58 +638,18 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             return ss.str();
         }
 
-        /** The skipping form of a query; the caller emits the plain form as the fallback. */
-        void emitBatchSkipQuery(const Query& query, const BatchSkipPlan& plan, std::ostream& out) {
+        /**
+         * The body of the skipping form of an edge-delta query for one outer tuple env0: find the
+         * route's payload set, claim (key, set), and run the inner loop only if the claim is new.
+         * Uses a per-thread souffle::batchskip::Local named bsl.
+         */
+        void emitEdgeSkipTuple(const BatchSkipPlan& plan, std::ostream& out) {
             const auto& m = plan.m;
             const std::string& F = plan.field;
             const std::size_t K = m.keyCols.size();
             const std::size_t W = m.payloadCols.size();
-            const std::string outerName = synthesiser.getRelationName(synthesiser.lookup(
-                    as<RelationOperation>(m.outer)->getRelation()));
-
-            const Operation* next = &query.getOperation();
-            std::vector<const Condition*> topConds;
-            if (const auto* filter = as<Filter>(query.getOperation())) {
-                next = &filter->getOperation();
-                topConds.push_back(&filter->getCondition());
-            }
-            (void)next;
-
-            std::stringstream preambleSS;
-            for (const ram::Relation* rel : synthesiser.getReferencedRelations(query.getOperation())) {
-                preambleSS << "CREATE_OP_CONTEXT(" << synthesiser.getOpContextName(*rel) << ","
-                           << synthesiser.getRelationName(*rel) << "->createContext());\n";
-            }
-
-            out << "[&](){\n";
-            if (!topConds.empty()) {
-                out << "{\n" << preambleSS.str() << "if(!(";
-                dispatch(*topConds[0], out);
-                out << ")) return;\n}\n";
-            }
-
+            const std::size_t R = plan.routeArity;
             const std::string keyT = "std::array<RamDomain," + std::to_string(K) + ">";
-            if (!m.outerIsPayload) {
-                // t0 = edge (delta), t1 = payload (index range per route)
-                const std::size_t R = plan.routeArity;
-                out << "auto part = " << outerName << "->partition();\n";
-                out << "BS_PROF(const uint64_t bsR0 = souffle::batchskip::nowNs();)\n";
-                out << "PARALLEL_START_IF(souffle::parallelWorthIt(part))\n";
-                out << preambleSS.str();
-                out << "souffle::batchskip::Local<" << W << "," << R << "> bsl;\n";
-                out << "BS_PROF(const uint64_t bsB0 = souffle::batchskip::nowNs();)\n";
-                out << R"cpp(
-                   #if defined _OPENMP && _OPENMP < 200805
-                           auto count = std::distance(part.begin(), part.end());
-                           auto base = part.begin();
-                           pfor_nowait(int index  = 0; index < count; index++) {
-                               auto it = base + index;
-                   #else
-                           pfor_nowait(auto it = part.begin(); it < part.end(); it++) {
-                   #endif
-                   )cpp";
-                out << "try{\n";
-                out << "for(const auto& env0 : *it) {\n";
                 if (!m.betweenGates.empty()) {
                     out << "if(!(";
                     emitConjunction(m.betweenGates, out);
@@ -771,6 +731,61 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 out << "for(const auto& env1 : range) {\n";
                 dispatch(m.inner->getOperation(), out);
                 out << "}\n";
+        }
+
+        /** The skipping form of a query; the caller emits the plain form as the fallback. */
+        void emitBatchSkipQuery(const Query& query, const BatchSkipPlan& plan, std::ostream& out) {
+            const auto& m = plan.m;
+            const std::string& F = plan.field;
+            const std::size_t K = m.keyCols.size();
+            const std::size_t W = m.payloadCols.size();
+            const std::string outerName = synthesiser.getRelationName(synthesiser.lookup(
+                    as<RelationOperation>(m.outer)->getRelation()));
+
+            const Operation* next = &query.getOperation();
+            std::vector<const Condition*> topConds;
+            if (const auto* filter = as<Filter>(query.getOperation())) {
+                next = &filter->getOperation();
+                topConds.push_back(&filter->getCondition());
+            }
+            (void)next;
+
+            std::stringstream preambleSS;
+            for (const ram::Relation* rel : synthesiser.getReferencedRelations(query.getOperation())) {
+                preambleSS << "CREATE_OP_CONTEXT(" << synthesiser.getOpContextName(*rel) << ","
+                           << synthesiser.getRelationName(*rel) << "->createContext());\n";
+            }
+
+            out << "[&](){\n";
+            if (!topConds.empty()) {
+                out << "{\n" << preambleSS.str() << "if(!(";
+                dispatch(*topConds[0], out);
+                out << ")) return;\n}\n";
+            }
+
+            const std::string keyT = "std::array<RamDomain," + std::to_string(K) + ">";
+            if (!m.outerIsPayload) {
+                // t0 = edge (delta), t1 = payload (index range per route)
+                const std::size_t R = plan.routeArity;
+                out << "auto part = " << outerName << "->partition();\n";
+                out << "BS_PROF(const uint64_t bsR0 = souffle::batchskip::nowNs();)\n";
+                out << "PARALLEL_START_IF(souffle::parallelWorthIt(part))\n";
+                out << preambleSS.str();
+                out << "souffle::batchskip::Local<" << W << "," << R << "> bsl;\n";
+                out << "BS_PROF(const uint64_t bsB0 = souffle::batchskip::nowNs();)\n";
+                out << R"cpp(
+                   #if defined _OPENMP && _OPENMP < 200805
+                           auto count = std::distance(part.begin(), part.end());
+                           auto base = part.begin();
+                           pfor_nowait(int index  = 0; index < count; index++) {
+                               auto it = base + index;
+                   #else
+                           pfor_nowait(auto it = part.begin(); it < part.end(); it++) {
+                   #endif
+                   )cpp";
+                out << "try{\n";
+                out << "for(const auto& env0 : *it) {\n";
+                emitEdgeSkipTuple(plan, out);
                 out << "}\n";
                 out << "} catch(std::exception &e) { signalHandler->error(e.what());}\n";
                 out << "}\n";
@@ -1311,6 +1326,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             const Query* query;
             bool loop;   // outer operation is a splittable parallel scan
             bool alone;  // keeps its own parallel region, but later rules may move ahead of it
+            const BatchSkipPlan* bs = nullptr;  // a batch-skip query that runs as a loop of the group
             std::set<std::string> reads, writes;
         };
 
@@ -1397,8 +1413,18 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             });
             bool loop = false;
             const char* alone = nullptr;
-            if (batchSkipPlans.count(query) > 0) {
-                alone = "batch-skip query";
+            const BatchSkipPlan* bs = nullptr;
+            if (auto it = batchSkipPlans.find(query); it != batchSkipPlans.end()) {
+                // its plain form is an ordinary scan; the skipping form joins the group too if its
+                // outer loop is that scan (edge delta), and otherwise runs alone before the group
+                if (bulkFeatureOn("batch-skip-groups") && nPar == 1 &&
+                        (isA<ParallelScan>(next) || isA<ParallelIndexScan>(next)) &&
+                        splittable(*as<TupleOperation>(next))) {
+                    bs = &it->second;
+                    loop = true;
+                } else {
+                    alone = "batch-skip query";
+                }
             } else if (nPar > 0) {
                 if (nPar != 1 || !(isA<ParallelScan>(next) || isA<ParallelIndexScan>(next))) {
                     alone = "parallel operation other than a scan";
@@ -1411,7 +1437,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             if (alone != nullptr && why != nullptr) {
                 *why = alone;
             }
-            RuleTask t{&stmt, dbg, query, loop, alone != nullptr, {}, {}};
+            RuleTask t{&stmt, dbg, query, loop, alone != nullptr, bs, {}, {}};
             bool nested = false;
             collectRelationUses(*query, t.reads, t.writes, nested);
             if (nested) {
@@ -1528,14 +1554,25 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     tasks.push_back("souffle::groupTask(rg_serial_" + id + ", rg_task_" + id + ")");
                     continue;
                 }
-                emitGroupLoop(*t.query, id, out);
+                emitGroupLoop(*t.query, id, out, t.bs);
                 tasks.push_back("souffle::groupTask(rg_loop_" + id + ", rg_task_" + id + ")");
             }
             out << "ruleGroup.run(" << join(tasks, ",\n") << ");\n";
+            // batch-skip bookkeeping, once per query and in order, as in the sequential program
+            for (std::size_t k = 0; k < group.size(); k++) {
+                if (const auto* bs = group[k].bs) {
+                    const std::string id = std::to_string(k);
+                    out << "BS_PROF(" << bs->field << ".profQuery(rg_bsqs_" << id
+                        << ", souffle::batchskip::nowNs() - rg_bsq0_" << id << ");)\n";
+                    out << bs->field << ".endQuery();\n";
+                    schedNote("batch-skip queries in groups");
+                }
+            }
             out << "}\n";
         }
 
-        void emitGroupLoop(const Query& query, const std::string& id, std::ostream& out) {
+        void emitGroupLoop(
+                const Query& query, const std::string& id, std::ostream& out, const BatchSkipPlan* bs = nullptr) {
             // the outer filter's conditions, split as in emitPlainQuery: those that need no
             // operation context, and those checked with the setup's own contexts
             const Operation* next = &query.getOperation();
@@ -1566,6 +1603,20 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
 
             const auto* rel = synthesiser.lookup(as<RelationOperation>(next)->getRelation());
             const auto relName = synthesiser.getRelationName(rel);
+            // batch skip: whether this query skips is decided before the group runs (useSkip reads
+            // only the rule's state from earlier queries); the skipping form of an edge-delta query
+            // whose outer loop is this scan runs in the group, any other skipping form alone
+            const bool skipInGroup =
+                    bs != nullptr && !bs->m.outerIsPayload && bs->m.outer == next && isA<ParallelScan>(next);
+            if (bs != nullptr) {
+                const std::string bsOuter = synthesiser.getRelationName(
+                        synthesiser.lookup(as<RelationOperation>(bs->m.outer)->getRelation()));
+                out << "BS_PROF(const uint64_t rg_bsq0_" << id << " = souffle::batchskip::nowNs();)\n";
+                out << "const bool rg_bsqs_" << id << " = " << bs->field << ".useSkip("
+                    << (bs->m.outerIsPayload ? "true" : "false") << ", " << bsOuter << "->size());\n";
+                schedNote(skipInGroup ? "batch-skip: skipping form in the group"
+                                      : "batch-skip: skipping form alone");
+            }
             out << "auto rg_part_" << id << " = [&]() {\n";
             out << "auto mk = [&]() {\n";
             if (const auto* piscan = as<ParallelIndexScan>(next)) {
@@ -1595,7 +1646,31 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             out << "}();\n";
             out << "souffle::SplittingLoop<std::decay_t<decltype(rg_part_" << id << ")>::value_type> rg_loop_"
                 << id << "(rg_part_" << id << ", ruleGroup.state());\n";
+            if (bs != nullptr && !skipInGroup) {
+                out << "rg_loop_" << id << ".setAlone(rg_bsqs_" << id << ");\n";
+            }
             out << "auto rg_task_" << id << " = [&](int mode) {\n";
+            if (bs != nullptr && !skipInGroup) {
+                // mode 3: the skipping form on its own, with its own parallel region
+                out << "if (mode == 3) {\n";
+                emitBatchSkipQuery(query, *bs, out);
+                out << "return;\n}\n";
+            }
+            if (skipInGroup) {
+                out << "if (rg_bsqs_" << id << ") {\n";
+                out << contexts;
+                out << "souffle::batchskip::Local<" << bs->m.payloadCols.size() << "," << bs->routeArity
+                    << "> bsl;\n";
+                out << "rg_loop_" << id << ".step(mode, [&](auto& blk) {\n";
+                out << "try{\n";
+                out << "for(const auto& env0 : blk) {\n";
+                emitEdgeSkipTuple(*bs, out);
+                out << "}\n";
+                out << "} catch(std::exception &e) { signalHandler->error(e.what());}\n";
+                out << "});\n";
+                out << bs->field << ".merge(bsl);\n";
+                out << "return;\n}\n";
+            }
             groupLoopName = "rg_loop_" + id;
             dispatch(*next, out);
             groupLoopName.clear();

@@ -1,0 +1,47 @@
+// Batch skip in concurrent rule groups (docs/parallel-eval.md, item 9): in compiled programs the
+// batch-skip queries of a round run in the round's rule group, with the other rules. The
+// edge-delta versions (plan 1:(2,1)) skip inside the group; the payload-delta versions run their
+// skipping form alone, before the group. One payload relation has the set layout, one is a B-tree.
+// The outputs must equal the interpreter's.
+
+.pragma "jobs" "8"
+
+.decl Alloc(v:number, h:number)
+.decl Call(to:number, from:number, recv:number)
+.decl HType(h:number, t:number)
+.decl Ok(t:number)
+.decl VPT(h:number, v:number) setlayout(v)
+.decl Assign(to:number, from:number)
+.decl VPT2(h:number, v:number)
+.decl Assign2(to:number, from:number)
+.decl Seen(h:number)
+.decl Count(r:symbol, n:number)
+.decl VPTs(h:number, v:number)
+.decl VPT2s(h:number, v:number)
+.output VPTs, Assign, VPT2s, Assign2, Seen, Count
+
+Alloc(v, v * 7 % 300) :- v = range(0, 6000).
+Call(to, from, r) :- from = range(0, 6000), to = (from * 13 + 5) % 6000, r = (from * 3) % 6000.
+Call(to, from, r) :- from = range(0, 6000), to = (from * 7 + 1) % 6000, r = (from + 11) % 6000.
+Call(to, from, r) :- from = range(0, 6000), to = (from / 3), r = from.
+HType(h, h % 5) :- h = range(0, 300).
+Ok(t) :- t = range(0, 4).
+
+VPT(h, v) :- Alloc(v, h).
+Assign(to, from) :- Call(to, from, r), VPT(h, r), HType(h, t), Ok(t).
+VPT(h, to) :- VPT(h, from), Assign(to, from).
+.plan 1:(2,1)
+
+VPT2(h, v) :- Alloc(v, h), h % 2 = 0.
+Assign2(to, from) :- Call(to, from, r), VPT2(h, r), HType(h, t), t != 1.
+VPT2(h, to) :- VPT2(h, from), Assign2(to, from).
+.plan 1:(2,1)
+
+Seen(h) :- VPT(h, _), VPT2(h, _).
+
+VPTs(h, v) :- VPT(h, v), v % 97 = 0.
+VPT2s(h, v) :- VPT2(h, v), (v + h) % 89 = 0.
+
+Count("VPT", n) :- n = count : VPT(_, _).
+Count("VPT2", n) :- n = count : VPT2(_, _).
+Count("Seen", n) :- n = count : Seen(_).

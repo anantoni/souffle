@@ -682,6 +682,9 @@ std::vector<MainOption> getMainOptions() {
       {"no-concurrent-rules", nextOptChar++, "", "", false,
           "Compiled programs: run each rule in its own parallel region instead of running the "
           "independent rules of a round concurrently in one."},
+      {"no-batch-skip-groups", nextOptChar++, "", "", false,
+          "Compiled programs: batch-skip queries keep their own parallel region instead of joining "
+          "the concurrent rule groups."},
       {"no-bulk-groups", nextOptChar++, "", "", false,
           "Compiled programs: run independent flushes and merges one after another instead of "
           "concurrently."},

@@ -373,9 +373,27 @@ public:
         return parallelWorthIt(part);
     }
 
-    /** Runs the loop on its own, in its own parallel region; fn(2) is the per-thread body. */
+    /**
+     * A loop of a RuleGroup that must not run in the group's region (decided at run time, before
+     * the group runs): the group runs it on its own first, through fn(3), which opens its own
+     * parallel region if it needs one.
+     */
+    void setAlone(bool a) {
+        alone = a;
+    }
+
+    /** Whether the loop runs in the group's region. */
+    bool joins() const {
+        return !alone;
+    }
+
+    /** Runs the loop on its own; fn(2) is the per-thread body in a region of its own. */
     template <class Fn>
     void runAlone(Fn& fn) {
+        if (alone) {
+            fn(3);
+            return;
+        }
 #pragma omp parallel if (worthForking())
         { fn(2); }
     }
@@ -471,6 +489,7 @@ private:
 
     const std::vector<Chunk>& part;
     const std::size_t block;
+    bool alone = false;
     SplitState own;
     SplitState* const st;
     alignas(hardware_destructive_interference_size) std::atomic<std::size_t> next{0};
@@ -506,6 +525,9 @@ public:
     }
     bool worthForking() const {
         return false;
+    }
+    bool joins() const {
+        return true;
     }
     template <class Fn>
     void runAlone(Fn& fn) {
@@ -552,7 +574,14 @@ public:
             (tasks.obj.runAlone(tasks.fn), ...);
             return;
         }
-        const bool fork = (tasks.obj.worthForking() || ...);
+        // tasks that must run on their own go first; they conflict with no task of the group
+        auto aloneFirst = [](auto& t) {
+            if (!t.obj.joins()) {
+                t.obj.runAlone(t.fn);
+            }
+        };
+        (aloneFirst(tasks), ...);
+        const bool fork = ((tasks.obj.joins() && tasks.obj.worthForking()) || ...);
 #pragma omp parallel if (fork)
         { team(tasks...); }
     }
@@ -561,7 +590,12 @@ private:
     template <class... Tasks>
     void team(Tasks&... tasks) {
         st.working.fetch_add(1);
-        (tasks.fn(0), ...);
+        auto take = [](auto& t) {
+            if (t.obj.joins()) {
+                t.fn(0);
+            }
+        };
+        (take(tasks), ...);
         st.stopWorking();
         st.idle.fetch_add(1);
         unsigned spins = 0;
@@ -569,7 +603,7 @@ private:
             if (st.offered.load() > 0) {
                 bool any = false;
                 auto help = [&](auto& t) {
-                    if (t.obj.hasOffers()) {
+                    if (t.obj.joins() && t.obj.hasOffers()) {
                         st.idle.fetch_sub(1);
                         t.fn(1);
                         st.idle.fetch_add(1);
