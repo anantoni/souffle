@@ -1520,7 +1520,10 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     out << "souffle::SerialTask rg_serial_" << id << ";\n";
                     out << "auto rg_task_" << id << " = [&](int mode) {\n";
                     out << "if (!rg_serial_" << id << ".take(mode)) return;\n";
+                    // inside the group's parallel region an exception must not leave the thread
+                    out << "try{\n";
                     dispatch(*t.query, out);
+                    out << "} catch(std::exception &e) { signalHandler->error(e.what());}\n";
                     out << "};\n";
                     tasks.push_back("souffle::groupTask(rg_serial_" + id + ", rg_task_" + id + ")");
                     continue;
