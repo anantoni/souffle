@@ -99,9 +99,49 @@ per thread (`souffle/utility/ThreadPlacement.h`).
   `SOUFFLE_PAR_MIN_TUPLES` outer tuples (default 1, so it forks whenever there
   is any work). Tuples are counted only up to the threshold.
 
+### 5. Splitting loops (compiled programs)
+
+On the big Doop cases (eclipse-1cs, spring-2objH, h2-1cs) only 9 to 13 of 16
+cores were busy. A per-loop trace showed why: at the end of a rule loop one
+partition chunk was still running while the other threads waited at the
+region's barrier.
+
+- `partition()` cuts the outer relation into about 400 chunks of equal tuple
+  counts, and `omp for schedule(dynamic)` hands them out.
+- The cost per outer tuple is very uneven. Outer tuples whose join keys have
+  large inner ranges sit next to each other in index order, so a few chunks
+  hold most of the work.
+- On spring-2objH (16 threads, 230 s traced run), the rule loops lost 72 s
+  against perfect balance. 63 s of that was one chunk running longer than the
+  fair share of its loop. No single outer tuple was the problem (1.2 s).
+- Most of it came from one rule version: `VarPointsTo` with delta
+  `VarPointsTo` joined with `HeapInterproceduralAssign`, 79 s wall for
+  17 s of work per thread.
+
+Parallel scans now run as a `souffle::SplittingLoop`
+(`souffle/utility/ParallelUtil.h`):
+
+- Threads take whole chunks from a shared counter, as before.
+- A chunk is processed in blocks of `SOUFFLE_PAR_SPLIT_BLOCK` outer tuples
+  (default 2).
+- After each block the thread checks whether threads are idle, meaning all
+  chunks are taken. If fewer ranges are on offer than threads are idle, it
+  hands the upper half of its remaining range to the pool.
+- It does so only if that half holds at least 50 µs of work, estimated from
+  the pace of the range so far. Below that, the hand-over costs more than it
+  saves; without this check spring-ci was 4% slower.
+- Idle threads take ranges from the pool and split them again in the same
+  way. They spin briefly, then sleep on a condition variable that new offers
+  and the last working thread signal.
+- Every outer tuple is processed exactly once. A loop whose body contains a
+  `Break` keeps the old chunk loop, because a break would then end a block
+  instead of a chunk.
+
+This is not Doop-specific: it reacts to time, not to keys or relations.
+
 ### Interpreter coverage
 
-The interpreter gets items 3 and 4. It does not get the partitioned merge or the
+The interpreter gets items 3 and 4, not item 5. It does not get the partitioned merge or the
 insert buffers, because it uses its own relation classes.
 
 ## Switches
@@ -114,6 +154,8 @@ insert buffers, because it uses its own relation classes.
 | `SOUFFLE_THREAD_PLACEMENT=off` (run time) | no thread placement; also off when `OMP_PROC_BIND`, `OMP_PLACES` or `GOMP_CPU_AFFINITY` is set |
 | `SOUFFLE_PAR_MIN_TUPLES=n` (run time) | fork a parallel loop only with at least n outer tuples (default 1) |
 | `SOUFFLE_PAR_MIN_CHUNKS=n` (run time) | fork a parallel loop only with at least n chunks (default 0) |
+| `--no-split-loops` (souffle, when compiling) | parallel scans hand out whole chunks only, as before |
+| `SOUFFLE_PAR_SPLIT_BLOCK=n` (run time) | outer tuples per block of a splitting loop (default 2); 0 turns splitting off |
 | `GOMP_SPINCOUNT=10000` (run time, GCC OpenMP) | optional, not a default: threads spin briefly before sleeping, which speeds up the many short parallel regions at the cost of CPU time |
 
 ## Measurements
@@ -186,6 +228,30 @@ setting for these programs.
 | this branch, `--no-insert-buffers --no-partitioned-merge`, `SOUFFLE_THREAD_PLACEMENT=off` | 52.8 |
 | new (defaults) | 40.7 |
 
+### Splitting loops on the big Doop cases
+
+Cores 48-63 (`numactl -m 0`) at 16 threads; cores 48-63 plus their SMT
+siblings 176-191 at 32 threads, so 32 threads share 16 physical cores here.
+`OMP_WAIT_POLICY=passive`, `--io-jobs=16`. Wall-clock seconds, median of 3.
+"combined" is the branch before item 5. Every run's outputs have the same row
+sets as combined.
+
+| case | threads | combined | with item 5 | busy cores before -> after |
+|---|---|---|---|---|
+| spring 2-object-sensitive+heap | 16 | 215.7 | 154.2 | 9.9 -> 13.8 |
+| eclipse 1-call-site-sensitive | 16 | 287.3 | 225.3 | 9.1 -> 12.0 |
+| h2 1-call-site-sensitive | 16 | 174.1 | 146.6 | 10.6 -> 12.8 |
+| spring 2-object-sensitive+heap | 32 | 184.6 | 117.9 | 15.1 -> 24.7 |
+| eclipse 1-call-site-sensitive | 32 | 262.3 | 184.9 | 13.2 -> 20.1 |
+| sunflow 1-object-sensitive | 16 | 15.1 | 14.5 | 9.3 -> 10.2 |
+| spring context-insensitive | 16 | 16.5 | 16.5 | 10.0 -> 10.6 |
+
+Peak memory does not change.
+
+What is left on eclipse at 32 threads (traced run, 188 s): rule loops lose
+20 s against perfect balance (107 s before), merges and flushes 13 s, and 43 s
+are outside both, 24 s of it waiting for the output files to be written.
+
 ## Tests
 
 - The full test suite passes in three runs:
@@ -196,3 +262,6 @@ setting for these programs.
 - The unit test `test_bulk_insert` checks flushes and merges against `std::set`.
   It uses a relation with a full master index, a second full index and a partial
   multiset index, at sizes from 0 to 200,000, with duplicates and overlap.
+- The unit test `test_split_loop` checks that a `SplittingLoop` passes every
+  tuple exactly once, for chunk counts, block sizes and thread counts, and that
+  a loop with its cost in one chunk gets split.
