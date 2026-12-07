@@ -38,6 +38,8 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdlib>
+#include <functional>
+#include <string>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -338,6 +340,222 @@ void merge(Dst& dst, const Src& src) {
     Lanes<Tuple> lanes(static_cast<std::size_t>(T));
     detail::partitionedInsert(dst, lanes, &part);
 }
+
+
+namespace detail {
+
+/**
+ * The partitioned insert as OpenMP tasks: the same phases as partitionedInsert(), each a task
+ * loop, called from a task inside a parallel region of lanes.size() threads. While a phase of
+ * one operation waits for its last range, the other threads run tasks of other operations.
+ */
+template <class Rel, class Tuple, class Part>
+void partitionedInsertTasked(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
+#ifdef _OPENMP
+    constexpr std::size_t K = Rel::BulkIndexCount;
+    constexpr std::size_t M = Rel::BulkMasterIndex;
+    const std::size_t T = lanes.size();
+    const std::size_t P = T;
+
+    std::vector<Tuple> masterSplit;
+    std::vector<std::vector<std::vector<Tuple>>> buckets(T, std::vector<std::vector<Tuple>>(P));
+    Lanes<Tuple> runs(P);
+    std::vector<std::vector<Tuple>> split(K);
+    std::vector<std::vector<std::vector<std::vector<Tuple>>>> sbuckets(K);
+
+    if (part != nullptr) {
+        // copy the chunks into the lane of the thread that runs the task
+#pragma omp taskloop default(shared) grainsize(1)
+        for (std::size_t c = 0; c < part->size(); c++) {
+            auto& mine = lanes[static_cast<std::size_t>(threadIndex())].v;
+            for (const auto& x : (*part)[c]) {
+                mine.push_back(x);
+            }
+        }
+    }
+    rel.bulkWithIndex(M, [&](auto& /* ind */, const auto& cmp) { sampleSplitters(masterSplit, lanes, P, cmp); });
+    for (std::size_t k = 0; k < K; k++) {
+        if (k != M) {
+            sbuckets[k].assign(P, std::vector<std::vector<Tuple>>(P));
+        }
+    }
+#pragma omp taskloop default(shared) grainsize(1)
+    for (std::size_t l = 0; l < T; l++) {
+        rel.bulkWithIndex(M, [&](auto& /* ind */, const auto& cmp) {
+            auto& mine = buckets[l];
+            for (const Tuple& x : lanes[l].v) {
+                mine[bucketOf(masterSplit, x, cmp)].push_back(x);
+            }
+        });
+        lanes[l].v.clear();
+    }
+#pragma omp taskloop default(shared) grainsize(1)
+    for (std::size_t p = 0; p < P; p++) {
+        auto& run = runs[p].v;
+        gather(run, buckets, p);
+        rel.bulkWithIndex(M, [&](auto& ind, const auto& cmp) {
+            using Ind = std::remove_reference_t<decltype(ind)>;
+            sortRun(run, cmp);
+            typename Ind::operation_hints hints;
+            std::size_t w = 0;
+            for (std::size_t i = 0; i < run.size(); i++) {
+                if (ind.insert(run[i], hints)) {
+                    run[w++] = run[i];
+                }
+            }
+            run.resize(w);
+        });
+    }
+    if constexpr (K > 1) {
+        for (std::size_t k = 0; k < K; k++) {
+            if (k != M) {
+                rel.bulkWithIndex(k, [&](auto& /* ind */, const auto& cmp) { sampleSplitters(split[k], runs, P, cmp); });
+            }
+        }
+#pragma omp taskloop default(shared) grainsize(1)
+        for (std::size_t p = 0; p < P; p++) {
+            for (std::size_t k = 0; k < K; k++) {
+                if (k == M) {
+                    continue;
+                }
+                rel.bulkWithIndex(k, [&](auto& /* ind */, const auto& cmp) {
+                    auto& mine = sbuckets[k][p];
+                    for (const Tuple& x : runs[p].v) {
+                        mine[bucketOf(split[k], x, cmp)].push_back(x);
+                    }
+                });
+            }
+        }
+#pragma omp taskloop default(shared) grainsize(1)
+        for (std::size_t kq = 0; kq < K * P; kq++) {
+            const std::size_t k = kq / P;
+            const std::size_t q = kq % P;
+            if (k == M) {
+                continue;
+            }
+            std::vector<Tuple> run;
+            gather(run, sbuckets[k], q);
+            rel.bulkWithIndex(k, [&](auto& ind, const auto& cmp) {
+                using Ind = std::remove_reference_t<decltype(ind)>;
+                sortRun(run, cmp);
+                typename Ind::operation_hints hints;
+                for (const Tuple& x : run) {
+                    ind.insert(x, hints);
+                }
+            });
+        }
+    }
+#else
+    partitionedInsert(rel, lanes, part);
+#endif
+}
+
+}  // namespace detail
+
+/**
+ * Independent flushes and merges, run at the same time. The synthesiser groups operations
+ * that write different relations and read no relation another one writes. run() starts one
+ * parallel region with one task per operation; the phases of each operation are task loops,
+ * so a thread that is done with one operation's phase works on another operation instead of
+ * waiting at a barrier. With SOUFFLE_BULK_GROUP=0, or one thread, they run one after another.
+ */
+class Group {
+public:
+    template <class Rel, class Tuple>
+    void flush(Rel& rel, InsertBuffer<Tuple>& buf) {
+        ops.push_back([&rel, &buf](bool tasked) {
+            if (!tasked) {
+                bulk::flush(rel, buf);
+                return;
+            }
+            auto& lanes = buf.getLanes();
+            std::size_t n = 0;
+            for (const auto& l : lanes) {
+                n += l.v.size();
+            }
+            if (n == 0) {
+                return;
+            }
+            if (n < std::max<std::size_t>(minParallelTuples(), 2) || lanes.size() < 2) {
+                auto ctx = rel.createContext();
+                for (auto& l : lanes) {
+                    for (const Tuple& x : l.v) {
+                        rel.insert(x, ctx);
+                    }
+                    l.v.clear();
+                }
+                return;
+            }
+            detail::partitionedInsertTasked(rel, lanes, static_cast<const std::vector<std::vector<Tuple>>*>(nullptr));
+        });
+    }
+
+    template <class Dst, class Src>
+    void merge(Dst& dst, const Src& src) {
+        ops.push_back([&dst, &src](bool tasked) {
+            if (!tasked) {
+                bulk::merge(dst, src);
+                return;
+            }
+            using Tuple = typename Dst::t_tuple;
+            const std::size_t minTuples = std::max<std::size_t>(minParallelTuples(), 2);
+            auto part = src.partition();
+            std::size_t n = 0;
+            for (const auto& chunk : part) {
+                for (auto it = chunk.begin(); it != chunk.end() && n < minTuples; ++it) {
+                    n++;
+                }
+                if (n >= minTuples) {
+                    break;
+                }
+            }
+            if (n == 0) {
+                return;
+            }
+            if (n < minTuples) {
+                auto ctx = dst.createContext();
+                for (const auto& x : src) {
+                    dst.insert(x, ctx);
+                }
+                return;
+            }
+            Lanes<Tuple> lanes(static_cast<std::size_t>(maxThreads()));
+            detail::partitionedInsertTasked(dst, lanes, &part);
+        });
+    }
+
+    /** Run all operations; must be called outside of a parallel region. */
+    void run() {
+        const int T = maxThreads();
+        if (ops.size() < 2 || T < 2 || !enabled()) {
+            for (auto& op : ops) {
+                op(false);
+            }
+            return;
+        }
+#ifdef _OPENMP
+#pragma omp parallel num_threads(T)
+#pragma omp single
+        {
+            for (std::size_t i = 0; i < ops.size(); i++) {
+#pragma omp task default(shared) firstprivate(i)
+                ops[i](true);
+            }
+        }
+#endif
+    }
+
+    static bool enabled() {
+        static const bool on = [] {
+            const char* e = std::getenv("SOUFFLE_BULK_GROUP");
+            return e == nullptr || std::string(e) != "0";
+        }();
+        return on;
+    }
+
+private:
+    std::vector<std::function<void(bool)>> ops;
+};
 
 }  // namespace bulk
 }  // namespace souffle

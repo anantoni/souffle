@@ -679,6 +679,9 @@ std::vector<MainOption> getMainOptions() {
       {"no-batch-skip", nextOptChar++, "", "", false,
           "Compiled programs: never skip a push of a payload set into a target that already received "
           "the same set (see docs/batch-skip.md)."},
+      {"no-bulk-groups", nextOptChar++, "", "", false,
+          "Compiled programs: run independent flushes and merges one after another instead of "
+          "concurrently."},
       {"no-split-loops", nextOptChar++, "", "", false,
           "Compiled programs: parallel scans hand out whole partition chunks only, instead of "
           "splitting a running chunk when threads are idle."},

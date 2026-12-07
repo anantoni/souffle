@@ -1237,10 +1237,113 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
 
         void visit_(type_identity<Sequence>, const Sequence& seq, std::ostream& out) override {
             PRINT_BEGIN_COMMENT(out);
-            for (const auto& cur : seq.getStatements()) {
-                dispatch(*cur, out);
+            const auto stmts = seq.getStatements();
+            std::size_t i = 0;
+            while (i < stmts.size()) {
+                std::size_t j = i;
+                while (j < stmts.size() && bulkFeatureOn("bulk-groups") && mergeSwapOrClear(*stmts[j])) {
+                    j++;
+                }
+                if (j - i >= 2) {
+                    emitMergeRun(stmts, i, j, out);
+                    i = j;
+                } else {
+                    dispatch(*stmts[i], out);
+                    i++;
+                }
             }
             PRINT_END_COMMENT(out);
+        }
+
+        /** Relations a statement of a merge run reads or writes (RAM names). */
+        struct RunAccess {
+            std::set<std::string> reads, writes;
+            std::optional<std::pair<std::string, std::string>> merge;  // C++ names of dst, src
+        };
+
+        /** The access sets of a merge (bulk merge query), swap or clear; nullopt for anything else. */
+        std::optional<RunAccess> runAccess(const Statement& stmt) const {
+            RunAccess acc;
+            if (const auto* query = as<Query>(stmt)) {
+                auto m = matchMerge(*query);
+                if (!m) {
+                    return std::nullopt;
+                }
+                const auto* scan = as<Scan>(&query->getOperation());
+                const auto* ins = as<Insert>(&scan->getOperation());
+                acc.reads.insert(scan->getRelation());
+                acc.writes.insert(ins->getRelation());
+                acc.merge = m;
+                return acc;
+            }
+            if (const auto* swap = as<Swap>(stmt)) {
+                acc.writes.insert(swap->getFirstRelation());
+                acc.writes.insert(swap->getSecondRelation());
+                return acc;
+            }
+            if (const auto* clear = as<Clear>(stmt)) {
+                acc.writes.insert(clear->getRelation());
+                return acc;
+            }
+            return std::nullopt;
+        }
+
+        bool mergeSwapOrClear(const Statement& stmt) const {
+            return runAccess(stmt).has_value();
+        }
+
+        /** True if a and b touch a common relation that at least one of them writes. */
+        static bool conflict(const RunAccess& a, const RunAccess& b) {
+            auto hits = [](const std::set<std::string>& x, const std::set<std::string>& y) {
+                for (const auto& r : x) {
+                    if (y.count(r) > 0) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            return hits(a.writes, b.writes) || hits(a.writes, b.reads) || hits(a.reads, b.writes);
+        }
+
+        /**
+         * Emit statements [i, j) of a run of merges, swaps and clears. Every merge that does not
+         * conflict with the statements kept before it, nor with the merges already in the group,
+         * moves into one souffle::bulk::Group and runs concurrently with the others. The other
+         * statements follow in their original order.
+         */
+        void emitMergeRun(const std::vector<Statement*>& stmts, std::size_t i, std::size_t j, std::ostream& out) {
+            std::vector<RunAccess> group;
+            std::vector<std::pair<const Statement*, RunAccess>> kept;
+            for (std::size_t k = i; k < j; k++) {
+                auto acc = *runAccess(*stmts[k]);
+                bool movable = acc.merge.has_value();
+                for (const auto& kp : kept) {
+                    movable = movable && !conflict(acc, kp.second);
+                }
+                for (const auto& g : group) {
+                    movable = movable && !conflict(acc, g);
+                }
+                if (movable) {
+                    group.push_back(acc);
+                } else {
+                    kept.emplace_back(&*stmts[k], acc);
+                }
+            }
+            if (group.size() < 2) {
+                for (std::size_t k = i; k < j; k++) {
+                    dispatch(*stmts[k], out);
+                }
+                return;
+            }
+            synthesiser.currentClass->addInclude("\"souffle/datastructure/BulkInsert.h\"");
+            out << "{\nsouffle::bulk::Group bulkGroup;\n";
+            for (const auto& g : group) {
+                out << "bulkGroup.merge(*" << g.merge->first << ", *" << g.merge->second << ");\n";
+            }
+            out << "bulkGroup.run();\n}\n";
+            for (const auto& kp : kept) {
+                dispatch(*kp.first, out);
+            }
         }
 
         void visit_(type_identity<Parallel>, const Parallel& parallel, std::ostream& out) override {
@@ -1340,8 +1443,17 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
         void visit_(type_identity<Exit>, const Exit& exit, std::ostream& out) override {
             PRINT_BEGIN_COMMENT(out);
             if (auto it = flushBeforeExit.find(&exit); it != flushBeforeExit.end()) {
+                // each buffer belongs to its own relation, so the flushes are independent
+                const bool group = it->second.size() > 1 && bulkFeatureOn("bulk-groups");
+                if (group) {
+                    out << "{\nsouffle::bulk::Group bulkGroup;\n";
+                }
                 for (const auto& [relName, buf] : it->second) {
-                    out << "souffle::bulk::flush(*" << relName << ", " << buf << ");\n";
+                    out << (group ? "bulkGroup.flush(*" : "souffle::bulk::flush(*") << relName << ", " << buf
+                        << ");\n";
+                }
+                if (group) {
+                    out << "bulkGroup.run();\n}\n";
                 }
             }
             out << "if(";

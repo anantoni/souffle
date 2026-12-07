@@ -204,6 +204,57 @@ TEST(BulkInsert, Merge) {
     }
 }
 
+TEST(BulkInsert, Group) {
+#ifdef _OPENMP
+    omp_set_num_threads(8);
+#endif
+    // several flushes and merges of different sizes in one group, against std::set
+    const std::vector<std::size_t> sizes = {0, 1, 10, 1000, 5000, 200000};
+    const std::size_t R = sizes.size();
+    std::vector<Rel> flushRels(R), mergeDst(R), mergeSrc(R);
+    std::vector<bulk::InsertBuffer<t_tuple>> bufs(R);
+    std::vector<std::set<t_tuple>> flushExp(R), mergeExp(R);
+    for (std::size_t r = 0; r < R; r++) {
+        const std::size_t n = sizes[r];
+        auto tuples = randomTuples(n, static_cast<unsigned>(17 * n + r), 300);
+        auto ctx = flushRels[r].createContext();
+        for (std::size_t i = 0; i < n / 4; i++) {
+            flushRels[r].insert(tuples[i], ctx);
+        }
+        auto& buf = bufs[r];
+#pragma omp parallel for schedule(dynamic, 64)
+        for (std::size_t i = 0; i < n; i++) {
+            buf.push(tuples[i]);
+        }
+        flushExp[r].insert(tuples.begin(), tuples.end());
+
+        auto src = randomTuples(n, static_cast<unsigned>(5 * n + r), 200);
+        auto cs = mergeSrc[r].createContext();
+        auto cd = mergeDst[r].createContext();
+        for (std::size_t i = 0; i < n; i++) {
+            mergeSrc[r].insert(src[i], cs);
+            if (i % 3 == 0) {
+                mergeDst[r].insert(src[i], cd);
+            }
+        }
+        mergeExp[r].insert(src.begin(), src.end());
+    }
+    bulk::Group group;
+    for (std::size_t r = 0; r < R; r++) {
+        group.flush(flushRels[r], bufs[r]);
+        group.merge(mergeDst[r], mergeSrc[r]);
+    }
+    group.run();
+    for (std::size_t r = 0; r < R; r++) {
+        EXPECT_TRUE(relationHolds(flushRels[r], flushExp[r]));
+        EXPECT_TRUE(relationHolds(mergeDst[r], mergeExp[r]));
+        EXPECT_TRUE(relationHolds(mergeSrc[r], mergeExp[r]));
+        for (auto& l : bufs[r].getLanes()) {
+            EXPECT_TRUE(l.v.empty());
+        }
+    }
+}
+
 TEST(ParallelUtil, WorthIt) {
     Rel rel;
     auto ctx = rel.createContext();
