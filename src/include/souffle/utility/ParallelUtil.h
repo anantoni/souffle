@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "souffle/utility/Iteration.h"
 #include <atomic>
 #include <cassert>
 #include <cstddef>
@@ -27,6 +28,8 @@
 #include <mutex>
 #include <new>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 // https://bugs.llvm.org/show_bug.cgi?id=41423
@@ -235,6 +238,10 @@ inline std::size_t parallelSplitBlock() {
  */
 template <class Chunk>
 class SplittingLoop {
+    /** A sub-range of a chunk; chunk types need not be constructible from two iterators. */
+    using Iter = std::decay_t<decltype(std::declval<const Chunk&>().begin())>;
+    using Sub = range<Iter>;
+
 public:
     explicit SplittingLoop(const std::vector<Chunk>& part, std::size_t block = parallelSplitBlock())
             : part(part), block(block) {}
@@ -248,7 +255,7 @@ public:
     void run(Body&& body) {
         working.fetch_add(1);
         for (std::size_t i = next.fetch_add(1); i < part.size(); i = next.fetch_add(1)) {
-            process(part[i], body);
+            process(Sub(part[i].begin(), part[i].end()), body);
         }
         stopWorking();
         if (block == 0) {
@@ -260,7 +267,7 @@ public:
             if (offered.load() > 0) {
                 std::unique_lock<std::mutex> lock(mutex);
                 if (!pool.empty()) {
-                    Chunk c = pool.back();
+                    Sub c = pool.back();
                     pool.pop_back();
                     working.fetch_add(1);
                     offered.fetch_sub(1);
@@ -295,9 +302,9 @@ public:
 
 private:
     template <class Body>
-    void process(const Chunk& chunk, Body& body) {
+    void process(const Sub& chunk, Body& body) {
         if (block == 0) {
-            Chunk all(chunk.begin(), chunk.end());
+            Sub all(chunk.begin(), chunk.end());
             body(all);
             return;
         }
@@ -313,7 +320,7 @@ private:
             for (; k < block && stop != end; ++k) {
                 ++stop;
             }
-            Chunk blk(cur, stop);
+            Sub blk(cur, stop);
             body(blk);
             cur = stop;
             done += k;
@@ -343,14 +350,14 @@ private:
             for (std::size_t j = 0; j < left - left / 2; ++j) {
                 ++mid;
             }
-            offer(Chunk(mid, end));
+            offer(Sub(mid, end));
             end = mid;
             left -= left / 2;
         }
     }
 
     /** Puts a range into the pool and wakes a sleeping idle thread. */
-    void offer(Chunk&& c) {
+    void offer(Sub&& c) {
         std::lock_guard<std::mutex> lock(mutex);
         pool.push_back(std::move(c));
         ++pool_pushes;
@@ -390,7 +397,7 @@ private:
     std::atomic<int> sleepers{0};
     std::mutex mutex;
     std::condition_variable wakeup;
-    std::vector<Chunk> pool;
+    std::vector<Sub> pool;
     std::size_t pool_pushes = 0;
 };
 }  // namespace souffle
