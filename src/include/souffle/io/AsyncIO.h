@@ -305,7 +305,9 @@ public:
             addTime(storeWait, t0);
             checkErrors();
         }
-        auto task = pool->submit([this, fn = std::move(fn)]() {
+        const double submittedAt = seconds(startTime);
+        std::string storeName = d.count("name") > 0 ? d.at("name") : path;
+        auto task = pool->submit([this, fn = std::move(fn), submittedAt, storeName]() {
             const auto t0 = Clock::now();
             try {
                 fn();
@@ -317,6 +319,10 @@ public:
             std::lock_guard<std::mutex> lock(statsMutex);
             ++storeCount;
             storeBusy += seconds(t0);
+            if (statsLevel >= 2) {
+                const double end = seconds(startTime);
+                storeTimes.push_back({submittedAt, end - seconds(t0), end, storeName});
+            }
         });
         relTasks[rel].push_back(task);
         pathTasks[path] = task;
@@ -659,6 +665,16 @@ private:
                         loadTimes[i].first);
                 std::cerr << buf;
             }
+            // the slowest stores, with the times they were queued, started and done (seconds since start)
+            std::sort(storeTimes.begin(), storeTimes.end(), [](const StoreTime& x, const StoreTime& y) {
+                return x.done - x.started > y.done - y.started;
+            });
+            for (std::size_t i = 0; i < storeTimes.size() && i < 8; ++i) {
+                const auto& st = storeTimes[i];
+                std::snprintf(buf, sizeof(buf), "io-stats: store %s queued %.3f started %.3f done %.3f\n",
+                        st.name.c_str(), st.queued, st.started, st.done);
+                std::cerr << buf;
+            }
         }
     }
 
@@ -680,6 +696,11 @@ private:
     const bool statsEnabled;
     const int statsLevel;
     std::vector<std::pair<double, std::string>> loadTimes;
+    struct StoreTime {
+        double queued, started, done;
+        std::string name;
+    };
+    std::vector<StoreTime> storeTimes;
     std::mutex statsMutex;
     std::size_t loadCount = 0;
     std::size_t storeCount = 0;

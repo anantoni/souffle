@@ -22,6 +22,10 @@
 #include "souffle/utility/MiscUtil.h"
 #include "souffle/utility/json11.h"
 #include <cassert>
+#include <condition_variable>
+#include <exception>
+#include <mutex>
+#include <thread>
 #include <cstddef>
 #include <deque>
 #include <iomanip>
@@ -99,55 +103,109 @@ protected:
     /**
      * Copy the relation into blocks, format the blocks on the IO pool in parallel and
      * write them in order: the output is the same as writing tuple by tuple.
+     *
+     * Three stages run at once: this thread copies tuples into blocks, pool workers
+     * format them, and a writer thread writes the formatted blocks in order. The writer
+     * is not a pool worker, so it never stops writing to help with formatting: for a big
+     * relation, writing one file is the bottleneck.
      */
     template <typename T>
     void writeAllBlocks(const T& relation, IOPool& pool) {
         const std::size_t rowsPerBlock = blockRows();
         const std::size_t maxInFlight = 2 * pool.size() + 2;
-        std::deque<std::pair<std::shared_ptr<Block>, IOPool::TaskPtr>> inFlight;
+        using Entry = std::pair<std::shared_ptr<Block>, IOPool::TaskPtr>;
+        std::deque<Entry> inFlight;
+        std::mutex mutex;
+        std::condition_variable changed;
+        bool producerDone = false;
+        bool writerFailed = false;
+        std::exception_ptr writerError;
+
+        std::thread writer([&]() {
+            try {
+                while (true) {
+                    Entry entry;
+                    {
+                        std::unique_lock<std::mutex> lock(mutex);
+                        changed.wait(lock, [&] { return !inFlight.empty() || producerDone; });
+                        if (inFlight.empty()) {
+                            return;
+                        }
+                        entry = inFlight.front();
+                    }
+                    pool.wait(entry.second);
+                    if (entry.second->error()) {
+                        std::rethrow_exception(entry.second->error());
+                    }
+                    writeBlock(*entry.first);
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        inFlight.pop_front();
+                    }
+                    changed.notify_all();
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lock(mutex);
+                writerError = std::current_exception();
+                writerFailed = true;
+                changed.notify_all();
+            }
+        });
+
         auto newBlock = [&]() {
             auto block = std::make_shared<Block>();
             block->data.reserve(rowsPerBlock * arity);
             return block;
         };
-        auto writeFront = [&]() {
-            auto [block, task] = std::move(inFlight.front());
-            inFlight.pop_front();
-            pool.wait(task);
-            if (task->error()) {
-                std::rethrow_exception(task->error());
-            }
-            writeBlock(*block);
-        };
+        // queue a block for formatting and writing; false if the writer has failed
         auto submit = [&](std::shared_ptr<Block> block) {
             auto task = pool.submit([this, block]() { formatBlock(*block); }, true);
+            std::unique_lock<std::mutex> lock(mutex);
             inFlight.emplace_back(std::move(block), std::move(task));
-            while (inFlight.size() > maxInFlight) {
-                writeFront();
-            }
+            changed.notify_all();
+            changed.wait(lock, [&] { return inFlight.size() <= maxInFlight || writerFailed; });
+            return !writerFailed;
         };
+        std::exception_ptr producerError;
         try {
             auto block = newBlock();
+            bool ok = true;
             for (const auto& current : relation) {
                 const RamDomain* tuple = tupleData(current);
                 block->data.insert(block->data.end(), tuple, tuple + arity);
                 if (++block->rows == rowsPerBlock) {
-                    submit(std::move(block));
+                    ok = submit(std::move(block));
+                    if (!ok) {
+                        break;
+                    }
                     block = newBlock();
                 }
             }
-            if (block->rows > 0) {
+            if (ok && block->rows > 0) {
                 submit(std::move(block));
             }
-            while (!inFlight.empty()) {
-                writeFront();
-            }
         } catch (...) {
-            // block tasks refer to this stream: wait for them before unwinding
-            for (auto& entry : inFlight) {
-                pool.wait(entry.second);
-            }
-            throw;
+            producerError = std::current_exception();
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            producerDone = true;
+        }
+        changed.notify_all();
+        if (producerError || writerFailed) {
+            // let the writer stop at once; block tasks refer to this stream: wait for them
+            std::lock_guard<std::mutex> lock(mutex);
+            writerFailed = true;
+        }
+        writer.join();
+        for (auto& entry : inFlight) {
+            pool.wait(entry.second);
+        }
+        if (writerError) {
+            std::rethrow_exception(writerError);
+        }
+        if (producerError) {
+            std::rethrow_exception(producerError);
         }
     }
 

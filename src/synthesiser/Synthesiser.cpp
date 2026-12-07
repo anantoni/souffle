@@ -4136,13 +4136,20 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
 
     hook << "if (!opt.parse(argc,argv)) return 1;\n";
 
-    if (!db.getNS(false).empty()) {
-        hook << db.getNS(false) << "::";
-    }
+    const std::string qualifiedClass =
+            (db.getNS(false).empty() ? std::string() : db.getNS(false) + "::") + classname;
     if (glb.config().has("profile")) {
-        hook << classname + " obj(opt.getProfileName());\n";
+        hook << qualifiedClass + " obj(opt.getProfileName());\n";
+    } else if (glb.config().has("provenance")) {
+        hook << qualifiedClass + " obj;\n";
     } else {
-        hook << classname + " obj;\n";
+        // The program object is not destroyed at exit: freeing every relation tuple by tuple
+        // took several seconds on big runs, and the operating system releases the memory anyway.
+        hook << "#if defined(__SANITIZE_ADDRESS__)\n";
+        hook << qualifiedClass + " obj;\n";
+        hook << "#else\n";
+        hook << "auto& obj = *new " + qualifiedClass + "();\n";
+        hook << "#endif\n";
     }
 
     hook << "#if defined(_OPENMP) \n";
