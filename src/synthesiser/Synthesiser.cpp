@@ -282,6 +282,9 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
         std::ostringstream preamble;
         bool preambleIssued = false;
 
+        // set while emitting the per-thread body of a rule of a RuleGroup: the name of its loop
+        std::string groupLoopName;
+
         // Per-thread insert buffers (souffle/datastructure/BulkInsert.h), decided per loop:
         // the inserts that push into a buffer, and the buffers to flush before each loop exit.
         std::map<const Insert*, std::string> bufferedInserts;
@@ -1237,9 +1240,30 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
 
         void visit_(type_identity<Sequence>, const Sequence& seq, std::ostream& out) override {
             PRINT_BEGIN_COMMENT(out);
-            const auto stmts = seq.getStatements();
+            // nested sequences that hold only rules are spliced in, so rules of one round that
+            // the translator put into separate sequences can form one group
+            std::vector<Statement*> stmts;
+            for (auto* cur : seq.getStatements()) {
+                spliceRuleSequences(cur, stmts);
+            }
             std::size_t i = 0;
             while (i < stmts.size()) {
+                // a run of rules that can share one parallel region (stage 1 of the scheduler)
+                if (auto first = ruleTask(*stmts[i])) {
+                    std::vector<RuleTask> run{*first};
+                    std::size_t j = i + 1;
+                    for (; j < stmts.size(); j++) {
+                        auto t = ruleTask(*stmts[j]);
+                        if (!t) {
+                            break;
+                        }
+                        run.push_back(*t);
+                    }
+                    emitRuleRun(run, out);
+                    i = j;
+                    continue;
+                }
+                noteRuleBarrier(*stmts[i]);
                 std::size_t j = i;
                 while (j < stmts.size() && bulkFeatureOn("bulk-groups") && mergeSwapOrClear(*stmts[j])) {
                     j++;
@@ -1253,6 +1277,326 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 }
             }
             PRINT_END_COMMENT(out);
+        }
+
+        /** Appends stmt to out, or its statements if it is a sequence of rule tasks only. */
+        void spliceRuleSequences(Statement* stmt, std::vector<Statement*>& out) {
+            const auto* seq = as<Sequence>(stmt);
+            if (seq == nullptr || !bulkFeatureOn("concurrent-rules") || !onlyRuleTasks(*seq)) {
+                out.push_back(stmt);
+                return;
+            }
+            for (auto* cur : seq->getStatements()) {
+                spliceRuleSequences(cur, out);
+            }
+        }
+
+        bool onlyRuleTasks(const Sequence& seq) {
+            for (const auto* cur : seq.getStatements()) {
+                if (const auto* inner = as<Sequence>(cur)) {
+                    if (!onlyRuleTasks(*inner)) {
+                        return false;
+                    }
+                } else if (!ruleTask(*cur)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /** A rule (query) that may run concurrently with its neighbours in a RuleGroup. */
+        struct RuleTask {
+            const Statement* stmt;  // the statement as it stands in the sequence
+            const DebugInfo* dbg;   // its DebugInfo wrapper, if any
+            const Query* query;
+            bool loop;   // outer operation is a splittable parallel scan
+            bool alone;  // keeps its own parallel region, but later rules may move ahead of it
+            std::set<std::string> reads, writes;
+        };
+
+        /**
+         * Counts for SOUFFLE_SCHED_REPORT (set when compiling): rule groups, and why statements keep
+         * their barrier. Printed to stderr when the compiler exits.
+         */
+        struct SchedReport {
+            std::map<std::string, std::size_t> counts;
+            ~SchedReport() {
+                if (std::getenv("SOUFFLE_SCHED_REPORT") != nullptr) {
+                    for (const auto& [what, n] : counts) {
+                        std::cerr << "concurrent rules: " << what << ": " << n << "\n";
+                    }
+                }
+            }
+        };
+
+        static void schedNote(const std::string& what, std::size_t n = 1) {
+            static SchedReport report;
+            report.counts[what] += n;
+        }
+
+        /** Records why a statement is not a rule task (SOUFFLE_SCHED_REPORT only). */
+        void noteRuleBarrier(const Statement& stmt) {
+            if (std::getenv("SOUFFLE_SCHED_REPORT") == nullptr) {
+                return;
+            }
+            std::string why;
+            ruleTask(stmt, &why);
+            schedNote("not a rule task: " + why);
+        }
+
+        /**
+         * The rule task of a statement, or nullopt (with the reason in *why) if the statement keeps
+         * its own barrier and nothing moves across it. A rule task is a query, possibly in a
+         * DebugInfo, that only inserts (plain Insert: no erase, no guarded insert, no
+         * auto-increment), and is not a merge. It joins a group if its outer operation is a
+         * splittable ParallelScan / ParallelIndexScan right below the outer filter, or if it has no
+         * parallel operation at all. Otherwise (batch-skip queries, other parallel operations,
+         * scans with a break) it runs alone, but rules that do not conflict with it may move ahead
+         * of it into a group.
+         */
+        std::optional<RuleTask> ruleTask(const Statement& stmt, std::string* why = nullptr) {
+            auto no = [&](const char* reason) -> std::optional<RuleTask> {
+                if (why != nullptr) {
+                    *why = reason;
+                }
+                return std::nullopt;
+            };
+            if (!bulkFeatureOn("concurrent-rules")) {
+                return no("feature off");
+            }
+            const auto* dbg = as<DebugInfo>(stmt);
+            const auto* query = as<Query>(dbg != nullptr ? &dbg->getStatement() : &stmt);
+            if (query == nullptr) {
+                return no(dbg != nullptr ? "debug-wrapped non-query" : nodeKindName(stmt));
+            }
+            if (matchSetLayoutMerge(*query) || matchMerge(*query)) {
+                return no("merge");
+            }
+            const char* reason = nullptr;
+            visit(*query, [&](const Node& n) {
+                if (isA<Erase>(n)) {
+                    reason = "erase";
+                } else if (isA<GuardedInsert>(n)) {
+                    reason = "guarded insert";
+                } else if (isA<AutoIncrement>(n)) {
+                    reason = "auto-increment";
+                }
+            });
+            if (reason != nullptr) {
+                return no(reason);
+            }
+            const Operation* next = &query->getOperation();
+            if (const auto* filter = as<Filter>(next)) {
+                next = &filter->getOperation();
+            }
+            std::size_t nPar = 0;
+            visit(*query, [&](const Node& n) {
+                if (as<AbstractParallel, AllowCrossCast>(n) != nullptr) {
+                    nPar++;
+                }
+            });
+            bool loop = false;
+            const char* alone = nullptr;
+            if (batchSkipPlans.count(query) > 0) {
+                alone = "batch-skip query";
+            } else if (nPar > 0) {
+                if (nPar != 1 || !(isA<ParallelScan>(next) || isA<ParallelIndexScan>(next))) {
+                    alone = "parallel operation other than a scan";
+                } else if (!splittable(*as<TupleOperation>(next))) {
+                    alone = "parallel scan with a break";
+                } else {
+                    loop = true;
+                }
+            }
+            if (alone != nullptr && why != nullptr) {
+                *why = alone;
+            }
+            RuleTask t{&stmt, dbg, query, loop, alone != nullptr, {}, {}};
+            bool nested = false;
+            collectRelationUses(*query, t.reads, t.writes, nested);
+            if (nested) {
+                return no("nested control flow");
+            }
+            return t;
+        }
+
+        static const char* nodeKindName(const Statement& stmt) {
+            if (isA<Exit>(stmt)) return "exit";
+            if (isA<Swap>(stmt)) return "swap";
+            if (isA<Clear>(stmt)) return "clear";
+            if (isA<IO>(stmt)) return "io";
+            if (isA<Loop>(stmt)) return "loop";
+            if (isA<Call>(stmt)) return "call";
+            if (isA<Sequence>(stmt)) return "sequence";
+            if (isA<LogRelationTimer>(stmt) || isA<LogTimer>(stmt) || isA<LogSize>(stmt)) return "profiling";
+            return "other statement";
+        }
+
+        /** True if one rule reads a relation the other writes (inserts into one relation are fine). */
+        static bool ruleConflict(const RuleTask& a, const RuleTask& b) {
+            auto hits = [](const std::set<std::string>& x, const std::set<std::string>& y) {
+                for (const auto& r : x) {
+                    if (y.count(r) > 0) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            return hits(a.writes, b.reads) || hits(a.reads, b.writes);
+        }
+
+        /**
+         * Emits a run of rule tasks. Rules go into one group as long as none conflicts with a rule
+         * already in it, nor with a rule that runs alone and that it moves ahead of; such a conflict
+         * closes the group, so conflicting rules keep their order. The rules that run alone follow
+         * the group, in their order. A group of at least two rules, one of them a parallel loop,
+         * becomes a souffle::RuleGroup; anything smaller is emitted as before.
+         */
+        void emitRuleRun(const std::vector<RuleTask>& run, std::ostream& out) {
+            std::vector<RuleTask> group;
+            std::vector<RuleTask> after;  // rules that run alone, after the group
+            auto flush = [&]() {
+                std::size_t loops = 0;
+                for (const auto& t : group) {
+                    loops += t.loop ? 1 : 0;
+                }
+                if (group.size() >= 2 && loops >= 1) {
+                    emitRuleGroup(group, out);
+                    schedNote("groups");
+                    schedNote("rules in groups", group.size());
+                    schedNote("parallel loops in groups", loops);
+                } else {
+                    for (const auto& t : group) {
+                        dispatch(*t.stmt, out);
+                    }
+                    schedNote("rule tasks alone (group of one, or no loop)", group.size());
+                }
+                group.clear();
+                for (const auto& t : after) {
+                    dispatch(*t.stmt, out);
+                    schedNote(std::string("rule tasks alone: ") +
+                              (batchSkipPlans.count(t.query) > 0 ? "batch-skip query" : "parallel, not splittable"));
+                }
+                after.clear();
+            };
+            for (const auto& t : run) {
+                if (t.alone) {
+                    after.push_back(t);
+                    continue;
+                }
+                bool clash = false;
+                for (const auto& g : group) {
+                    clash = clash || ruleConflict(t, g);
+                }
+                for (const auto& a : after) {
+                    clash = clash || ruleConflict(t, a);
+                }
+                if (clash) {
+                    schedNote("conflicts (a new group started)");
+                    flush();
+                }
+                group.push_back(t);
+            }
+            flush();
+        }
+
+        /**
+         * One RuleGroup. Per rule: its partition, computed up front on the calling thread (empty if
+         * the rule's outer conditions fail), its SplittingLoop on the group's state, and a per-thread
+         * body task(mode) that creates the thread's operation contexts and calls loop.step(mode, ..).
+         * Rules without a parallel loop become SerialTasks.
+         */
+        void emitRuleGroup(const std::vector<RuleTask>& group, std::ostream& out) {
+            out << "{\n";
+            out << "souffle::RuleGroup ruleGroup;\n";
+            std::vector<std::string> tasks;
+            for (std::size_t k = 0; k < group.size(); k++) {
+                const auto& t = group[k];
+                const std::string id = std::to_string(k);
+                if (t.dbg != nullptr) {
+                    out << "signalHandler->setMsg(" << raw_str(t.dbg->getMessage()) << ");\n";
+                }
+                if (!t.loop) {
+                    out << "souffle::SerialTask rg_serial_" << id << ";\n";
+                    out << "auto rg_task_" << id << " = [&](int mode) {\n";
+                    out << "if (!rg_serial_" << id << ".take(mode)) return;\n";
+                    dispatch(*t.query, out);
+                    out << "};\n";
+                    tasks.push_back("souffle::groupTask(rg_serial_" + id + ", rg_task_" + id + ")");
+                    continue;
+                }
+                emitGroupLoop(*t.query, id, out);
+                tasks.push_back("souffle::groupTask(rg_loop_" + id + ", rg_task_" + id + ")");
+            }
+            out << "ruleGroup.run(" << join(tasks, ",\n") << ");\n";
+            out << "}\n";
+        }
+
+        void emitGroupLoop(const Query& query, const std::string& id, std::ostream& out) {
+            // the outer filter's conditions, split as in emitPlainQuery: those that need no
+            // operation context, and those checked with the setup's own contexts
+            const Operation* next = &query.getOperation();
+            VecOwn<Condition> requireCtx;
+            VecOwn<Condition> freeOfCtx;
+            if (const auto* filter = as<Filter>(query.getOperation())) {
+                next = &filter->getOperation();
+                for (auto const& cur : toConjunctionList(&filter->getCondition())) {
+                    bool needContext = false;
+                    visit(*cur, [&](const ExistenceCheck&) { needContext = true; });
+                    visit(*cur, [&](const ProvenanceExistenceCheck&) { needContext = true; });
+                    if (needContext) {
+                        requireCtx.push_back(clone(cur));
+                    } else {
+                        freeOfCtx.push_back(clone(cur));
+                    }
+                }
+            }
+            preamble.str("");
+            preamble.clear();
+            preambleIssued = false;
+            for (const ram::Relation* rel : synthesiser.getReferencedRelations(query.getOperation())) {
+                preamble << "CREATE_OP_CONTEXT(" << synthesiser.getOpContextName(*rel);
+                preamble << "," << synthesiser.getRelationName(*rel);
+                preamble << "->createContext());\n";
+            }
+            const std::string contexts = preamble.str();
+
+            const auto* rel = synthesiser.lookup(as<RelationOperation>(next)->getRelation());
+            const auto relName = synthesiser.getRelationName(rel);
+            out << "auto rg_part_" << id << " = [&]() {\n";
+            out << "auto mk = [&]() {\n";
+            if (const auto* piscan = as<ParallelIndexScan>(next)) {
+                auto keys = isa->getSearchSignature(piscan);
+                auto rangeBounds = getPaddedRangeBounds(
+                        *rel, piscan->getRangePattern().first, piscan->getRangePattern().second);
+                out << "auto range = " << relName << "->lowerUpperRange_" << keys << "("
+                    << rangeBounds.first.str() << "," << rangeBounds.second.str() << ");\n";
+                out << "return range.partition();\n";
+            } else {
+                out << "return " << relName << "->partition();\n";
+            }
+            out << "};\n";
+            out << "using P = decltype(mk());\n";
+            if (!freeOfCtx.empty()) {
+                out << "if (!(";
+                dispatch(*toCondition(freeOfCtx), out);
+                out << ")) return P{};\n";
+            }
+            if (!requireCtx.empty()) {
+                out << contexts;
+                out << "if (!(";
+                dispatch(*toCondition(requireCtx), out);
+                out << ")) return P{};\n";
+            }
+            out << "return mk();\n";
+            out << "}();\n";
+            out << "souffle::SplittingLoop<std::decay_t<decltype(rg_part_" << id << ")>::value_type> rg_loop_"
+                << id << "(rg_part_" << id << ", ruleGroup.state());\n";
+            out << "auto rg_task_" << id << " = [&](int mode) {\n";
+            groupLoopName = "rg_loop_" + id;
+            dispatch(*next, out);
+            groupLoopName.clear();
+            out << "};\n";
         }
 
         /** Relations a statement of a merge run reads or writes (RAM names). */
@@ -1554,6 +1898,18 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
 
         /** Emits the parallel region of a scan over "part" as a souffle::SplittingLoop. */
         void emitSplittingLoop(const TupleOperation& op, std::ostream& out) {
+            if (!groupLoopName.empty()) {
+                // a rule of a RuleGroup: the per-thread body, inside the group's parallel region
+                out << preamble.str();
+                out << groupLoopName << ".step(mode, [&](auto& blk) {\n";
+                out << "try{\n";
+                out << "for(const auto& env0 : blk) {\n";
+                visit_(type_identity<TupleOperation>(), op, out);
+                out << "}\n";
+                out << "} catch(std::exception &e) { signalHandler->error(e.what());}\n";
+                out << "});\n";
+                return;
+            }
             out << "souffle::SplittingLoop<std::decay_t<decltype(part)>::value_type> loop(part);\n";
             out << "PARALLEL_START_IF(souffle::parallelWorthIt(part))\n";
             out << preamble.str();
@@ -1581,6 +1937,11 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
 
             PRINT_BEGIN_COMMENT(out);
 
+            if (!groupLoopName.empty()) {
+                emitSplittingLoop(pscan, out);  // partition and loop are set up by emitGroupLoop
+                PRINT_END_COMMENT(out);
+                return;
+            }
             out << "auto part = " << relName << "->partition();\n";
             if (splittable(pscan)) {
                 emitSplittingLoop(pscan, out);
@@ -1863,6 +2224,11 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             preambleIssued = true;
 
             PRINT_BEGIN_COMMENT(out);
+            if (!groupLoopName.empty()) {
+                emitSplittingLoop(piscan, out);  // range, partition and loop: see emitGroupLoop
+                PRINT_END_COMMENT(out);
+                return;
+            }
             auto rangeBounds = getPaddedRangeBounds(*rel, rangePatternLower, rangePatternUpper);
             out << "auto range = " << relName
                 << "->"

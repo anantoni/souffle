@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -220,6 +221,50 @@ inline std::size_t parallelSplitBlock() {
 }
 
 /**
+ * The counters of a SplittingLoop that the threads helping it share: idle threads, threads at
+ * work, ranges on offer, sleeping threads. A plain SplittingLoop has its own; the loops of a
+ * RuleGroup share the group's, so that a thread idle in one rule helps the others.
+ */
+struct SplitState {
+    alignas(hardware_destructive_interference_size) std::atomic<int> idle{0};
+    std::atomic<int> working{0};
+    std::atomic<int> offered{0};
+    std::atomic<int> sleepers{0};
+    std::mutex mutex;
+    std::condition_variable wakeup;
+
+    /** Pause iterations an idle thread spins before it sleeps on the condition variable. */
+    static constexpr unsigned spinLimit = 4096;
+
+    /**
+     * Ends a stretch of work. The last working thread wakes sleeping idle threads so they can
+     * leave. The atomics are sequentially consistent: either this thread sees a sleeper
+     * registered, or the sleeper sees working == 0 before it waits.
+     */
+    void stopWorking() {
+        if (working.fetch_sub(1) == 1 && sleepers.load() > 0) {
+            std::lock_guard<std::mutex> lock(mutex);
+            wakeup.notify_all();
+        }
+    }
+
+    /** Sleeps until ready() holds; ready() is checked under the mutex that offers take. */
+    template <class Ready>
+    void sleepUntil(Ready&& ready) {
+        std::unique_lock<std::mutex> lock(mutex);
+        sleepers.fetch_add(1);
+        wakeup.wait(lock, ready);
+        sleepers.fetch_sub(1);
+    }
+
+    static void pause() {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#endif
+    }
+};
+
+/**
  * A parallel loop over a partition (a list of tuple ranges) that splits ranges in flight.
  *
  * Every thread of the team calls run(). Threads first take whole chunks from a shared counter,
@@ -235,6 +280,10 @@ inline std::size_t parallelSplitBlock() {
  * balanced, nothing is split and the extra cost is one relaxed load per block.
  *
  * The body is called with sub-ranges of the chunks; every tuple is passed exactly once.
+ *
+ * A loop that belongs to a RuleGroup shares the group's SplitState and is driven through step():
+ * threads take its chunks, leave as soon as none is left (no waiting for the others), and come
+ * back later to take ranges that are offered in it.
  */
 template <class Chunk>
 class SplittingLoop {
@@ -244,7 +293,11 @@ class SplittingLoop {
 
 public:
     explicit SplittingLoop(const std::vector<Chunk>& part, std::size_t block = parallelSplitBlock())
-            : part(part), block(block) {}
+            : part(part), block(block), st(&own) {}
+
+    /** A loop of a RuleGroup: idle and working threads are counted over the whole group. */
+    SplittingLoop(const std::vector<Chunk>& part, SplitState& shared, std::size_t block = parallelSplitBlock())
+            : part(part), block(block), st(&shared) {}
 
     /** Number of times a range was split (for tests). */
     std::size_t splits() const {
@@ -253,54 +306,95 @@ public:
 
     template <class Body>
     void run(Body&& body) {
-        working.fetch_add(1);
+        st->working.fetch_add(1);
         for (std::size_t i = next.fetch_add(1); i < part.size(); i = next.fetch_add(1)) {
             process(Sub(part[i].begin(), part[i].end()), body);
         }
-        stopWorking();
+        st->stopWorking();
         if (block == 0) {
             return;
         }
-        idle.fetch_add(1);
+        st->idle.fetch_add(1);
         unsigned spins = 0;
         while (true) {
-            if (offered.load() > 0) {
-                std::unique_lock<std::mutex> lock(mutex);
-                if (!pool.empty()) {
-                    Sub c = pool.back();
-                    pool.pop_back();
-                    working.fetch_add(1);
-                    offered.fetch_sub(1);
-                    lock.unlock();
-                    idle.fetch_sub(1);
-                    process(c, body);
-                    idle.fetch_add(1);
-                    stopWorking();
+            if (st->offered.load() > 0) {
+                if (auto c = popOffer()) {
+                    st->idle.fetch_sub(1);
+                    process(*c, body);
+                    st->idle.fetch_add(1);
+                    st->stopWorking();
                     spins = 0;
                     continue;
                 }
             }
             // order matters: a range is offered only by a working thread, before it stops working
-            if (working.load() == 0 && offered.load() == 0) {
+            if (st->working.load() == 0 && st->offered.load() == 0) {
                 break;
             }
-            if (spins < spinLimit) {
+            if (spins < SplitState::spinLimit) {
                 ++spins;
-#if defined(__x86_64__) || defined(__i386__)
-                __builtin_ia32_pause();
-#endif
+                SplitState::pause();
                 continue;
             }
             // spun long enough: sleep until a range is offered or nobody works any more
-            std::unique_lock<std::mutex> lock(mutex);
-            sleepers.fetch_add(1);
-            wakeup.wait(lock, [&] { return !pool.empty() || working.load() == 0; });
-            sleepers.fetch_sub(1);
+            st->sleepUntil([&] { return !pool.empty() || st->working.load() == 0; });
         }
-        idle.fetch_sub(1);
+        st->idle.fetch_sub(1);
+    }
+
+    /**
+     * One step of a RuleGroup task: mode 0 takes whole chunks until none is left (the caller is
+     * counted as working), mode 1 processes ranges offered in this loop until none is left, mode 2
+     * runs the whole loop as a plain SplittingLoop (every thread of the team calls run()).
+     */
+    template <class Body>
+    void step(int mode, Body&& body) {
+        if (mode == 0) {
+            for (std::size_t i = next.fetch_add(1); i < part.size(); i = next.fetch_add(1)) {
+                process(Sub(part[i].begin(), part[i].end()), body);
+            }
+        } else if (mode == 1) {
+            while (auto c = popOffer()) {
+                process(*c, body);
+                st->stopWorking();
+            }
+        } else {
+            run(body);
+        }
+    }
+
+    /** Whether a range of this loop is on offer (RuleGroup helpers look here). */
+    bool hasOffers() const {
+        return pending.load(std::memory_order_relaxed) > 0;
+    }
+
+    /** Whether the loop is worth forking a team for (see parallelWorthIt). */
+    bool worthForking() const {
+        return parallelWorthIt(part);
+    }
+
+    /** Runs the loop on its own, in its own parallel region; fn(2) is the per-thread body. */
+    template <class Fn>
+    void runAlone(Fn& fn) {
+#pragma omp parallel if (worthForking())
+        { fn(2); }
     }
 
 private:
+    /** Takes an offered range; the caller then counts as working (under the mutex). */
+    std::optional<Sub> popOffer() {
+        std::lock_guard<std::mutex> lock(st->mutex);
+        if (pool.empty()) {
+            return std::nullopt;
+        }
+        Sub c = pool.back();
+        pool.pop_back();
+        st->working.fetch_add(1);
+        pending.fetch_sub(1);
+        st->offered.fetch_sub(1);
+        return c;
+    }
+
     template <class Body>
     void process(const Sub& chunk, Body& body) {
         if (block == 0) {
@@ -330,7 +424,8 @@ private:
             // idle > 0 implies that all chunks are taken. `idle` is written only at the end of the
             // loop, so this check does not touch the cache line of `next`, which the chunk grabs
             // keep moving between cores.
-            if (cur == end || idle.load(std::memory_order_relaxed) <= offered.load(std::memory_order_relaxed)) {
+            if (cur == end ||
+                    st->idle.load(std::memory_order_relaxed) <= st->offered.load(std::memory_order_relaxed)) {
                 continue;
             }
             if (left == 0) {
@@ -358,24 +453,13 @@ private:
 
     /** Puts a range into the pool and wakes a sleeping idle thread. */
     void offer(Sub&& c) {
-        std::lock_guard<std::mutex> lock(mutex);
+        std::lock_guard<std::mutex> lock(st->mutex);
         pool.push_back(std::move(c));
         ++pool_pushes;
-        offered.fetch_add(1);
-        if (sleepers.load() > 0) {
-            wakeup.notify_one();
-        }
-    }
-
-    /**
-     * Ends a stretch of work. The last working thread wakes sleeping idle threads so they can
-     * leave run(). The atomics are sequentially consistent: either this thread sees a sleeper
-     * registered, or the sleeper sees working == 0 before it waits.
-     */
-    void stopWorking() {
-        if (working.fetch_sub(1) == 1 && sleepers.load() > 0) {
-            std::lock_guard<std::mutex> lock(mutex);
-            wakeup.notify_all();
+        pending.fetch_add(1);
+        st->offered.fetch_add(1);
+        if (st->sleepers.load() > 0) {
+            st->wakeup.notify_one();
         }
     }
 
@@ -385,20 +469,134 @@ private:
      */
     static constexpr double minSplitSeconds = 50e-6;
 
-    /** Pause iterations an idle thread spins before it sleeps on the condition variable. */
-    static constexpr unsigned spinLimit = 4096;
-
     const std::vector<Chunk>& part;
     const std::size_t block;
+    SplitState own;
+    SplitState* const st;
     alignas(hardware_destructive_interference_size) std::atomic<std::size_t> next{0};
-    alignas(hardware_destructive_interference_size) std::atomic<int> idle{0};
-    std::atomic<int> working{0};
-    std::atomic<int> offered{0};
-    std::atomic<int> sleepers{0};
-    std::mutex mutex;
-    std::condition_variable wakeup;
+    std::atomic<int> pending{0};
     std::vector<Sub> pool;
     std::size_t pool_pushes = 0;
+};
+
+/**
+ * Whether rule groups run concurrently (env SOUFFLE_CONCURRENT_RULES, default on; 0 turns it
+ * off, and each rule of a group then runs on its own as before).
+ */
+inline bool concurrentRulesOn() {
+    static const bool v = [] {
+        const char* e = std::getenv("SOUFFLE_CONCURRENT_RULES");
+        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    }();
+    return v;
+}
+
+/** A task of a RuleGroup that runs a query without a parallel loop, on the first thread to reach it. */
+class SerialTask {
+public:
+    /** Whether the calling thread runs the query in this step (see SplittingLoop::step). */
+    bool take(int mode) {
+        if (mode == 2) {
+            return true;
+        }
+        return mode == 0 && !taken.exchange(true, std::memory_order_relaxed);
+    }
+    bool hasOffers() const {
+        return false;
+    }
+    bool worthForking() const {
+        return false;
+    }
+    template <class Fn>
+    void runAlone(Fn& fn) {
+        fn(2);
+    }
+
+private:
+    std::atomic<bool> taken{false};
+};
+
+/** A task of a RuleGroup: a SplittingLoop or SerialTask, and its per-thread body fn(mode). */
+template <class Obj, class Fn>
+struct GroupTask {
+    Obj& obj;
+    Fn& fn;
+};
+
+template <class Obj, class Fn>
+GroupTask<Obj, Fn> groupTask(Obj& obj, Fn& fn) {
+    return {obj, fn};
+}
+
+/**
+ * Rules of one round that run concurrently in one parallel region (docs/parallel-eval.md).
+ *
+ * The synthesiser puts rules into a group only if none of them reads a relation that another
+ * one writes, so any interleaving gives the result of running them one after another. Every
+ * thread of the team takes chunks of the first rule's loop, moves on to the next rule as soon
+ * as no chunk is left, and so on through the group; there is no barrier between rules. A
+ * thread that is through all rules is idle: it helps with ranges that working threads split
+ * off and offer (SplittingLoop), in any rule, and leaves when nobody works and nothing is
+ * offered. The team is the program's one team of threads, and rule bodies contain no parallel
+ * constructs, so there is no nested parallelism.
+ */
+class RuleGroup {
+public:
+    SplitState& state() {
+        return st;
+    }
+
+    template <class... Tasks>
+    void run(Tasks&&... tasks) {
+        if (!concurrentRulesOn()) {
+            (tasks.obj.runAlone(tasks.fn), ...);
+            return;
+        }
+        const bool fork = (tasks.obj.worthForking() || ...);
+#pragma omp parallel if (fork)
+        { team(tasks...); }
+    }
+
+private:
+    template <class... Tasks>
+    void team(Tasks&... tasks) {
+        st.working.fetch_add(1);
+        (tasks.fn(0), ...);
+        st.stopWorking();
+        st.idle.fetch_add(1);
+        unsigned spins = 0;
+        while (true) {
+            if (st.offered.load() > 0) {
+                bool any = false;
+                auto help = [&](auto& t) {
+                    if (t.obj.hasOffers()) {
+                        st.idle.fetch_sub(1);
+                        t.fn(1);
+                        st.idle.fetch_add(1);
+                        any = true;
+                    }
+                };
+                (help(tasks), ...);
+                if (any) {
+                    spins = 0;
+                    continue;
+                }
+            }
+            // a range is offered only by a working thread, before it stops working
+            if (st.working.load() == 0 && st.offered.load() == 0) {
+                break;
+            }
+            if (spins < SplitState::spinLimit) {
+                ++spins;
+                SplitState::pause();
+                continue;
+            }
+            st.sleepUntil([&] { return st.offered.load() > 0 || st.working.load() == 0; });
+        }
+        st.idle.fetch_sub(1);
+    }
+
+    SplitState st;
 };
 }  // namespace souffle
 

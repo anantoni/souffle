@@ -1,0 +1,58 @@
+// Concurrent rules (docs/parallel-eval.md): in compiled programs the rules of one round that
+// do not read what another rule of the round writes run in one parallel region. The outputs
+// must equal the interpreter's. The program has a recursive stratum with several relations,
+// full scans, index scans with a constant (ParallelIndexScan), a nullary rule, a rule whose
+// scan has a break, several rules inserting into one relation, and a non-recursive stratum
+// with several rules for one relation.
+
+.pragma "jobs" "8"
+
+.decl Node(x:number)
+Node(x) :- x = range(0, 20000).
+
+.decl Edge(x:number, y:number)
+Edge(x, (x * 7 + 3) % 20000) :- Node(x).
+Edge(x, (x * 13 + 1) % 20000) :- Node(x), x % 3 != 0.
+Edge(x, (x + 1) % 20000) :- Node(x), x % 5 = 0.
+
+.decl Source(x:number)
+Source(x) :- Node(x), x % 97 = 0.
+
+// one recursive stratum: Reach, Even, Odd, Hop, Mark, Seen
+.decl Reach(x:number, y:number)
+.decl Even(x:number, y:number)
+.decl Odd(x:number, y:number)
+.decl Hop(x:number, y:number)
+.decl Mark(y:number)
+.decl Seen()
+
+Reach(x, y) :- Source(x), Edge(x, y).
+Reach(x, z) :- Even(x, y), Edge(y, z).
+Reach(x, z) :- Odd(x, y), Edge(z, y), z < y.
+Reach(x, y) :- Hop(x, y).
+Even(x, y) :- Reach(x, y), y % 2 = 0.
+Odd(x, y) :- Reach(x, y), y % 2 = 1.
+Hop(x, z) :- Even(x, y), Odd(x, z), y + 1 = z.
+Hop(x, z) :- Reach(0, y), Edge(y, z), Source(x), x = 0.
+Mark(y) :- Reach(388, y).
+Mark(y) :- Reach(x, y), Odd(x, y), x = 485.
+Seen() :- Mark(1234).
+Seen() :- Reach(_, 77).
+
+// non-recursive: several rules for one relation
+.decl Union(x:number)
+Union(x) :- Even(x, _).
+Union(y) :- Odd(_, y).
+Union(y) :- Mark(y).
+Union(x) :- Hop(x, _), Seen().
+
+.decl Count(r:symbol, n:number)
+Count("Reach", n) :- n = count : Reach(_, _).
+Count("Even", n) :- n = count : Even(_, _).
+Count("Odd", n) :- n = count : Odd(_, _).
+Count("Hop", n) :- n = count : Hop(_, _).
+Count("Mark", n) :- n = count : Mark(_).
+Count("Union", n) :- n = count : Union(_).
+Count("Seen", n) :- n = count : Seen().
+
+.output Count, Mark, Union, Hop

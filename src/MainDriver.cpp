@@ -679,6 +679,9 @@ std::vector<MainOption> getMainOptions() {
       {"no-batch-skip", nextOptChar++, "", "", false,
           "Compiled programs: never skip a push of a payload set into a target that already received "
           "the same set (see docs/batch-skip.md)."},
+      {"no-concurrent-rules", nextOptChar++, "", "", false,
+          "Compiled programs: run each rule in its own parallel region instead of running the "
+          "independent rules of a round concurrently in one."},
       {"no-bulk-groups", nextOptChar++, "", "", false,
           "Compiled programs: run independent flushes and merges one after another instead of "
           "concurrently."},
