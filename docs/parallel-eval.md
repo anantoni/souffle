@@ -178,9 +178,66 @@ the floor. Two costs came on top of it:
 `SOUFFLE_IO_STATS=2` also lists the slowest stores, with the times each was
 queued, started and finished.
 
+### 8. Concurrent rules (compiled programs)
+
+Each rule evaluation was its own parallel region, with a barrier at its end.
+An iteration of the Doop loops forked a median of 90 to 180 regions
+(counted at 16 threads, see below), and each one waited for its slowest thread.
+Most of those rules do not depend on each other within the iteration.
+
+What the compiler checks:
+
+- It looks at runs of rules (RAM queries) in a sequence. Nested sequences that
+  hold only rules are spliced in.
+- It reads the RAM relations each rule reads and inserts into.
+- A rule joins the current group unless it reads a relation that a rule of the
+  group writes, or writes one that a rule of the group reads. Two rules that
+  insert into the same relation do not conflict.
+- A conflict closes the group and starts the next one, so conflicting rules
+  keep their order.
+- In a semi-naive loop the rules of one iteration read full and delta
+  relations and insert into new relations, which no rule of that iteration
+  reads. On the Doop programs the compiler found no conflict at all: the main
+  loop of spring-ci becomes one group of 374 rules.
+
+Which rules take part:
+
+- Rules whose outer operation is a splittable parallel scan or index scan run
+  as loops of the group.
+- Rules without a parallel operation (for example nullary heads) run as a
+  task on one thread.
+- These keep their own parallel region: batch-skip queries
+  (docs/batch-skip.md), other parallel operations (aggregates, existence
+  checks) and scans with a `break`. Later rules that
+  conflict with none of them may move ahead of them into the group.
+- Rules with erase (subsumption), guarded inserts (choice, lattices) or
+  auto-increment end the run, as do merges, swaps, clears, IO, exits, calls
+  and loops.
+- Everything is off with profiling and provenance.
+
+How a group runs (`souffle::RuleGroup`, `souffle/utility/ParallelUtil.h`):
+
+- The calling thread first computes each rule's partition. A rule whose outer
+  conditions fail gets an empty one.
+- One parallel region follows, with the program's one team of threads.
+- Every thread takes chunks of the first rule's `SplittingLoop`, moves on to
+  the next rule as soon as no chunk of it is left, and so on. There is no
+  barrier between rules.
+- The loops of a group share one set of counters (idle threads, threads at
+  work, ranges on offer). A thread that is through all rules is idle: it helps
+  with ranges that working threads split off, in any rule, and leaves when no
+  thread works and nothing is offered.
+- Rule bodies contain no parallel constructs, so there is no nested
+  parallelism and no oversubscription. One shared pool was chosen over OpenMP
+  tasks because a task cannot hand half of its range to idle threads while it
+  runs, which is what keeps the skewed rules of item 5 balanced.
+
+`SOUFFLE_SCHED_REPORT=1` set while compiling prints how many rules were
+grouped, and why the other statements kept their barrier.
+
 ### Interpreter coverage
 
-The interpreter gets items 3 and 4, not items 5 to 7. It does not get the partitioned merge or the
+The interpreter gets items 3 and 4, not items 5 to 8. It does not get the partitioned merge or the
 insert buffers, because it uses its own relation classes.
 
 ## Switches
@@ -197,6 +254,9 @@ insert buffers, because it uses its own relation classes.
 | `--no-bulk-groups` (souffle, when compiling) | flushes and merges run one after another |
 | `SOUFFLE_BULK_GROUP=0` (run time) | the same, at run time |
 | `SOUFFLE_PAR_SPLIT_BLOCK=n` (run time) | outer tuples per block of a splitting loop (default 2); 0 turns splitting off |
+| `--no-concurrent-rules` (souffle, when compiling) | every rule runs in its own parallel region, as before |
+| `SOUFFLE_CONCURRENT_RULES=0` (run time) | the same, at run time |
+| `SOUFFLE_SCHED_REPORT=1` (souffle, when compiling) | print what was grouped and why the other statements kept their barrier |
 | `GOMP_SPINCOUNT=10000` (run time, GCC OpenMP) | optional, not a default: threads spin briefly before sleeping, which speeds up the many short parallel regions at the cost of CPU time |
 
 ## Measurements
@@ -293,9 +353,49 @@ What is left on eclipse at 32 threads (traced run, 188 s): rule loops lose
 20 s against perfect balance (107 s before), merges and flushes 13 s, and 43 s
 are outside both, 24 s of it waiting for the output files to be written.
 
+### Concurrent rules on the big Doop cases
+
+Cores 32-47 (`numactl -m 0`) at 16 threads; cores 32-47 plus their SMT
+siblings 160-175 at 32 threads. `OMP_WAIT_POLICY=passive`, `--io-jobs=16`.
+"stack" is the branch before item 8. Wall-clock seconds, median of 3, runs of
+the two builds alternating. Every run's outputs have the same row sets as
+stack. Other jobs ran on other cores of the machine, so single runs vary by up
+to 17%; in all 24 pairs of runs the new build was faster.
+
+| case | threads | stack | with item 8 | busy cores | peak RSS (GB) |
+|---|---|---|---|---|---|
+| spring 2-object-sensitive+heap | 16 | 122.7 | 120.5 | 13.1 -> 13.4 | 16.3 -> 15.8 |
+| spring 2-object-sensitive+heap | 32 | 95.6 | 92.0 | 23.6 -> 23.9 | 16.0 -> 16.2 |
+| eclipse 1-call-site-sensitive | 16 | 191.0 | 181.4 | 11.3 -> 11.6 | 43.9 -> 43.5 |
+| eclipse 1-call-site-sensitive | 32 | 161.4 | 154.6 | 18.6 -> 19.4 | 43.8 -> 44.1 |
+| h2 1-call-site-sensitive | 16 | 111.1 | 104.3 | 11.9 -> 12.3 | 32.2 -> 32.3 |
+| h2 1-call-site-sensitive | 32 | 94.8 | 88.3 | 20.2 -> 20.9 | 31.7 -> 31.7 |
+| spring context-insensitive | 16 | 15.3 | 14.4 | 10.7 -> 10.9 | 5.3 -> 5.3 |
+| sunflow 1-object-sensitive | 16 | 12.6 | 11.8 | 10.2 -> 10.1 | 4.3 -> 4.3 |
+
+Parallel regions that fork, per fixpoint iteration (median over all
+iterations of all loops, one run at 16 threads, counted by a preload library
+on `GOMP_parallel`):
+
+| case | iterations | stack | with item 8 | all regions of the run |
+|---|---|---|---|---|
+| spring 2-object-sensitive+heap | 523 | 176 | 45 | 79,924 -> 20,593 |
+| eclipse 1-call-site-sensitive | 762 | 92 | 24 | 86,777 -> 22,378 |
+| h2 1-call-site-sensitive | 662 | 145 | 35 | 80,548 -> 20,487 |
+| spring context-insensitive | 464 | 158 | 37 | 63,317 -> 15,005 |
+| sunflow 1-object-sensitive | 535 | 141 | 37 | 64,077 -> 16,922 |
+
+The gain is 2 to 7%. The busy-core count rises little; CPU time falls too
+(eclipse at 16 threads, median: 2,121 to 2,075 user seconds), so part of the gain is
+less time spent forking, joining and waiting. The regions left are the batch-skip
+queries (74 of them in the main loop keep their own region), other parallel
+operations, the flushes and the merges; how they split was not measured.
+
 ## Tests
 
-- The full test suite passes in three runs:
+- With item 8, the full test suite (3,882 tests) passes with default settings
+  and with `SOUFFLE_IO_JOBS=8`.
+- Before item 8, the full test suite passed in three runs:
   - default settings;
   - `SOUFFLE_IO_JOBS=8`;
   - forced: `SOUFFLE_BULK_MIN=0` (every merge or flush of two or more tuples is
@@ -308,3 +408,13 @@ are outside both, 24 s of it waiting for the output files to be written.
   a loop with its cost in one chunk gets split.
 - The unit test `test_bulk_insert` also runs six flushes and six merges of
   different sizes in one `Group` and checks them against `std::set`.
+- The unit test `test_rule_group` runs three splitting loops and two serial
+  tasks in one `RuleGroup`, for sizes, chunk counts, block sizes and thread
+  counts, and checks that every tuple is passed once and every serial task runs
+  once. It also checks that a loop whose cost sits at its end gets split and
+  helped, and that each task can run on its own.
+- The evaluation test `concurrent_rules` (8 threads) has a recursive stratum
+  of six relations with full scans, an index scan with a constant, a nullary
+  rule, a scan with a break and several rules per relation, and a
+  non-recursive stratum with several rules for one relation. Its outputs must
+  equal the interpreter's.
