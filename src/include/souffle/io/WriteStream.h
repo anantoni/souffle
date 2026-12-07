@@ -157,14 +157,42 @@ protected:
             block->data.reserve(rowsPerBlock * arity);
             return block;
         };
+        // Wait for the format tasks of the queued blocks. pool.wait() runs urgent (format) tasks
+        // while it waits; this thread may be a pool worker, and if every worker only slept here
+        // nobody would format and the writer would wait forever.
+        auto helpFormat = [&]() {
+            std::vector<IOPool::TaskPtr> tasks;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                for (const auto& entry : inFlight) {
+                    tasks.push_back(entry.second);
+                }
+            }
+            for (const auto& task : tasks) {
+                pool.wait(task);
+            }
+        };
         // queue a block for formatting and writing; false if the writer has failed
         auto submit = [&](std::shared_ptr<Block> block) {
             auto task = pool.submit([this, block]() { formatBlock(*block); }, true);
-            std::unique_lock<std::mutex> lock(mutex);
-            inFlight.emplace_back(std::move(block), std::move(task));
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                inFlight.emplace_back(std::move(block), std::move(task));
+            }
             changed.notify_all();
-            changed.wait(lock, [&] { return inFlight.size() <= maxInFlight || writerFailed; });
-            return !writerFailed;
+            while (true) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    if (inFlight.size() <= maxInFlight || writerFailed) {
+                        return !writerFailed;
+                    }
+                }
+                // all queued blocks formatted: the writer can always make progress now
+                helpFormat();
+                std::unique_lock<std::mutex> lock(mutex);
+                changed.wait(lock, [&] { return inFlight.size() <= maxInFlight || writerFailed; });
+                return !writerFailed;
+            }
         };
         std::exception_ptr producerError;
         try {
@@ -197,6 +225,7 @@ protected:
             std::lock_guard<std::mutex> lock(mutex);
             writerFailed = true;
         }
+        helpFormat();
         writer.join();
         for (auto& entry : inFlight) {
             pool.wait(entry.second);
