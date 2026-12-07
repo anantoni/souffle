@@ -92,6 +92,9 @@ protected:
     Own<ram::Condition> extraEntryCondition;
     Own<ram::Statement> tryAdaptiveJoin(const ast::Clause& clause);
 
+    /** Delta-first variant (--delta-first=N): a second plan that starts with a tiny delta */
+    Own<ram::Statement> tryDeltaFirst(const ast::Clause& clause);
+
     /** Indexing */
     void indexClause(const ast::Clause& clause);
     void indexGenerators(const ast::Clause& clause);

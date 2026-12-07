@@ -262,4 +262,17 @@ auto lazy(F f) {
     };
 }
 
+/** |a| <= n, at cost O(min(|a|, n)) iterator steps (relation size() may walk the whole B-tree).
+ * Used by compiled programs (delta-first plans) and works in split (-C) strata. */
+template <class A>
+inline bool sizeAtMost(const A& a, std::size_t n) {
+    auto it = a.begin();
+    auto end = a.end();
+    for (std::size_t i = 0; i <= n; i++) {
+        if (it == end) return true;
+        ++it;
+    }
+    return it == end;
+}
+
 }  // namespace souffle

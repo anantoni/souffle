@@ -91,6 +91,7 @@ TranslatorContext::TranslatorContext(const ast::TranslationUnit& tu) {
         sipsChosen = global->config().get("RamSIPS");
     }
     sipsMetric = ast::SipsMetric::create(sipsChosen, tu);
+    deltaFirstSipsMetric = mk<ast::MaxBoundSips>(tu);
 
     // Set up the correct strategy
     if (global->config().has("provenance")) {

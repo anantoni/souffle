@@ -2731,6 +2731,13 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     << ", *" << synthesiser.getRelationName(synthesiser.lookup(r)) << ")";
                 return;
             }
+            if (rel.getOperator() == BinaryConstraintOp::ULE && isA<RelationSize>(rel.getLHS()) &&
+                    isA<UnsignedConstant>(rel.getRHS())) {
+                const auto& l = as<RelationSize>(rel.getLHS())->getRelation();
+                out << "souffle::sizeAtMost(*" << synthesiser.getRelationName(synthesiser.lookup(l))
+                    << ", " << as<UnsignedConstant>(rel.getRHS())->getValue() << "ULL)";
+                return;
+            }
             // clang-format off
 #define EVAL_CHILD(ty, idx)        \
     out << "ramBitCast<" #ty ">("; \

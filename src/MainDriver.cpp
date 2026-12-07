@@ -685,6 +685,10 @@ std::vector<MainOption> getMainOptions() {
       {"no-split-loops", nextOptChar++, "", "", false,
           "Compiled programs: parallel scans hand out whole partition chunks only, instead of "
           "splitting a running chunk when threads are idle."},
+      {"delta-first", nextOptChar++, "N", "64", false,
+          "For a semi-naive rule version whose delta is not the outermost loop, also compile a plan "
+          "that starts with the delta, and run it instead when the delta holds at most N tuples "
+          "(absolute count). The other plan (SIPS or .plan) runs otherwise. 0 turns it off."},
       {"adaptive-join", nextOptChar++, "", "", false,
           "Compile two join orders for semi-naive rule versions and pick one per iteration by relation sizes."},
       {"RamSIPS", nextOptChar++, "NAME", "", false,

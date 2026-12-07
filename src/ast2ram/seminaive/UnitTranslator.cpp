@@ -989,6 +989,11 @@ Own<ram::TranslationUnit> UnitTranslator::translateUnit(ast::TranslationUnit& tu
     // Create the relevant RAM relations
     const auto& sccOrdering = tu.getAnalysis<ast::analysis::TopologicallySortedSCCGraphAnalysis>().order();
     auto ramRelations = createRamRelations(sccOrdering);
+    // nullary helper relations that profile the delta-first plans (ClauseTranslator::tryDeltaFirst)
+    for (const auto& name : context->getDeltaFirstRelations()) {
+        ramRelations.push_back(mk<ram::Relation>(name, 0, 0, std::vector<std::string>{},
+                std::vector<std::string>{}, RelationRepresentation::DEFAULT));
+    }
 
     // Combine all parts into the final RAM program
     ErrorReport& errReport = tu.getErrorReport();

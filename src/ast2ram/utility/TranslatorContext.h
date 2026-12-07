@@ -29,6 +29,7 @@
 #include "souffle/utility/ContainerUtil.h"
 #include <cstddef>
 #include <set>
+#include <string>
 #include <vector>
 
 namespace souffle {
@@ -150,6 +151,19 @@ public:
     const ast::SipsMetric* getSipsMetric() const {
         return sipsMetric.get();
     }
+    /** Join order of the delta-first plans (--delta-first): max-bound after the delta */
+    const ast::SipsMetric* getDeltaFirstSipsMetric() const {
+        return deltaFirstSipsMetric.get();
+    }
+
+    /** Delta-first plans with -p: a fresh nullary relation that records when the plan ran */
+    std::string newDeltaFirstRelation() const {
+        deltaFirstRelations.push_back("@delta_first_fired_" + std::to_string(deltaFirstRelations.size()));
+        return deltaFirstRelations.back();
+    }
+    const std::vector<std::string>& getDeltaFirstRelations() const {
+        return deltaFirstRelations;
+    }
 
     /** Translation strategy */
     Own<ram::Statement> translateNonRecursiveClause(
@@ -176,6 +190,8 @@ private:
     const ast::analysis::JoinSizeAnalysis* joinSizeAnalysis;
     std::map<const ast::Clause*, std::size_t> clauseNums;
     Own<ast::SipsMetric> sipsMetric;
+    Own<ast::SipsMetric> deltaFirstSipsMetric;
+    mutable std::vector<std::string> deltaFirstRelations;
     Own<TranslationStrategy> translationStrategy;
     std::map<const ast::Relation*, const ast::Relation*> deltaRel;
     ast::UnorderedQualifiedNameMap<const ast::Lattice*> lattices;

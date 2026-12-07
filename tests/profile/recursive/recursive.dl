@@ -11,3 +11,6 @@ C(x) :- A(x), B(x).
 R1(x) :- C(x).
 
 .output R1
+
+// the profile checks expect one plan per rule version: no delta-first plans
+.pragma "delta-first" "0"

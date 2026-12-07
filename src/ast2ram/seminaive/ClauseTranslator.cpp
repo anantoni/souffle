@@ -30,6 +30,7 @@
 #include "ast/StringConstant.h"
 #include "ast/SubsumptiveClause.h"
 #include "ast/UnnamedVariable.h"
+#include "ast/Variable.h"
 #include "ast/analysis/Functor.h"
 #include "ast/utility/Utils.h"
 #include "ast/utility/Visitor.h"
@@ -39,6 +40,8 @@
 #include "ast2ram/utility/Utils.h"
 #include "ast2ram/utility/ValueIndex.h"
 #include "ram/Aggregate.h"
+#include "ram/LogSize.h"
+#include "ram/Clear.h"
 #include "ram/Break.h"
 #include "ram/Conjunction.h"
 #include "ram/Constraint.h"
@@ -68,6 +71,8 @@
 #include "souffle/TypeAttribute.h"
 #include "souffle/utility/StringUtil.h"
 #include <map>
+#include <set>
+#include <sstream>
 #include <unordered_set>
 #include <vector>
 
@@ -117,6 +122,9 @@ Own<ram::Statement> ClauseTranslator::translateRecursiveClause(
 
     // Translate the resultant clause as would be done normally (or as two adaptive plans)
     Own<ram::Statement> rule = tryAdaptiveJoin(clause);
+    if (rule == nullptr) {
+        rule = tryDeltaFirst(clause);
+    }
     if (rule == nullptr) {
         rule = translateNonRecursiveClause(clause);
     }
@@ -783,6 +791,121 @@ Own<ram::Statement> ClauseTranslator::tryAdaptiveJoin(const ast::Clause& clause)
     auto queryA = translateNonRecursiveClause(clause);
     auto queryB = alt.translateNonRecursiveClause(clause);
     return mk<ram::Sequence>(std::move(queryA), std::move(queryB));
+}
+
+/**
+ * Delta-first variant. A semi-naive rule version whose delta atom D is not the outermost loop
+ * scans the outermost relation in full every iteration, even when D holds a handful of tuples.
+ * For such a version a second plan is compiled that starts with D; the rest of that plan is
+ * ordered by the max-bound SIPS (most bound arguments first, ties by body position). At run
+ * time the version executes exactly one of the two plans:
+ *
+ *   QUERY IF |D| >  N  (the version as before: its SIPS or .plan join order)
+ *   QUERY IF |D| <= N  (the delta-first plan)
+ *
+ * N = --delta-first, an absolute tuple count (0 turns the variant off). Both plans compute the
+ * same join, so the result is unchanged. The test |D| <= N stops counting after N+1 tuples in
+ * compiled programs. The delta-first plan adds the searches it needs; index selection adds or
+ * extends indexes for them (souffle --show=... or the generated code shows which).
+ */
+Own<ram::Statement> ClauseTranslator::tryDeltaFirst(const ast::Clause& clause) {
+    const auto& config = context.getGlobal()->config();
+    if (mode != DEFAULT || !isRecursive() || config.has("provenance") || !config.has("delta-first")) {
+        return nullptr;
+    }
+    const std::string& limitText = config.get("delta-first");
+    if (limitText.empty() || !isNumber(limitText.c_str())) {
+        return nullptr;
+    }
+    const RamUnsigned limit = RamUnsignedFromString(limitText, nullptr, 0);
+    if (limit == 0) {
+        return nullptr;
+    }
+    const auto* sips = dynamic_cast<const ast::StaticSipsMetric*>(context.getDeltaFirstSipsMetric());
+    if (sips == nullptr) {
+        return nullptr;
+    }
+
+    auto atoms = ast::getBodyLiterals<ast::Atom>(clause);
+    if (atoms.size() < 2 || version >= sccAtoms.size()) {
+        return nullptr;
+    }
+    const ast::Atom* deltaAtom = sccAtoms.at(version);
+    if (deltaAtom->getArity() == 0) {
+        return nullptr;
+    }
+    std::vector<std::string> atomNames;
+    std::size_t delta = atoms.size();
+    for (std::size_t i = 0; i < atoms.size(); i++) {
+        atomNames.push_back(getClauseAtomName(clause, atoms[i]));
+        if (atoms[i] == deltaAtom) {
+            delta = i;
+        }
+    }
+    if (delta == atoms.size() || !isPrefix("@delta_", atomNames[delta])) {
+        return nullptr;
+    }
+    auto orderA = getAtomOrderIndices(clause);
+    if (orderA.empty() || orderA[0] == delta) {
+        return nullptr;
+    }
+    auto orderB = sips->getReorderingWithFirst(&clause, atomNames, delta);
+    if (orderB == orderA || orderB.empty() || orderB[0] != delta) {
+        return nullptr;
+    }
+    // No cross product: every later atom must share a top-level variable with the atoms before
+    // it (a constant alone does not count). Otherwise each delta tuple would rescan that part of
+    // the relation, up to N times the work of the plan this variant replaces.
+    std::set<std::string> boundVars;
+    for (std::size_t pos = 0; pos < orderB.size(); pos++) {
+        const ast::Atom* atom = atoms[orderB[pos]];
+        bool joined = pos == 0 || atom->getArity() == 0;
+        for (const auto* arg : atom->getArguments()) {
+            if (const auto* var = as<ast::Variable>(arg)) {
+                joined = joined || contains(boundVars, var->getName());
+            }
+        }
+        if (!joined) {
+            return nullptr;
+        }
+        for (const auto* arg : atom->getArguments()) {
+            if (const auto* var = as<ast::Variable>(arg)) {
+                boundVars.insert(var->getName());
+            }
+        }
+    }
+
+    const std::string& deltaName = atomNames[delta];
+    auto deltaIsSmall = [&]() -> Own<ram::Condition> {
+        return mk<ram::Constraint>(BinaryConstraintOp::ULE, mk<ram::RelationSize>(deltaName),
+                mk<ram::UnsignedConstant>(limit));
+    };
+
+    ClauseTranslator alt(context, mode);
+    alt.sccAtoms = sccAtoms;
+    alt.version = version;
+    alt.orderOverride = orderB;
+    alt.extraEntryCondition = deltaIsSmall();
+    extraEntryCondition = mk<ram::Negation>(deltaIsSmall());
+
+    VecOwn<ram::Statement> seq;
+    seq.push_back(translateNonRecursiveClause(clause));
+    seq.push_back(alt.translateNonRecursiveClause(clause));
+    extraEntryCondition = nullptr;
+
+    // profile: per iteration, 1 if the delta-first plan ran with a non-empty delta
+    if (config.has("profile")) {
+        const std::string fired = context.newDeltaFirstRelation();
+        seq.push_back(mk<ram::Clear>(fired));
+        seq.push_back(mk<ram::Query>(mk<ram::Filter>(
+                mk<ram::Conjunction>(mk<ram::Negation>(mk<ram::EmptinessCheck>(deltaName)), deltaIsSmall()),
+                mk<ram::Insert>(fired, VecOwn<ram::Expression>{}))));
+        std::stringstream msg;
+        msg << "@delta-first;" << getConcreteRelationName(clause.getHead()->getQualifiedName()) << ";"
+            << version << ";" << deltaName << ";";
+        seq.push_back(mk<ram::LogSize>(fired, msg.str()));
+    }
+    return mk<ram::Sequence>(std::move(seq));
 }
 
 std::size_t ClauseTranslator::addOperatorLevel(const ast::Node* node) {

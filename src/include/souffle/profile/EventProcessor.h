@@ -499,6 +499,25 @@ public:
 } programRuntimeProcessor;
 
 /**
+ * Delta-first Profile Event Processor: 1 in an iteration where the delta-first plan ran
+ */
+const class DeltaFirstProcessor : public EventProcessor {
+public:
+    DeltaFirstProcessor() {
+        EventProcessorSingleton::instance().registerEventProcessor("@delta-first", this);
+    }
+    void process(ProfileDatabase& db, const std::vector<std::string>& signature, va_list& args) override {
+        const std::string& relation = signature[1];
+        const std::string& version = signature[2];
+        const std::string& delta = signature[3];
+        std::size_t number = va_arg(args, std::size_t);
+        std::string iteration = std::to_string(va_arg(args, std::size_t));
+        db.addTextEntry({"program", "delta-first", relation, version, "delta"}, delta);
+        db.addSizeEntry({"program", "delta-first", relation, version, "iteration", iteration, "fired"}, number);
+    }
+} deltaFirstProcessor;
+
+/**
  * Program Resource Utilisation Event Processor
  */
 const class ProgramResourceUtilisationProcessor : public EventProcessor {
