@@ -25,7 +25,10 @@
 #include "souffle/io/gzfstream.h"
 #endif
 
+#include <cerrno>
 #include <cstddef>
+#include <cstring>
+#include <stdexcept>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -139,12 +142,28 @@ protected:
     }
 };
 
+
+/**
+ * Throw the error of a failed write to `path`: a full disk or an I/O error must not leave a
+ * short output file behind an exit code of 0.
+ */
+[[noreturn]] inline void failedOutputWrite(const std::string& path, int err) {
+    std::stringstream msg;
+    msg << "Cannot write to <" << path << ">";
+    if (err != 0) {
+        msg << ": " << std::strerror(err);
+    }
+    msg << ".";
+    throw std::runtime_error(msg.str());
+}
+
 class WriteFileCSV : public WriteStreamCSV {
 public:
     WriteFileCSV(const std::map<std::string, std::string>& rwOperation, const SymbolTable& symbolTable,
             const RecordTable& recordTable)
             : WriteStreamCSV(rwOperation, symbolTable, recordTable),
-              file(getFileName(rwOperation), std::ios::out | std::ios::binary) {
+              path(getFileName(rwOperation)),
+              file(path, std::ios::out | std::ios::binary) {
         if (getOr(rwOperation, "headers", "false") == "true") {
             file << rwOperation.at("attributeNames") << std::endl;
         }
@@ -159,6 +178,7 @@ public:
     ~WriteFileCSV() override = default;
 
 protected:
+    const std::string path;
     std::ofstream file;
 
     void writeNullary() override {
@@ -176,8 +196,24 @@ protected:
         formatBlockCSV(block);
     }
     void writeBlock(Block& block) override {
+        errno = 0;
         file.write(block.text.data(), static_cast<std::streamsize>(block.text.size()));
         std::string().swap(block.text);
+        if (!file) {
+            failedOutputWrite(path, errno);
+        }
+    }
+
+    /** Close the file; any failed write or close is an error. */
+    void finish() override {
+        if (!file.is_open()) {
+            return;
+        }
+        errno = 0;
+        file.close();
+        if (!file) {
+            failedOutputWrite(path, errno);
+        }
     }
 
     /**
@@ -202,7 +238,8 @@ public:
     WriteGZipFileCSV(const std::map<std::string, std::string>& rwOperation, const SymbolTable& symbolTable,
             const RecordTable& recordTable)
             : WriteStreamCSV(rwOperation, symbolTable, recordTable),
-              file(getFileName(rwOperation), std::ios::out | std::ios::binary) {
+              path(getFileName(rwOperation)),
+              file(path, std::ios::out | std::ios::binary) {
         if (!file.is_open()) {
             std::stringstream errorMessage;
             errorMessage << "Cannot write to <" << getFileName(rwOperation) << ">.";
@@ -232,8 +269,24 @@ protected:
         formatBlockCSV(block);
     }
     void writeBlock(Block& block) override {
+        errno = 0;
         file.write(block.text.data(), static_cast<std::streamsize>(block.text.size()));
         std::string().swap(block.text);
+        if (!file) {
+            failedOutputWrite(path, errno);
+        }
+    }
+
+    /** Close the file; any failed write or close is an error. */
+    void finish() override {
+        if (!file.is_open()) {
+            return;
+        }
+        errno = 0;
+        file.close();
+        if (!file) {
+            failedOutputWrite(path, errno);
+        }
     }
 
     /**
@@ -251,6 +304,7 @@ protected:
         return name;
     }
 
+    const std::string path;
     gzfstream::ogzfstream file;
 };
 #endif

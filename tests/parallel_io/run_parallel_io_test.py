@@ -258,6 +258,12 @@ def case_errors(args, work):
                              '.output O(IO=parquet, filename="no/such/dir/O.parquet")\n'
                              ".decl P(x:number)\n.output P\nO(x) :- Good(x).\nP(x) :- O(x), x < 3.\n", []),
     }
+    if os.path.exists("/dev/full"):
+        # every write fails with ENOSPC: a full disk must be an error, not a short file
+        for name, opts in [("full_disk", ""), ("full_disk_gz", ", compress=true")]:
+            programs[name] = (".decl Good(x:number)\n.input Good\n.decl O(x:number)\n"
+                              '.output O(filename="/dev/full"' + opts + ')\n'
+                              ".decl P(x:number)\n.output P\nO(x) :- Good(x).\nP(x) :- O(x), x < 3.\n", [])
     for name, (text, extra) in programs.items():
         program = work / (name + ".dl")
         program.write_text(text, encoding="utf-8")
