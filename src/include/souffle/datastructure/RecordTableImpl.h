@@ -19,10 +19,12 @@
 #include "souffle/datastructure/ConcurrentFlyweight.h"
 #include "souffle/utility/span.h"
 
+#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -506,27 +508,44 @@ public:
                     RamDomain /* key */)>&) const override {}
 };
 
-/** A concurrent Record Table with some specialized record maps. */
+/**
+ * A concurrent Record Table with some specialized record maps.
+ *
+ * pack() and unpack() take no table-wide lock: the record maps are reached
+ * through a directory of atomic pointers, indexed by arity. A map is never
+ * removed or moved once created; growing the directory publishes a new copy
+ * and keeps the old one alive until the table is destroyed, so a concurrent
+ * reader holding the old directory still sees valid maps. Creating a map for
+ * a new arity is serialized by a mutex (rare: once per arity).
+ */
 template <std::size_t... SpecializedArities>
 class SpecializedRecordTable : public RecordTable {
 private:
-    // The current size of the Maps vector.
-    std::size_t Size;
+    /// A directory of record maps, indexed by arity.
+    struct Directory {
+        explicit Directory(const std::size_t Capacity)
+                : Capacity(Capacity), Maps(new std::atomic<RecordMap*>[Capacity]()) {}
 
-    // The record maps, indexed by arity.
-    std::vector<RecordMap*> Maps;
+        const std::size_t Capacity;
+        std::unique_ptr<std::atomic<RecordMap*>[]> Maps;
+    };
 
-    // The concurrency manager.
-    mutable ConcurrentLanes Lanes;
+    // The current directory.
+    std::atomic<Directory*> Current;
+
+    // All directories ever published (the last one is Current); freed with the table.
+    std::vector<std::unique_ptr<Directory>> Directories;
+
+    // Serializes the creation of record maps and the growth of the directory.
+    std::mutex Creation;
+
+    // The number of concurrent access lanes given to new record maps.
+    std::size_t NumLanes;
 
     template <std::size_t Arity, std::size_t... Arities>
     void CreateSpecializedMaps() {
-        if (Arity >= Size) {
-            Size = Arity + 1;
-            Maps.reserve(Size);
-            Maps.resize(Size);
-        }
-        Maps[Arity] = new SpecializedRecordMap<Arity>(Lanes.lanes());
+        Directory& Dir = growDirectory(Arity);
+        Dir.Maps[Arity].store(new SpecializedRecordMap<Arity>(NumLanes), std::memory_order_release);
         if constexpr (sizeof...(Arities) > 0) {
             CreateSpecializedMaps<Arities...>();
         }
@@ -534,15 +553,17 @@ private:
 
 public:
     /** @brief Construct a record table with the number of concurrent access lanes. */
-    SpecializedRecordTable(const std::size_t LaneCount) : Size(0), Lanes(LaneCount) {
+    SpecializedRecordTable(const std::size_t LaneCount) : Current(nullptr), NumLanes(LaneCount) {
+        growDirectory(16);
         CreateSpecializedMaps<SpecializedArities...>();
     }
 
     SpecializedRecordTable() : SpecializedRecordTable(1) {}
 
     virtual ~SpecializedRecordTable() {
-        for (auto Map : Maps) {
-            delete Map;
+        Directory* Dir = Current.load(std::memory_order_relaxed);
+        for (std::size_t Arity = 0; Arity < Dir->Capacity; ++Arity) {
+            delete Dir->Maps[Arity].load(std::memory_order_relaxed);
         }
     }
 
@@ -550,38 +571,36 @@ public:
      * @brief set the number of concurrent access lanes.
      * Not thread-safe, use only when the datastructure is not being used.
      */
-    virtual void setNumLanes(const std::size_t NumLanes) override {
-        Lanes.setNumLanes(NumLanes);
-        for (auto& Map : Maps) {
-            if (Map) {
-                Map->setNumLanes(NumLanes);
+    virtual void setNumLanes(const std::size_t Lanes) override {
+        NumLanes = Lanes;
+        Directory* Dir = Current.load(std::memory_order_relaxed);
+        for (std::size_t Arity = 0; Arity < Dir->Capacity; ++Arity) {
+            if (RecordMap* Map = Dir->Maps[Arity].load(std::memory_order_relaxed)) {
+                Map->setNumLanes(Lanes);
             }
         }
     }
 
     /** @brief convert tuple to record reference */
     virtual RamDomain pack(const RamDomain* Tuple, const std::size_t Arity) override {
-        auto Guard = Lanes.guard();
         return lookupMap(Arity).pack(Tuple);
     }
 
     /** @brief convert tuple to record reference */
     virtual RamDomain pack(const std::initializer_list<RamDomain>& List) override {
-        auto Guard = Lanes.guard();
         return lookupMap(List.size()).pack(std::data(List));
     }
 
     /** @brief convert record reference to a record */
     virtual const RamDomain* unpack(const RamDomain Ref, const std::size_t Arity) const override {
-        auto Guard = Lanes.guard();
         return lookupMap(Arity).unpack(Ref);
     }
 
     void enumerate(const std::function<void(const RamDomain* /*tuple*/, std::size_t /* arity*/,
                     RamDomain /* key */)>& Callback) const override {
-        auto Guard = Lanes.guard();
-        for (std::size_t Arity = 0; Arity < Maps.size(); ++Arity) {
-            const RecordMap* Map = Maps.at(Arity);
+        const Directory* Dir = Current.load(std::memory_order_acquire);
+        for (std::size_t Arity = 0; Arity < Dir->Capacity; ++Arity) {
+            const RecordMap* Map = Dir->Maps[Arity].load(std::memory_order_acquire);
             if (Map != nullptr) {
                 Map->enumerate(Callback);
             }
@@ -591,44 +610,59 @@ public:
 private:
     /** @brief lookup RecordMap for a given arity; the map for that arity must exist. */
     RecordMap& lookupMap(const std::size_t Arity) const {
-        assert(Arity < Size && "Lookup for an arity while there is no record for that arity.");
-        auto* Map = Maps[Arity];
+        const Directory* Dir = Current.load(std::memory_order_acquire);
+        assert(Arity < Dir->Capacity && "Lookup for an arity while there is no record for that arity.");
+        RecordMap* Map = Dir->Maps[Arity].load(std::memory_order_acquire);
         assert(Map != nullptr && "Lookup for an arity while there is no record for that arity.");
         return *Map;
     }
 
     /** @brief lookup RecordMap for a given arity; if it does not exist, create new RecordMap */
     RecordMap& lookupMap(const std::size_t Arity) {
-        if (Arity < Size) {
-            auto* Map = Maps[Arity];
-            if (Map) {
+        const Directory* Dir = Current.load(std::memory_order_acquire);
+        if (Arity < Dir->Capacity) {
+            if (RecordMap* Map = Dir->Maps[Arity].load(std::memory_order_acquire)) {
                 return *Map;
             }
         }
-
-        createMap(Arity);
-        return *Maps[Arity];
+        return createMap(Arity);
     }
 
-    /** @brief create the RecordMap for the given arity. */
-    void createMap(const std::size_t Arity) {
-        Lanes.beforeLockAllBut();
-        if (Arity < Size && Maps[Arity] != nullptr) {
-            // Map of required arity has been created concurrently
-            Lanes.beforeUnlockAllBut();
-            return;
+    /** @brief create the RecordMap for the given arity, unless it was created concurrently. */
+    RecordMap& createMap(const std::size_t Arity) {
+        std::lock_guard<std::mutex> Guard(Creation);
+        Directory& Dir = growDirectory(Arity);
+        RecordMap* Map = Dir.Maps[Arity].load(std::memory_order_relaxed);
+        if (Map == nullptr) {
+            Map = new GenericRecordMap(NumLanes, Arity);
+            Dir.Maps[Arity].store(Map, std::memory_order_release);
         }
-        Lanes.lockAllBut();
+        return *Map;
+    }
 
-        if (Arity >= Size) {
-            Size = Arity + 1;
-            Maps.reserve(Size);
-            Maps.resize(Size);
+    /**
+     * @brief make sure the directory has an entry for the given arity and return it.
+     * Called by the constructor or with the Creation mutex held.
+     */
+    Directory& growDirectory(const std::size_t Arity) {
+        Directory* Dir = Current.load(std::memory_order_relaxed);
+        if (Dir != nullptr && Arity < Dir->Capacity) {
+            return *Dir;
         }
-        Maps[Arity] = new GenericRecordMap(Lanes.lanes(), Arity);
-
-        Lanes.beforeUnlockAllBut();
-        Lanes.unlockAllBut();
+        std::size_t Capacity = (Dir == nullptr ? 1 : Dir->Capacity);
+        while (Capacity <= Arity) {
+            Capacity <<= 1;
+        }
+        auto Next = std::make_unique<Directory>(Capacity);
+        if (Dir != nullptr) {
+            for (std::size_t I = 0; I < Dir->Capacity; ++I) {
+                Next->Maps[I].store(Dir->Maps[I].load(std::memory_order_relaxed), std::memory_order_relaxed);
+            }
+        }
+        Directory* Published = Next.get();
+        Directories.push_back(std::move(Next));
+        Current.store(Published, std::memory_order_release);
+        return *Published;
     }
 };
 

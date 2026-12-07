@@ -9,8 +9,11 @@
 
 #include "ConcurrentInsertOnlyHashMap.h"
 #include "souffle/utility/ParallelUtil.h"
+#include <array>
+#include <atomic>
 #include <cassert>
 #include <cstring>
+#include <mutex>
 
 namespace souffle {
 
@@ -23,9 +26,13 @@ namespace souffle {
  * Access to the datastructure is lock-free between different lanes.
  * Concurrent accesses through the same lane is sequential.
  *
- * Growing the datastructure requires to temporarily lock all lanes to let a
+ * Growing the hash-map requires to temporarily lock all lanes to let a
  * single lane perform the growing operation. The global lock is amortized
  * thanks to an exponential growth strategy.
+ *
+ * The index -> key direction (fetch) takes no lock: the index array is an
+ * append-only list of chunks that never move once allocated, and each slot is
+ * published with a release store and read with an acquire load.
  *
  */
 template <class LanesPolicy, class Key, class Hash = std::hash<Key>, class KeyEqual = std::equal_to<Key>,
@@ -137,12 +144,12 @@ public:
 
         reference operator*() const {
             const auto Guard = This->Lanes.guard(Lane);
-            return *This->Slots[index(Slot)];
+            return *This->loadSlot(index(Slot));
         }
 
         pointer operator->() const {
             const auto Guard = This->Lanes.guard(Lane);
-            return This->Slots[index(Slot)];
+            return This->loadSlot(index(Slot));
         }
 
         Iterator& operator++() {
@@ -233,10 +240,9 @@ public:
             : Lanes(LaneCount), HandleCount(LaneCount),
               Mapping(LaneCount, InitialCapacity, hash, key_equal, key_factory),
               FirstSlotIsReserved(ReserveFirst) {
-        Slots = std::make_unique<const value_type*[]>(InitialCapacity);
         Handles = std::make_unique<Handle[]>(HandleCount);
         NextSlot = (FirstSlotIsReserved ? 1 : 0);
-        SlotCount = InitialCapacity;
+        ensureSlots(InitialCapacity);
     }
 
     /// Initialize the datastructure with a capacity of 8 elements.
@@ -255,6 +261,9 @@ public:
             if (Handles[I].NextNode) {
                 delete Handles[I].NextNode;
             }
+        }
+        for (auto& Chunk : Chunks) {
+            delete[] Chunk.load(std::memory_order_relaxed);
         }
     }
 
@@ -279,12 +288,7 @@ public:
      */
     void reserve(const std::size_t Count) {
         Mapping.reserve(Count);
-        if (Count > SlotCount) {
-            std::unique_ptr<const value_type*[]> NewSlots = std::make_unique<const value_type*[]>(Count);
-            std::memcpy(NewSlots.get(), Slots.get(), sizeof(const value_type*) * SlotCount);
-            Slots = std::move(NewSlots);
-            SlotCount = Count;
-        }
+        ensureSlots(Count);
     }
 
     /**
@@ -306,11 +310,12 @@ public:
     void insertAt(const lane_id H, const index_type Idx, Args&&... Xs) {
         const auto Lane = Lanes.guard(H);
         node_type Node = Mapping.node(Idx);
-        Slots[Idx] = &Node->value();
+        ensureSlots(static_cast<std::size_t>(Idx) + 1);
+        storeSlot(Idx, &Node->value());
         auto Res = Mapping.get(H, Node, std::forward<Args>(Xs)...);
         if (!Res.second) {
             // already present (callers prevent this): leave the index unused
-            Slots[Idx] = nullptr;
+            storeSlot(Idx, nullptr);
             delete Node;
         }
     }
@@ -333,10 +338,17 @@ public:
 
     /// Return the value associated with the given index.
     /// Assumption: the index is mapped in the datastructure.
-    const Key& fetch(const lane_id H, const index_type Idx) const {
-        const auto Lane = Lanes.guard(H);
-        assert(Idx < SlotCount.load(std::memory_order_relaxed));
-        return Slots[Idx]->first;
+    /// Takes no lock (see the class comment); the lane is not used.
+    const Key& fetch(const lane_id, const index_type Idx) const {
+        return fetch(Idx);
+    }
+
+    /// Return the value associated with the given index, without taking any lock.
+    /// Assumption: the index is mapped in the datastructure.
+    const Key& fetch(const index_type Idx) const {
+        const value_type* V = loadSlot(Idx);
+        assert(V != nullptr && "fetch of an index that is not mapped");
+        return V->first;
     }
 
     /// Return the pair of the index for the given value and a boolean
@@ -363,42 +375,21 @@ public:
 
         slot_type Slot = Handles[H].NextSlot;
 
-        // Getting the next insertion slot for the current lane may require
-        // more than one attempts if the datastructure must grow and other
-        // threads are waiting for the same lane @p H.
-        while (true) {
-            if (Slot == NONE) {
-                // Reserve a slot for the lane, the datastructure might need to
-                // grow before the slot memory location becomes available.
-                Slot = NextSlot++;
-                Handles[H].NextSlot = Slot;
-                Handles[H].NextNode = Mapping.node(static_cast<index_type>(Slot));
-            }
-
-            if (Slot >= SlotCount.load(std::memory_order_relaxed)) {
-                // The slot memory location is not yet available, try to
-                // grow the datastructure. Other threads in other lanes might
-                // be attempting to grow the datastructure concurrently.
-                //
-                // Anyway when this call returns the Slot memory location is
-                // available.
-                tryGrow(H);
-
-                // Reload the Slot for the current lane since another thread
-                // using the same lane may take-over the lane during tryGrow()
-                // and consume the slot before the current thread is
-                // rescheduled on the lane.
-                Slot = Handles[H].NextSlot;
-            } else {
-                // From here the slot is known, allocated and available.
-                break;
-            }
+        if (Slot == NONE) {
+            // Reserve a slot for the lane and make sure its memory location
+            // exists. Allocating a chunk does not move the existing ones, so
+            // it needs no lane lock and concurrent fetches are not disturbed.
+            Slot = NextSlot++;
+            ensureSlots(static_cast<std::size_t>(Slot) + 1);
+            Handles[H].NextSlot = Slot;
+            Handles[H].NextNode = Mapping.node(static_cast<index_type>(Slot));
         }
 
         Node = Handles[H].NextNode;
 
-        // Insert key in the index in advance.
-        Slots[Slot] = &Node->value();
+        // Insert key in the index in advance. The release store makes the
+        // node's value visible to any thread that later reads the slot.
+        storeSlot(index(Slot), &Node->value());
 
         auto Res = Mapping.get(H, Node, std::forward<Args>(Xs)...);
         if (Res.second) {
@@ -413,7 +404,7 @@ public:
             // The reserved slot and node remains in the lane state so that
             // they can be consumed by the next insertion operation on this
             // lane.
-            Slots[Slot] = nullptr;
+            storeSlot(index(Slot), nullptr);
             return std::make_pair(Res.first->second, false);
         }
     }
@@ -443,8 +434,22 @@ private:
     // Handle for each concurrent lane.
     std::unique_ptr<Handle[]> Handles;
 
-    // Slots[I] points to the value associated with index I.
-    std::unique_ptr<const value_type*[]> Slots;
+    // The slot of index I points to the value associated with index I.
+    //
+    // Slots live in an append-only list of chunks: chunk K holds
+    // (FirstChunkSize << K) slots and covers the indices
+    // [FirstChunkSize * (2^K - 1), FirstChunkSize * (2^(K+1) - 1)).
+    // A chunk never moves once allocated, so readers need no lock; the total
+    // allocated size stays below twice the number of slots in use (plus the
+    // first chunk), as with a doubling array, and growing copies nothing.
+    using slot_cell = std::atomic<const value_type*>;
+    static constexpr unsigned FirstChunkLog = 6;
+    static constexpr std::size_t FirstChunkSize = std::size_t(1) << FirstChunkLog;
+    static constexpr std::size_t MaxChunks = sizeof(std::size_t) * 8 - FirstChunkLog;
+    std::array<std::atomic<slot_cell*>, MaxChunks> Chunks{};
+
+    // Serializes chunk allocation (rare: once per chunk).
+    std::mutex ChunkAllocation;
 
     // The map from keys to index.
     map_type Mapping;
@@ -452,47 +457,68 @@ private:
     // Next available slot.
     std::atomic<slot_type> NextSlot;
 
-    // Number of slots.
-    std::atomic<slot_type> SlotCount;
 
     /// If true, the first slot (index 0) is not a valid entry.
     const bool FirstSlotIsReserved;
 
-    /// Grow the datastructure if needed.
-    bool tryGrow(const lane_id H) {
-        // This call may release and re-acquire the lane to
-        // allow progress of a concurrent growing operation.
-        //
-        // It is possible that another thread is waiting to
-        // enter the same lane, and that other thread might
-        // take and leave the lane before the current thread
-        // re-acquires it.
-        Lanes.beforeLockAllBut(H);
+    /// Return the chunk number of the given index and the position inside the chunk.
+    static std::pair<std::size_t, std::size_t> locate(const std::size_t Idx) {
+        const std::size_t P = Idx + FirstChunkSize;
+        const std::size_t Log = floorLog2(P);
+        const std::size_t K = Log - FirstChunkLog;
+        return {K, P - (std::size_t(1) << Log)};
+    }
 
-        if (NextSlot < SlotCount) {
-            // Current size is fine
-            Lanes.beforeUnlockAllBut(H);
-            return false;
+    static std::size_t floorLog2(const std::size_t X) {
+        assert(X != 0);
+#if defined(__GNUC__) || defined(__clang__)
+        return sizeof(unsigned long long) * 8 - 1 - static_cast<std::size_t>(__builtin_clzll(X));
+#else
+        std::size_t L = 0;
+        for (std::size_t Y = X; Y > 1; Y >>= 1) {
+            ++L;
         }
+        return L;
+#endif
+    }
 
-        Lanes.lockAllBut(H);
-
-        {  // safe section
-            const std::size_t CurrentSize = SlotCount;
-            std::size_t NewSize = (CurrentSize << 1);  // double size policy
-            while (NewSize < NextSlot) {
-                NewSize <<= 1;  // double size
+    /// Make sure the slots of indices [0, Count) exist. Thread-safe.
+    void ensureSlots(const std::size_t Count) {
+        if (Count == 0) {
+            return;
+        }
+        const std::size_t Last = locate(Count - 1).first;
+        if (Chunks[Last].load(std::memory_order_acquire) != nullptr) {
+            // chunks are allocated in order, so all earlier ones exist too
+            return;
+        }
+        std::lock_guard<std::mutex> Guard(ChunkAllocation);
+        for (std::size_t K = 0; K <= Last; ++K) {
+            if (Chunks[K].load(std::memory_order_relaxed) == nullptr) {
+                // value-initialized: every slot starts as nullptr
+                slot_cell* Chunk = new slot_cell[FirstChunkSize << K]();
+                Chunks[K].store(Chunk, std::memory_order_release);
             }
-            std::unique_ptr<const value_type*[]> NewSlots = std::make_unique<const value_type*[]>(NewSize);
-            std::memcpy(NewSlots.get(), Slots.get(), sizeof(const value_type*) * CurrentSize);
-            Slots = std::move(NewSlots);
-            SlotCount = NewSize;
         }
+    }
 
-        Lanes.beforeUnlockAllBut(H);
-        Lanes.unlockAllBut(H);
+    /// Publish the value of a slot whose chunk exists.
+    void storeSlot(const index_type Idx, const value_type* V) {
+        const auto [K, Off] = locate(static_cast<std::size_t>(Idx));
+        slot_cell* Chunk = Chunks[K].load(std::memory_order_acquire);
+        assert(Chunk != nullptr && "slot chunk not allocated");
+        Chunk[Off].store(V, std::memory_order_release);
+    }
 
-        return true;
+    /// Read the value of a slot; nullptr if the slot is unset or its chunk does not exist.
+    const value_type* loadSlot(const index_type Idx) const {
+        const auto [K, Off] = locate(static_cast<std::size_t>(Idx));
+        assert(K < MaxChunks);
+        const slot_cell* Chunk = Chunks[K].load(std::memory_order_acquire);
+        if (Chunk == nullptr) {
+            return nullptr;
+        }
+        return Chunk[Off].load(std::memory_order_acquire);
     }
 };
 
@@ -534,7 +560,7 @@ public:
     }
 
     const Key& fetch(const index_type Idx) const {
-        return Base::fetch(Base::Lanes.threadLane(), Idx);
+        return Base::fetch(Idx);
     }
 
     template <class... Args>
@@ -585,7 +611,7 @@ public:
     }
 
     const Key& fetch(const index_type Idx) const {
-        return Base::fetch(0, Idx);
+        return Base::fetch(Idx);
     }
 
     template <class... Args>
