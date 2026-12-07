@@ -206,9 +206,9 @@ Which rules take part:
   as loops of the group.
 - Rules without a parallel operation (for example nullary heads) run as a
   task on one thread.
-- These keep their own parallel region: batch-skip queries
-  (docs/batch-skip.md), other parallel operations (aggregates, existence
-  checks) and scans with a `break`. Later rules that
+- Batch-skip queries (docs/batch-skip.md) take part since item 9.
+- These keep their own parallel region: other parallel operations
+  (aggregates, existence checks) and scans with a `break`. Later rules that
   conflict with none of them may move ahead of them into the group.
 - Rules with erase (subsumption), guarded inserts (choice, lattices) or
   auto-increment end the run, as do merges, swaps, clears, IO, exits, calls
@@ -235,9 +235,66 @@ How a group runs (`souffle::RuleGroup`, `souffle/utility/ParallelUtil.h`):
 `SOUFFLE_SCHED_REPORT=1` set while compiling prints how many rules were
 grouped, and why the other statements kept their barrier.
 
+### 9. Batch-skip queries in the rule groups (compiled programs)
+
+After item 8, a profile of the regions that still fork showed batch-skip
+queries as the largest kind. Region calls and wall time inside them come from
+a preload library on `GOMP_parallel`, one run at 16 threads; each outlined
+function was mapped to its line of the generated code. The wall time includes
+the rule work done inside the regions.
+
+| kind | spring 2objH: regions per iteration | share of run wall | eclipse 1cs: regions per iteration | share of run wall |
+|---|---|---|---|---|
+| batch-skip, plain form | 12.2 | 48.5% | 10.5 | 25.6% |
+| batch-skip, skipping form | 12.3 | 11.4% | 7.4 | 6.9% |
+| flushes and merges (bulk groups) | 7.9 | 13.7% | 6.4 | 19.8% |
+| rule groups (item 8) | 1.0 | 9.0% | 0.9 | 16.8% |
+| set-layout merges (`SetLayout.h`) | 5.7 | 2.6% | 4.1 | 5.8% |
+| other regions in the generated code | 0.3 | 1.6% | 0.2 | 1.4% |
+| scans with a break | 0.0 | 0.0% | 0.0 | 0.0% |
+
+How batch-skip queries join:
+
+- A batch-skip query whose plain form is a splittable parallel scan becomes a
+  loop of the group. Whether it skips is decided before the group runs:
+  `useSkip` reads only the rule's state from earlier queries. `endQuery` runs
+  after the group, once per query, in program order.
+- Plain form: the ordinary loop body.
+- Skipping form of an edge-delta query whose outer loop is that scan: the same
+  claim-and-skip body per outer tuple, inside the group's region. A thread
+  keeps a `batchskip::Local` per visit to the loop and merges it into the rule
+  at the end of the visit.
+- Skipping form of a payload-delta query: it scatters, sorts and groups the
+  delta in phases with barriers of their own, so it runs alone, in its own
+  region, before the group starts. It conflicts with no rule of the group.
+- On spring 2objH, 72 of the 74 batch-skip queries join; 35 of them can skip
+  inside the group.
+
+Measured like item 8 (cores 32-47, plus SMT siblings 160-175 at 32 threads;
+median of 3, the two builds alternating; outputs hash-equal to stack in every
+run). "compute" is wall time minus the final wait for the output files, which
+varied by up to 20 s between runs because of other disk traffic.
+
+| case | threads | item 8 wall | item 9 wall | item 8 compute | item 9 compute | regions per iteration (median) |
+|---|---|---|---|---|---|---|
+| spring 2-object-sensitive+heap | 16 | 120.2 | 117.4 | 113.8 | 111.2 | 45 -> 24 |
+| spring 2-object-sensitive+heap | 32 | 91.1 | 89.1 | 85.1 | 82.6 | |
+| eclipse 1-call-site-sensitive | 16 | 182.0 | 178.6 | 156.1 | 152.7 | 24 -> 11 |
+| eclipse 1-call-site-sensitive | 32 | 155.1 | 143.2 | 121.5 | 116.3 | |
+| h2 1-call-site-sensitive | 16 | 104.2 | 102.2 | 96.8 | 95.3 | 35 -> 15 |
+| h2 1-call-site-sensitive | 32 | 85.5 | 84.5 | 78.3 | 76.9 | |
+| spring context-insensitive | 16 | 14.4 | 14.5 | 13.5 | 13.7 | 37 -> 14 |
+| sunflow 1-object-sensitive | 16 | 11.6 | 11.3 | 11.0 | 10.7 | 37 -> 14 |
+
+The gain is 1 to 4% of compute time on seven of the eight; spring-ci does not
+change. Peak memory does not change. After item 9 the largest kinds of region
+left are the flushes and merges (bulk groups, 6 to 8 per iteration), the
+skipping forms of payload-delta queries (4 to 7) and the set-layout merges (4
+to 6).
+
 ### Interpreter coverage
 
-The interpreter gets items 3 and 4, not items 5 to 8. It does not get the partitioned merge or the
+The interpreter gets items 3 and 4, not items 5 to 9. It does not get the partitioned merge or the
 insert buffers, because it uses its own relation classes.
 
 ## Switches
@@ -256,6 +313,7 @@ insert buffers, because it uses its own relation classes.
 | `SOUFFLE_PAR_SPLIT_BLOCK=n` (run time) | outer tuples per block of a splitting loop (default 2); 0 turns splitting off |
 | `--no-concurrent-rules` (souffle, when compiling) | every rule runs in its own parallel region, as before |
 | `SOUFFLE_CONCURRENT_RULES=0` (run time) | the same, at run time |
+| `--no-batch-skip-groups` (souffle, when compiling) | batch-skip queries keep their own parallel region, as before item 9 |
 | `SOUFFLE_SCHED_REPORT=1` (souffle, when compiling) | print what was grouped and why the other statements kept their barrier |
 | `GOMP_SPINCOUNT=10000` (run time, GCC OpenMP) | optional, not a default: threads spin briefly before sleeping, which speeds up the many short parallel regions at the cost of CPU time |
 
@@ -413,6 +471,11 @@ operations, the flushes and the merges; how they split was not measured.
   counts, and checks that every tuple is passed once and every serial task runs
   once. It also checks that a loop whose cost sits at its end gets split and
   helped, and that each task can run on its own.
+- The evaluation test `batchskip_groups` (8 threads) runs edge-delta and
+  payload-delta batch-skip queries, with set-layout and B-tree payloads, in
+  rule groups. Its outputs must equal the interpreter's. With item 9 the full
+  suite (3,890 tests) passes with default settings and with
+  `SOUFFLE_IO_JOBS=8`.
 - The evaluation test `concurrent_rules` (8 threads) has a recursive stratum
   of six relations with full scans, an index scan with a constant, a nullary
   rule, a scan with a break and several rules per relation, and a
