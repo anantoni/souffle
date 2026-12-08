@@ -427,12 +427,11 @@ store of a relation R where
 It then emits `asyncIO.streamBegin()` and `streamAppend(R)` before the loop,
 `streamAppend(@delta_R)` after the swap (the round's new tuples) and
 `streamFinish()` at the store, which writes what is left on the IO pool. At
-run time (`SOUFFLE_STREAM_OUTPUT=1`, `--io-jobs` > 1, more than one evaluation
-thread, `IO=file` without compression) each append copies the tuples at once,
+run time (on by default, `SOUFFLE_STREAM_OUTPUT=0` turns it off; with `--io-jobs` > 1,
+more than one evaluation thread, `IO=file` without compression) each append copies the tuples at once,
 in parallel over the relation's partition (0.75 s in total for the 403M rows of
 eclipse); a writer thread per stream keeps at most 4 blocks formatting on the
-IO pool (`SOUFFLE_STREAM_WINDOW`) and writes them in order. With streaming the
-IO threads run at nice 19 (`SOUFFLE_IO_NICE`). Every 1 GiB the pages more than
+IO pool (`SOUFFLE_STREAM_WINDOW`) and writes them in order. Every 1 GiB the pages more than
 48 GiB behind the end of the file are dropped from the page cache, so the
 output does not fill the memory the evaluation needs
 (`SOUFFLE_STREAM_CACHE=lag`; `sync` writes back and drops every GiB, `keep`
@@ -446,7 +445,8 @@ evaluation thread. Two runs of the unchanged branch already write
 `VarPointsTo`, `CallGraphEdge`, `ReachableContext` and six more eclipse
 outputs in different orders.
 
-`SOUFFLE_IO_FAST_FORMAT=1` formats CSV blocks without iostreams: the column
+The CSV writer now formats blocks without iostreams (`SOUFFLE_IO_FAST_FORMAT=0`
+turns this off): the column
 types (integer, unsigned, symbol, records, also recursive) are resolved once.
 The text is the same. Floats, ADTs and `rfc4180` keep the old path. It halves
 the formatting CPU (`VarPointsTo` on eclipse: 112 to 61 cpu-s), which matters
@@ -456,8 +456,9 @@ The cost: formatting next to the evaluation slows the fixpoint by 4 to 8%
 (compute on eclipse 165.8 to 176.2 s, h2 587.8 to 618.2 s). On eclipse,
 streaming that only copies the tuples costs nothing (compute 163.2 s),
 formatting without writing costs about 7 s, formatting and writing 9 to 11 s.
-Nice 19, the window of 4 and the page-cache mode each change the wall time
-by less than the run-to-run spread (2 s). The final wait it removes is larger
+Running the IO threads at nice 19 (`SOUFFLE_IO_NICE=19`; default 0), the window
+of 4 and the page-cache mode each change the wall time by less than the
+run-to-run spread (2 s). The final wait it removes is larger
 on the big cases (27 s on eclipse, 100 to 150 s on h2) and about as large on
 the small ones (spring, h2-1cs: 6 to 9 s), so it gains 10% on h2 and eclipse
 and 1 to 3% on spring and h2-1cs (measurements below).
@@ -494,10 +495,10 @@ insert buffers, because it uses its own relation classes.
 | `SOUFFLE_BULK_SPLIT=k` (run time) | key ranges per thread in a partitioned insert (default 2, before item 10: 1) |
 | `SOUFFLE_BULK_TIMES=1` (run time) | print the wall time of flushes, merges and clear groups at exit |
 | `GOMP_SPINCOUNT=10000` (run time, GCC OpenMP) | optional, not a default: threads spin briefly before sleeping, which speeds up the many short parallel regions at the cost of CPU time |
-| `SOUFFLE_STREAM_OUTPUT=1` (run time) | write outputs computed by a fixpoint loop while the loop runs (item 11); off by default |
+| `SOUFFLE_STREAM_OUTPUT=0` (run time) | do not write outputs while their fixpoint loop runs (item 11, on by default) |
 | `--no-stream-outputs` (souffle, when compiling) | no streaming code |
-| `SOUFFLE_IO_FAST_FORMAT=1` (run time) | CSV blocks formatted without iostreams (item 11); off by default |
-| `SOUFFLE_IO_NICE=n` (run time) | nice value of IO threads (default 19 with streaming, else 0) |
+| `SOUFFLE_IO_FAST_FORMAT=0` (run time) | CSV blocks formatted with iostreams, as before (item 11) |
+| `SOUFFLE_IO_NICE=n` (run time) | nice value of the IO threads (default 0) |
 | `SOUFFLE_STREAM_WINDOW=n` (run time) | blocks of a stream formatted at once while evaluation runs (default 4) |
 | `SOUFFLE_STREAM_CACHE=lag\|sync\|keep` (run time) | how the page cache of a streamed file is kept small (default lag) |
 
@@ -638,8 +639,9 @@ operations, the flushes and the merges; how they split was not measured.
 Cores 48-63 (`numactl -m 0`), 16 threads, `--io-jobs=16`, sl5 plans,
 `SOUFFLE_BATCH_SKIP_EXIT_HIT=0`, `OMP_WAIT_POLICY=passive`, each run in a
 systemd scope with `MemoryMax=400G`, stack and out alternated. stack = branch
-`stack` (344684e94); out = this branch with `SOUFFLE_IO_FAST_FORMAT=1
-SOUFFLE_STREAM_OUTPUT=1` (flags off: one run, same as stack). Compute = wall
+`stack` (344684e94); out = this branch with the fast formatter and streaming
+(measured with them as flags, `SOUFFLE_IO_FAST_FORMAT=1 SOUFFLE_STREAM_OUTPUT=1`,
+and IO threads at nice 19; now the defaults, nice 0); flags off = both off, one run. Compute = wall
 minus the final wait; with streaming it includes the writing done meanwhile.
 Medians; all runs in parentheses. Another job ran h2-2typeH on cores 64-79
 during the h2 runs, so the final wait of stack on h2 (102 to 154 s) is higher
@@ -687,11 +689,10 @@ already differs between stack runs.
   tuple exactly once, for chunk counts, block sizes and thread counts, and that
   a loop with its cost in one chunk gets split.
 - `tests/parallel_io` case `output_flags` (interpreted and compiled) compares the
-  outputs with `SOUFFLE_IO_FAST_FORMAT=1`, `SOUFFLE_STREAM_OUTPUT=1` and both
-  with the plain writer: byte for byte for relations of numbers and floats, as
+  outputs with the defaults (fast formatter, streaming) and with either or both
+  off against the sequential writer: byte for byte for relations of numbers and floats, as
   row sets otherwise, with a streamed relation of record columns and a header,
-  a recursive record type, floats and `rfc4180`. The full suite also passes
-  with `SOUFFLE_IO_JOBS=8 SOUFFLE_IO_FAST_FORMAT=1 SOUFFLE_STREAM_OUTPUT=1`.
+  a recursive record type, floats and `rfc4180`.
 - The unit test `test_bulk_insert` also runs six flushes and six merges of
   different sizes in one `Group` and checks them against `std::set`.
 - The unit test `test_rule_group` runs three splitting loops and two serial

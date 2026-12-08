@@ -419,10 +419,10 @@ def case_output_flags(args, work):
     run(args, program, work, 1, ["-F", str(facts), "-D", str(ref)])
     exact = ["Dist.csv", "Fl.csv", "Signs.csv"]
     variants = [
-        {},
-        {"SOUFFLE_IO_FAST_FORMAT": "1"},
-        {"SOUFFLE_STREAM_OUTPUT": "1"},
-        {"SOUFFLE_IO_FAST_FORMAT": "1", "SOUFFLE_STREAM_OUTPUT": "1"},
+        {},  # defaults: fast formatter and streamed outputs
+        {"SOUFFLE_IO_FAST_FORMAT": "0", "SOUFFLE_STREAM_OUTPUT": "0"},
+        {"SOUFFLE_IO_FAST_FORMAT": "0"},
+        {"SOUFFLE_STREAM_OUTPUT": "0"},
     ]
     for k, flags in enumerate(variants):
         out = fresh_dir(work / "flags{}".format(k))

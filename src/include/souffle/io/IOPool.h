@@ -168,18 +168,11 @@ public:
         return enabled;
     }
 
-    /**
-     * Nice value of IO threads: SOUFFLE_IO_NICE if set, otherwise 19 with streamed outputs
-     * (SOUFFLE_STREAM_OUTPUT=1, where IO threads work while evaluation runs and should only
-     * use the CPU time evaluation leaves idle), otherwise 0 (unchanged).
-     */
+    /** Nice value of IO threads: SOUFFLE_IO_NICE if set, otherwise 0 (unchanged). */
     static int threadNice() {
         static const int nice = []() {
-            if (const char* v = std::getenv("SOUFFLE_IO_NICE")) {
-                return std::atoi(v);
-            }
-            const char* stream = std::getenv("SOUFFLE_STREAM_OUTPUT");
-            return stream != nullptr && *stream != '\0' && std::string(stream) != "0" ? 19 : 0;
+            const char* v = std::getenv("SOUFFLE_IO_NICE");
+            return v != nullptr ? std::atoi(v) : 0;
         }();
         return nice;
     }

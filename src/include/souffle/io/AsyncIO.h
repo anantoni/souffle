@@ -331,7 +331,7 @@ public:
     }
 
     /**
-     * Streamed output (SOUFFLE_STREAM_OUTPUT=1): an output relation computed in a fixpoint
+     * Streamed output (default; SOUFFLE_STREAM_OUTPUT=0 turns it off): an output relation computed in a fixpoint
      * loop is written while the loop runs. The program calls streamBegin() before the loop and
      * streamAppend() with the relation's tuples so far and then with each round's new tuples;
      * its store statement then calls streamFinish() instead of writing the relation.
@@ -340,7 +340,10 @@ public:
      * the order of the rows already depends on thread timing.
      */
     static bool streamingEnabled() {
-        static const bool enabled = envFlag("SOUFFLE_STREAM_OUTPUT");
+        static const bool enabled = []() {
+            const char* v = std::getenv("SOUFFLE_STREAM_OUTPUT");
+            return v == nullptr || std::string(v) != "0";
+        }();
         return enabled;
     }
 

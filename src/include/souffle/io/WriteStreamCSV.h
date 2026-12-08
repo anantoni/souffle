@@ -86,7 +86,7 @@ protected:
     static bool fastFormatEnabled() {
         static const bool enabled = []() {
             const char* v = std::getenv("SOUFFLE_IO_FAST_FORMAT");
-            return v != nullptr && std::string(v) == "1";
+            return v == nullptr || std::string(v) != "0";
         }();
         return enabled;
     }

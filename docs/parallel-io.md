@@ -102,26 +102,26 @@ which made evaluation faster than with one IO thread. The extra pass costs
 `SOUFFLE_IO_INTERN=arrival` turns it off (ids in arrival order). Inputs with
 record or ADT columns turn it off for the run.
 
-## Big outputs (run-time flags, off by default)
+## Big outputs
 
 - `SOUFFLE_IO_STATS=2` also prints, for each write of a million rows or more,
   where the time went: `io-stats: write NAME rows= blocks= bytes= total=
   produce= (blocked) format-cpu= writer: write= (GB/s) wait-format=
   wait-queue=`, and for streamed outputs `io-stats: stream NAME rows= bytes=
   appends= copy= write= close-wait= open=`.
-- `SOUFFLE_IO_FAST_FORMAT=1`: CSV blocks are formatted without iostreams.
-  Same text; floats, ADTs and `rfc4180` keep the old formatter.
-- `SOUFFLE_STREAM_OUTPUT=1` (compiled programs): an output relation computed
-  by a fixpoint loop is written while the loop runs, round by round, instead
-  of after its stratum. Only for relations with a record or ADT column (their
-  row order already depends on thread timing) and with more than one
-  evaluation thread; the rows are the same, in the order they were found.
-  IO threads then run at nice 19 (`SOUFFLE_IO_NICE`), at most
-  `SOUFFLE_STREAM_WINDOW` (4) blocks of a stream are formatted at once while
-  evaluation runs, and pages more than 48 GiB behind the end of a streamed
-  file are dropped from the page cache (`SOUFFLE_STREAM_CACHE=lag`; `sync`,
-  `keep`). `souffle --no-stream-outputs` leaves the code out.
-  See docs/parallel-eval.md, item 8.
+- CSV blocks are formatted without iostreams (`SOUFFLE_IO_FAST_FORMAT=0`: as
+  before). Same text; floats, ADTs and `rfc4180` keep the old formatter.
+- Compiled programs write an output relation computed by a fixpoint loop while
+  the loop runs, round by round, instead of after its stratum
+  (`SOUFFLE_STREAM_OUTPUT=0`: after the stratum, as before). Only for
+  relations with a record or ADT column (their row order already depends on
+  thread timing) and with more than one evaluation thread; the rows are the
+  same, in the order they were found. At most `SOUFFLE_STREAM_WINDOW` (4)
+  blocks of a stream are formatted at once while evaluation runs, and pages
+  more than 48 GiB behind the end of a streamed file are dropped from the page
+  cache (`SOUFFLE_STREAM_CACHE=lag`; `sync`, `keep`). `souffle
+  --no-stream-outputs` leaves the code out. `SOUFFLE_IO_NICE=n` sets the nice
+  value of the IO threads. See docs/parallel-eval.md, item 8.
 
 ## Results and errors
 
@@ -131,8 +131,8 @@ the lines of an output file can differ when the relation has symbol columns:
 outputs are equal as sets of rows, not byte for byte. Relations without
 symbol columns, and the order inside one written relation, are unchanged:
 blocks are written in order, so a relation with the same contents and ids is
-written byte for byte as before. A streamed output (`SOUFFLE_STREAM_OUTPUT=1`) is
-written in the order its rows were found.
+written byte for byte as before. A streamed output (see above) is written in the
+order its rows were found.
 
 Errors are reported with the same messages and exit code as before. A load
 error is reported when evaluation reaches that load. A store error is reported
