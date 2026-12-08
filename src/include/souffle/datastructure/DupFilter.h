@@ -26,7 +26,9 @@
  *   SOUFFLE_DUP_RECENT=B  recent-push filter: per thread, a direct-mapped table of the last
  *                         2^B tuples pushed into an insert buffer; a push equal to the tuple
  *                         in its slot is dropped (it is already in the buffer). The table is
- *                         emptied (epoch bump) at every flush. 0 = off (default).
+ *                         emptied (epoch bump) at every flush. Default 12 (4096 slots);
+ *                         0 = off. On by default: it cut compute by 2-6% and peak RSS by up
+ *                         to 21% on large points-to benchmarks, neutral (noise) elsewhere.
  *   SOUFFLE_DUP_LANE=1    sort and de-duplicate each thread's insert buffer before the
  *                         partitioned insert. 0 = off (default).
  *   SOUFFLE_DUP_STATS=1   print counters to stderr at exit.
@@ -167,9 +169,9 @@ inline std::uint32_t msetWantCalls() {
     return v;
 }
 
-/** log2 of the recent-push filter slots (SOUFFLE_DUP_RECENT), 0 = off. */
+/** log2 of the recent-push filter slots (SOUFFLE_DUP_RECENT, default 12), 0 = off. */
 inline unsigned recentBits() {
-    static const unsigned v = static_cast<unsigned>(std::min(24L, std::max(0L, detail::envLong("SOUFFLE_DUP_RECENT", 0))));
+    static const unsigned v = static_cast<unsigned>(std::min(24L, std::max(0L, detail::envLong("SOUFFLE_DUP_RECENT", 12))));
     return v;
 }
 
