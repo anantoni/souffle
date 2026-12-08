@@ -21,7 +21,13 @@
 #include "souffle/io/SerialisationStream.h"
 #include "souffle/utility/MiscUtil.h"
 #include "souffle/utility/json11.h"
+#include <atomic>
 #include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
 #include <condition_variable>
 #include <exception>
 #include <mutex>
@@ -45,7 +51,8 @@ public:
     WriteStream(const std::map<std::string, std::string>& rwOperation, const SymbolTable& symbolTable,
             const RecordTable& recordTable)
             : SerialisationStream(symbolTable, recordTable, rwOperation),
-              summary(rwOperation.at("IO") == "stdoutprintsize") {}
+              summary(rwOperation.at("IO") == "stdoutprintsize"),
+              statsName(rwOperation.count("name") > 0 ? rwOperation.at("name") : std::string()) {}
 
     template <typename T>
     void writeAll(const T& relation) {
@@ -77,6 +84,21 @@ public:
 
 protected:
     const bool summary;
+    /** Relation name, for SOUFFLE_IO_STATS=2 lines. */
+    const std::string statsName;
+
+    using StatsClock = std::chrono::steady_clock;
+    static double since(StatsClock::time_point t0) {
+        return std::chrono::duration<double>(StatsClock::now() - t0).count();
+    }
+    /** SOUFFLE_IO_STATS >= 2: print a timing breakdown of each big blocked write. */
+    static bool writeStatsEnabled() {
+        static const bool on = []() {
+            const char* v = std::getenv("SOUFFLE_IO_STATS");
+            return v != nullptr && std::atoi(v) >= 2;
+        }();
+        return on;
+    }
 
     /** A block of consecutive tuples, formatted by formatBlock() and written by writeBlock(). */
     struct Block {
@@ -120,11 +142,18 @@ protected:
         bool producerDone = false;
         bool writerFailed = false;
         std::exception_ptr writerError;
+        // timing breakdown (SOUFFLE_IO_STATS=2)
+        const bool stats = writeStatsEnabled();
+        const auto tStart = StatsClock::now();
+        double wWrite = 0, wWaitFormat = 0, wWaitQueue = 0, pBlocked = 0;
+        std::atomic<std::uint64_t> fmtNanos{0};
+        std::uint64_t bytes = 0, rowsTotal = 0, blocks = 0;
 
         std::thread writer([&]() {
             try {
                 while (true) {
                     Entry entry;
+                    auto t0 = StatsClock::now();
                     {
                         std::unique_lock<std::mutex> lock(mutex);
                         changed.wait(lock, [&] { return !inFlight.empty() || producerDone; });
@@ -133,11 +162,23 @@ protected:
                         }
                         entry = inFlight.front();
                     }
+                    if (stats) {
+                        wWaitQueue += since(t0);
+                        t0 = StatsClock::now();
+                    }
                     pool.wait(entry.second);
                     if (entry.second->error()) {
                         std::rethrow_exception(entry.second->error());
                     }
+                    if (stats) {
+                        wWaitFormat += since(t0);
+                        t0 = StatsClock::now();
+                        bytes += entry.first->text.size();
+                    }
                     writeBlock(*entry.first);
+                    if (stats) {
+                        wWrite += since(t0);
+                    }
                     {
                         std::lock_guard<std::mutex> lock(mutex);
                         inFlight.pop_front();
@@ -174,7 +215,22 @@ protected:
         };
         // queue a block for formatting and writing; false if the writer has failed
         auto submit = [&](std::shared_ptr<Block> block) {
-            auto task = pool.submit([this, block]() { formatBlock(*block); }, true);
+            auto task = pool.submit(
+                    [this, block, stats, &fmtNanos]() {
+                        const auto t0 = StatsClock::now();
+                        formatBlock(*block);
+                        if (stats) {
+                            fmtNanos += static_cast<std::uint64_t>(
+                                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                            StatsClock::now() - t0)
+                                            .count());
+                        }
+                    },
+                    true);
+            if (stats) {
+                rowsTotal += block->rows;
+                ++blocks;
+            }
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 inFlight.emplace_back(std::move(block), std::move(task));
@@ -188,13 +244,18 @@ protected:
                     }
                 }
                 // all queued blocks formatted: the writer can always make progress now
+                const auto t0 = StatsClock::now();
                 helpFormat();
                 std::unique_lock<std::mutex> lock(mutex);
                 changed.wait(lock, [&] { return inFlight.size() <= maxInFlight || writerFailed; });
+                if (stats) {
+                    pBlocked += since(t0);
+                }
                 return !writerFailed;
             }
         };
         std::exception_ptr producerError;
+        double pDone = 0;
         try {
             auto block = newBlock();
             bool ok = true;
@@ -212,6 +273,7 @@ protected:
             if (ok && block->rows > 0) {
                 submit(std::move(block));
             }
+            pDone = since(tStart);
         } catch (...) {
             producerError = std::current_exception();
         }
@@ -229,6 +291,19 @@ protected:
         writer.join();
         for (auto& entry : inFlight) {
             pool.wait(entry.second);
+        }
+        if (stats && rowsTotal >= 1000000) {
+            const double total = since(tStart);
+            char buf[512];
+            std::snprintf(buf, sizeof(buf),
+                    "io-stats: write %s rows=%llu blocks=%llu bytes=%.3fG total=%.3f produce=%.3f "
+                    "(blocked %.3f) format-cpu=%.3f writer: write=%.3f (%.2f GB/s) wait-format=%.3f "
+                    "wait-queue=%.3f\n",
+                    statsName.c_str(), static_cast<unsigned long long>(rowsTotal),
+                    static_cast<unsigned long long>(blocks), bytes / 1e9, total, pDone, pBlocked,
+                    fmtNanos.load() / 1e9, wWrite, wWrite > 0 ? bytes / 1e9 / wWrite : 0.0, wWaitFormat,
+                    wWaitQueue);
+            std::cerr << buf;
         }
         if (writerError) {
             std::rethrow_exception(writerError);
