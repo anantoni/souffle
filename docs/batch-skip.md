@@ -144,13 +144,13 @@ hash-only mode.
   - Never-fires stop: a rule that skips under `SOUFFLE_BATCH_SKIP_EXIT_HIT` of
     its matches (default 10%) in the current probe window (since it last
     switched on) stops at once. Checked after each query and inside queries
-    (each thread reports every 4096 activations); also after
-    `SOUFFLE_BATCH_SKIP_MIN_QUERIES` skipping queries (32; `_PROBE` for a
-    re-probe) once the window has a tenth of the activation minimum. The stop
+    (each thread reports every 4096 activations), once the window has
+    `SOUFFLE_BATCH_SKIP_MIN_ACTS` activations. The stop
     is a back-off like the one below: tables are kept and the rule re-probes
     later with a fresh window. `SOUFFLE_BATCH_SKIP_EXIT=final` restores the
-    old one-shot exit (judged on the whole run so far, off for good, tables
-    freed).
+    old one-shot exit (judged on the whole run so far, also after
+    `SOUFFLE_BATCH_SKIP_MIN_QUERIES` queries (32) with a tenth of the
+    activation minimum; off for good, tables freed).
   - While skipping, the rule is judged on its recent share of skipped matches
     (sums decayed by `SOUFFLE_BATCH_SKIP_DECAY` per query, default 0.9, so
     large queries weigh most). After `SOUFFLE_BATCH_SKIP_PROBE` skipping

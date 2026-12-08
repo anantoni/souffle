@@ -435,8 +435,7 @@ public:
     /**
      * Once per query of the rule (serial), whether it skipped or ran plain. Policy:
      *  - never-fires stop: when the rule skips under exitHit of its matches in the current probe window
-     *    (since it last switched on) after minActs activations, or after minQueries skipping queries
-     *    (probeLen for a re-probe) with a tenth of minActs, it stops at once; also checked inside
+     *    (since it last switched on) after minActs activations, it stops at once; also checked inside
      *    queries. By default this is a back-off like the one below (tables kept, re-probe later), so a
      *    rule whose hits come late in the run is not lost; SOUFFLE_BATCH_SKIP_EXIT=final makes it
      *    for good and frees the tables (the old policy);
@@ -452,19 +451,17 @@ public:
         lastElems = st.skippedElems + st.performedElems;
         lastSkipped = st.skippedElems;
         const bool wasSkipping = active() || exitPending.load();
-        if (wasSkipping) {
-            winQueries++;
-        }
         bool stop = false;  // never-fires stop, back-off mode
         if (decided.load() != 2 && (wasSkipping || exitFinal)) {
             // the old policy (exitFinal) judges the whole run so far; the back-off judges the window
             const uint64_t wActs = st.acts - winActs0;
             const double elems = static_cast<double>(st.skippedElems + st.performedElems - winElems0);
             const double skipped = static_cast<double>(st.skippedElems - winSkipped0);
-            // never-fires: enough activations, or many queries with at least a tenth of that
-            const uint64_t qmin = winIndex == 0 ? minQueries : probeLen;
-            const uint64_t nq = exitFinal ? queries : winQueries;
-            const bool enough = wActs >= minActs || (nq >= qmin && wActs >= minActs / 10);
+            // never-fires: enough activations. The old policy also judged after minQueries queries with a
+            // tenth of that; the back-off does not: such queries are cheap, so stopping them saves little
+            // and a rule whose hits come late loses the queries it sits out.
+            const bool enough =
+                    wActs >= minActs || (exitFinal && queries >= minQueries && wActs >= minActs / 10);
             if (exitPending.exchange(false) || (enough && skipped < exitHit * elems)) {
                 if (exitFinal) {
                     decided.store(2);
@@ -519,8 +516,6 @@ public:
                     winActs0 = st.acts;
                     winElems0 = st.skippedElems + st.performedElems;
                     winSkipped0 = st.skippedElems;
-                    winQueries = 0;
-                    winIndex++;
                     gActs.store(0);
                     gElems.store(0);
                     gSkipped.store(0);
@@ -709,7 +704,7 @@ private:
         switchesOff = reprobes = 0;
         reprobeWait = reprobe;
         exitPending.store(false);
-        winActs0 = winElems0 = winSkipped0 = winQueries = winIndex = exits = 0;
+        winActs0 = winElems0 = winSkipped0 = exits = 0;
         recentElems = recentSkipped = 0;
         gActs.store(0);
         gHits.store(0);
@@ -785,7 +780,7 @@ private:
     bool exitFinal = false;              // SOUFFLE_BATCH_SKIP_EXIT=final: never-fires stop is for good
     std::atomic<bool> exitPending{false};  // set inside a query by the never-fires check (back-off mode)
     // current probe window (since the rule last switched on): counters at its start
-    uint64_t winActs0 = 0, winElems0 = 0, winSkipped0 = 0, winQueries = 0, winIndex = 0;
+    uint64_t winActs0 = 0, winElems0 = 0, winSkipped0 = 0;
     uint64_t exits = 0;  // never-fires stops (back-off mode)
     double decay = 0.9;
     uint64_t probeLen = 8;
