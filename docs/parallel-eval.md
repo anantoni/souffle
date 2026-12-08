@@ -386,9 +386,85 @@ Phase times with the defaults (merge / flush / clear groups, s): h2 2typeH
 eclipse 18.4 / 9.4 / 1.7 (26.0 / 17.9 / 6.8); h22typeH 25.2 / 28.2 / 5.2
 (bulk merges only; flush 48.0 in the profile).
 
+### 11. Writing big outputs while the fixpoint runs (compiled programs)
+
+Item 7 left the end of the run waiting for `VarPointsTo`: 26 s of 190 s on
+eclipse-1cs (201.6 GB); on h2-2typeH (457 GB) 63 s of 650 s on a quiet disk
+and up to 154 s when another job writes to the same disk.
+`SOUFFLE_IO_STATS=2` now also prints, for every write of a million rows or
+more, where its time went (`io-stats: write NAME rows= bytes= total=
+produce= (blocked) format-cpu= writer: write= wait-format= wait-queue=`).
+On eclipse the writer thread spends 30.6 of 30.6 s in `write()` (6.6 GB/s)
+and never waits for formatting (112 cpu-s, spread over the IO threads). So the
+time is the file write, not formatting or copying.
+
+The write cannot get much faster on these runs:
+
+- One ext4 file takes one `write()` at a time. On ursa's home file system
+  (one NVMe): one thread writes 6.8 GB/s into the page cache, 8 threads into
+  one file 5.2 GB/s, 8 threads into 8 files 35 GB/s; `O_DIRECT` 5.7 GB/s from
+  1 to 16 threads (the device); `dd conv=fdatasync` 2.5 GB/s. Filling a
+  preallocated file through a shared mapping reaches 10 GB/s from 8 threads.
+- The runs are in a cgroup with `MemoryMax=400G`. Its dirty-page limit holds
+  about 40 to 60 GB of dirty data, so after the first ~50 GB a big output goes
+  at the speed of write-back (about 5 GB/s). On h2 the cgroup is also full
+  (160 GB of heap and 242 GB of page cache) 37 s into the write.
+
+A version that copied blocks into the file through a mapping from many
+threads (tried and removed) gave nothing for this reason (eclipse 191.0 s
+against 191.5 s) and doubled the system time.
+
+What helps is to write while the fixpoint runs. The synthesiser looks for a
+store of a relation R where
+
+- R is computed by a loop in which the only change to R is the merge of
+  `@new_R` into R, followed, with no exit in between, by the swap of
+  `@delta_R` and `@new_R`;
+- between the loop and the store there are only clears of other relations
+  and other stores;
+- R has a record or ADT column.
+
+It then emits `asyncIO.streamBegin()` and `streamAppend(R)` before the loop,
+`streamAppend(@delta_R)` after the swap (the round's new tuples) and
+`streamFinish()` at the store, which writes what is left on the IO pool. At
+run time (`SOUFFLE_STREAM_OUTPUT=1`, `--io-jobs` > 1, more than one evaluation
+thread, `IO=file` without compression) each append copies the tuples at once,
+in parallel over the relation's partition (0.75 s in total for the 403M rows of
+eclipse); a writer thread per stream keeps at most 4 blocks formatting on the
+IO pool (`SOUFFLE_STREAM_WINDOW`) and writes them in order. With streaming the
+IO threads run at nice 19 (`SOUFFLE_IO_NICE`). Every 1 GiB the pages more than
+48 GiB behind the end of the file are dropped from the page cache, so the
+output does not fill the memory the evaluation needs
+(`SOUFFLE_STREAM_CACHE=lag`; `sync` writes back and drops every GiB, `keep`
+leaves it to the kernel).
+
+The file holds the same rows. Their order is the order in which they were
+found, not index order. This is only done where the order of the rows already
+depends on thread timing: a record or ADT column (record ids are handed out
+by the evaluation threads as they create records) and more than one
+evaluation thread. Two runs of the unchanged branch already write
+`VarPointsTo`, `CallGraphEdge`, `ReachableContext` and six more eclipse
+outputs in different orders.
+
+`SOUFFLE_IO_FAST_FORMAT=1` formats CSV blocks without iostreams: the column
+types (integer, unsigned, symbol, records, also recursive) are resolved once.
+The text is the same. Floats, ADTs and `rfc4180` keep the old path. It halves
+the formatting CPU (`VarPointsTo` on eclipse: 112 to 61 cpu-s), which matters
+once formatting runs next to the evaluation.
+
+The cost: formatting next to the evaluation slows the fixpoint by 4 to 8%
+(compute on eclipse 165.8 to 176.2 s, h2 587.8 to 618.2 s). On eclipse,
+streaming that only copies the tuples costs nothing (compute 163.2 s),
+formatting without writing costs about 7 s, formatting and writing 9 to 11 s.
+Nice 19, the window of 4 and the page-cache mode each change the wall time
+by less than the run-to-run spread (2 s). The final wait it removes is larger
+on the big cases (27 s on eclipse, 100 to 150 s on h2) and about as large on
+the small ones (spring, h2-1cs: 6 to 9 s), so it gains 10% on h2 and eclipse
+and 1 to 3% on spring and h2-1cs (measurements below).
+
 ### Interpreter coverage
 
-The interpreter gets items 3 and 4, not items 5 to 10. It does not get the partitioned merge or the
+The interpreter gets items 3 and 4, not items 5 to 11. It does not get the partitioned merge or the
 insert buffers, because it uses its own relation classes.
 
 ## Switches
@@ -418,6 +494,12 @@ insert buffers, because it uses its own relation classes.
 | `SOUFFLE_BULK_SPLIT=k` (run time) | key ranges per thread in a partitioned insert (default 2, before item 10: 1) |
 | `SOUFFLE_BULK_TIMES=1` (run time) | print the wall time of flushes, merges and clear groups at exit |
 | `GOMP_SPINCOUNT=10000` (run time, GCC OpenMP) | optional, not a default: threads spin briefly before sleeping, which speeds up the many short parallel regions at the cost of CPU time |
+| `SOUFFLE_STREAM_OUTPUT=1` (run time) | write outputs computed by a fixpoint loop while the loop runs (item 11); off by default |
+| `--no-stream-outputs` (souffle, when compiling) | no streaming code |
+| `SOUFFLE_IO_FAST_FORMAT=1` (run time) | CSV blocks formatted without iostreams (item 11); off by default |
+| `SOUFFLE_IO_NICE=n` (run time) | nice value of IO threads (default 19 with streaming, else 0) |
+| `SOUFFLE_STREAM_WINDOW=n` (run time) | blocks of a stream formatted at once while evaluation runs (default 4) |
+| `SOUFFLE_STREAM_CACHE=lag\|sync\|keep` (run time) | how the page cache of a streamed file is kept small (default lag) |
 
 ## Measurements
 
@@ -551,6 +633,38 @@ less time spent forking, joining and waiting. The regions left are the batch-ski
 queries (74 of them in the main loop keep their own region), other parallel
 operations, the flushes and the merges; how they split was not measured.
 
+### Writing outputs while the fixpoint runs (item 11)
+
+Cores 48-63 (`numactl -m 0`), 16 threads, `--io-jobs=16`, sl5 plans,
+`SOUFFLE_BATCH_SKIP_EXIT_HIT=0`, `OMP_WAIT_POLICY=passive`, each run in a
+systemd scope with `MemoryMax=400G`, stack and out alternated. stack = branch
+`stack` (344684e94); out = this branch with `SOUFFLE_IO_FAST_FORMAT=1
+SOUFFLE_STREAM_OUTPUT=1` (flags off: one run, same as stack). Compute = wall
+minus the final wait; with streaming it includes the writing done meanwhile.
+Medians; all runs in parentheses. Another job ran h2-2typeH on cores 64-79
+during the h2 runs, so the final wait of stack on h2 (102 to 154 s) is higher
+than on a quiet disk (63 s).
+
+| case | build | wall (s) | compute | final wait | user CPU | peak RSS (GB) |
+|---|---|---|---|---|---|---|
+| h2-2typeH | stack | 693.8 (691.3, 696.3) | 587.8 | 105.6 | 7661 | 156.8 |
+| h2-2typeH | out | 618.8 (623.0, 614.5) | 618.2 | 0.0 | 7505 | 156.4 |
+| h2-2typeH | out, flags off | 740.2 | 585.9 | 153.9 | 7652 | 155.8 |
+| eclipse-1cs | stack | 195.3 (195.5, 192.6, 195.3) | 165.8 | 26.8 | 2107 | 45.4 |
+| eclipse-1cs | out | 176.7 (177.7, 176.7, 176.1) | 176.2 | 0.0 | 2101 | 44.7 |
+| eclipse-1cs | out, flags off | 191.7 | 164.2 | 27.1 | 2095 | 45.3 |
+| spring-2objH | stack | 77.7 (78.8, 77.7, 77.5) | 70.8 | 6.6 | 872 | 15.5 |
+| spring-2objH | out | 76.7 (76.6, 77.1, 76.7) | 76.1 | 0.0 | 869 | 15.2 |
+| h2-1cs | stack | 110.6 (113.8, 110.6, 110.1) | 102.8 | 7.6 | 1276 | 32.5 |
+| h2-1cs | out | 107.6 (107.4, 107.6, 107.7) | 107.1 | 0.0 | 1262 | 33.2 |
+
+Every run's 28 outputs have the row sets of the reference. Files whose order
+is the same in all stack runs (19 to 21 of 28 per case) are byte-identical in
+every out run; the streamed files (`VarPointsTo`, `CallGraphEdge`,
+`ReachableContext`, and on the 2-object and 2-type cases also
+`InstanceFieldPointsTo` and `StaticFieldPointsTo`) are among those whose order
+already differs between stack runs.
+
 ## Tests
 
 - With item 8, the full test suite (3,882 tests) passes with default settings
@@ -572,6 +686,12 @@ operations, the flushes and the merges; how they split was not measured.
 - The unit test `test_split_loop` checks that a `SplittingLoop` passes every
   tuple exactly once, for chunk counts, block sizes and thread counts, and that
   a loop with its cost in one chunk gets split.
+- `tests/parallel_io` case `output_flags` (interpreted and compiled) compares the
+  outputs with `SOUFFLE_IO_FAST_FORMAT=1`, `SOUFFLE_STREAM_OUTPUT=1` and both
+  with the plain writer: byte for byte for relations of numbers and floats, as
+  row sets otherwise, with a streamed relation of record columns and a header,
+  a recursive record type, floats and `rfc4180`. The full suite also passes
+  with `SOUFFLE_IO_JOBS=8 SOUFFLE_IO_FAST_FORMAT=1 SOUFFLE_STREAM_OUTPUT=1`.
 - The unit test `test_bulk_insert` also runs six flushes and six merges of
   different sizes in one `Group` and checks them against `std::set`.
 - The unit test `test_rule_group` runs three splitting loops and two serial
