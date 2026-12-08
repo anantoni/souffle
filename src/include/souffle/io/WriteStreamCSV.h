@@ -17,7 +17,6 @@
 #include "souffle/RamTypes.h"
 #include "souffle/RecordTable.h"
 #include "souffle/SymbolTable.h"
-#include "souffle/io/MappedOutputFile.h"
 #include "souffle/io/WriteStream.h"
 #include "souffle/utility/ContainerUtil.h"
 #include "souffle/utility/MiscUtil.h"
@@ -41,6 +40,11 @@
 #include <ostream>
 #include <string>
 #include <vector>
+#ifdef __linux__
+#include <fcntl.h>
+#include <sys/types.h>
+#include <unistd.h>
+#endif
 
 namespace souffle {
 
@@ -332,55 +336,10 @@ public:
 protected:
     const std::string path;
     std::ofstream file;
-    /** Positional output (SOUFFLE_IO_MMAP_WRITE=1): the file filled through a mapping. */
-    std::unique_ptr<MappedOutputFile> mapped;
-    std::size_t mappedStart = 0;
-
     void writeNullary() override {
         file << "()\n";
     }
 
-    static bool mappedWriteEnabled() {
-        static const bool enabled = []() {
-            const char* v = std::getenv("SOUFFLE_IO_MMAP_WRITE");
-            return v != nullptr && std::string(v) == "1";
-        }();
-        return enabled;
-    }
-
-    bool beginPositional() override {
-        if (!mappedWriteEnabled()) {
-            return false;
-        }
-        // a header goes first, through the stream
-        errno = 0;
-        file.flush();
-        if (!file) {
-            failedOutputWrite(path, errno);
-        }
-        const auto start = file.tellp();
-        if (start < 0) {
-            return false;
-        }
-        auto out = std::make_unique<MappedOutputFile>();
-        if (!out->open(path, static_cast<std::size_t>(start))) {
-            if (out->failedOpenError() != 0) {
-                failedOutputWrite(path, out->failedOpenError());
-            }
-            return false;
-        }
-        mappedStart = static_cast<std::size_t>(start);
-        mapped = std::move(out);
-        return true;
-    }
-    void preparePositional(std::size_t end) override {
-        if (const int err = mapped->prepare(mappedStart + end)) {
-            failedOutputWrite(path, err);
-        }
-    }
-    void copyBlockAt(const Block& block, std::size_t offset) override {
-        mapped->copy(mappedStart + offset, block.text.data(), block.text.size());
-    }
     /**
      * Streaming: keep the page cache of a file written during evaluation small, so that it does
      * not fill the memory evaluation needs. SOUFFLE_STREAM_CACHE selects how:
@@ -424,14 +383,6 @@ protected:
     }
     int cacheFd = -1;
     std::size_t droppedUpTo = 0;
-
-    void endPositional(std::size_t total) override {
-        const int err = mapped->close(mappedStart + total);
-        mapped.reset();
-        if (err != 0) {
-            failedOutputWrite(path, err);
-        }
-    }
 
     void writeNextTuple(const RamDomain* tuple) override {
         writeNextTupleCSV(file, tuple);

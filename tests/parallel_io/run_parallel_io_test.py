@@ -54,7 +54,7 @@ def run(args, program, workdir, io_jobs, extra=(), expect_ok=True, env_jobs=None
     env.pop("SOUFFLE_IO_JOBS", None)
     if env_jobs is not None:
         env["SOUFFLE_IO_JOBS"] = str(env_jobs)
-    for key in ("SOUFFLE_IO_FAST_FORMAT", "SOUFFLE_IO_MMAP_WRITE", "SOUFFLE_STREAM_OUTPUT"):
+    for key in ("SOUFFLE_IO_FAST_FORMAT", "SOUFFLE_STREAM_OUTPUT"):
         env.pop(key, None)
     env.update(env_extra or {})
     proc = subprocess.run(cmd, cwd=workdir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
@@ -408,7 +408,7 @@ Signs(-x, as(x, unsigned)) :- Edge(x, _).
 
 
 def case_output_flags(args, work):
-    """Fast formatter, mapped writes and streamed outputs (run-time flags) against the plain writer."""
+    """Fast formatter and streamed outputs (run-time flags) against the plain writer."""
     rnd = random.Random(11)
     facts = fresh_dir(work / "facts")
     write_facts(facts / "Edge.facts", [[i, (i * 7 + rnd.randint(1, 50)) % 20000] for i in range(20000)] +
@@ -421,9 +421,8 @@ def case_output_flags(args, work):
     variants = [
         {},
         {"SOUFFLE_IO_FAST_FORMAT": "1"},
-        {"SOUFFLE_IO_MMAP_WRITE": "1"},
         {"SOUFFLE_STREAM_OUTPUT": "1"},
-        {"SOUFFLE_IO_FAST_FORMAT": "1", "SOUFFLE_IO_MMAP_WRITE": "1", "SOUFFLE_STREAM_OUTPUT": "1"},
+        {"SOUFFLE_IO_FAST_FORMAT": "1", "SOUFFLE_STREAM_OUTPUT": "1"},
     ]
     for k, flags in enumerate(variants):
         out = fresh_dir(work / "flags{}".format(k))
