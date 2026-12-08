@@ -221,6 +221,11 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     } else {
         cl.addInclude("\"souffle/datastructure/BTree.h\"");
     }
+    // membership set for contains() (souffle/datastructure/DupFilter.h, SOUFFLE_DUP_MSET)
+    const bool dupSet = supportsBulkInsert();
+    if (dupSet) {
+        cl.addInclude("\"souffle/datastructure/DupFilter.h\"");
+    }
 
     // struct definition
     decl << "struct Type {\n";
@@ -391,12 +396,18 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     }
 
     // create a struct storing hints for each btree
+    if (dupSet) {
+        decl << "souffle::dup::MemberSet<t_tuple> dupSet;\n";
+    }
     decl << "struct context {\n";
     for (std::size_t i = 0; i < numIndexes; i++) {
         decl << "t_ind_" << i << "::operation_hints hints_" << i << "_lower"
              << ";\n";
         decl << "t_ind_" << i << "::operation_hints hints_" << i << "_upper"
              << ";\n";
+    }
+    if (dupSet) {
+        decl << "souffle::dup::Probe dupProbe;\n";
     }
     decl << "};\n";
     def << "using context = Type::context;\n";
@@ -431,6 +442,9 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     def << "bool Type::insert(const t_tuple& t, context& h) {\n";
     def << "if (ind_" << masterIndex << ".insert(t, h.hints_" << masterIndex << "_lower"
         << ")) {\n";
+    if (dupSet) {
+        def << "dupSet.touch();\n";
+    }
     for (std::size_t i = 0; i < numIndexes; i++) {
         if (i != masterIndex && provenanceIndexNumbers.find(i) == provenanceIndexNumbers.end()) {
             def << "ind_" << i << ".insert(t, h.hints_" << i << "_lower"
@@ -466,8 +480,13 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     // contains methods
     decl << "bool contains(const t_tuple& t, context& h) const;\n";
     def << "bool Type::contains(const t_tuple& t, context& h) const {\n";
-    def << "return ind_" << masterIndex << ".contains(t, h.hints_" << masterIndex << "_lower"
+    if (dupSet) {
+        def << "return dupSet.lookup(t, ind_" << masterIndex << ", h.hints_" << masterIndex
+            << "_lower, h.dupProbe);\n";
+    } else {
+        def << "return ind_" << masterIndex << ".contains(t, h.hints_" << masterIndex << "_lower"
         << ");\n";
+    }
     def << "}\n";
 
     decl << "bool contains(const t_tuple& t) const;\n";
@@ -582,6 +601,9 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     def << "void Type::purge() {\n";
     for (std::size_t i = 0; i < numIndexes; i++) {
         def << "ind_" << i << ".clear();\n";
+    }
+    if (dupSet) {
+        def << "dupSet.clear();\n";
     }
     def << "}\n";
 

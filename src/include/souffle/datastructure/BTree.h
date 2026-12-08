@@ -1555,6 +1555,24 @@ public:
     }
 
     /**
+     * Answers membership from the leaf where the last find ended, if that leaf covers k
+     * (a leaf covering k holds every tree key in its range). Returns 1 (present), 0 (absent)
+     * or -1 (no hinted leaf covers k; the hints are not changed).
+     */
+    int findInHint(const Key& k, operation_hints& hints) const {
+        int r = -1;
+        hints.last_find_end.any([&](node* n) {
+            if (!n || n->inner || !covers(n, k)) return false;
+            auto a = &(n->keys[0]);
+            auto b = &(n->keys[n->numElements]);
+            auto pos = search(k, a, b, comp);
+            r = (pos < b && equal(*pos, k)) ? 1 : 0;
+            return true;
+        });
+        return r;
+    }
+
+    /**
      * Locates the given key within this tree and returns an iterator
      * referencing its position. If not found, an end-iterator will be returned.
      */

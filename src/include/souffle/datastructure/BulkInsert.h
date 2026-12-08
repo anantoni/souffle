@@ -33,6 +33,7 @@
 
 #pragma once
 
+#include "souffle/datastructure/DupFilter.h"
 #include "souffle/utility/ParallelUtil.h"
 #include <algorithm>
 #include <cassert>
@@ -79,6 +80,7 @@ inline int maxThreads() {
 template <class Tuple>
 struct alignas(64) Lane {
     std::vector<Tuple> v;
+    dup::RecentTable<Tuple> recent;  // insert buffers only (SOUFFLE_DUP_RECENT)
 };
 
 template <class Tuple>
@@ -88,20 +90,31 @@ using Lanes = std::vector<Lane<Tuple>>;
 template <class Tuple>
 class InsertBuffer {
 public:
-    InsertBuffer() : lanes(static_cast<std::size_t>(maxThreads())) {}
+    InsertBuffer() : lanes(static_cast<std::size_t>(maxThreads())), recentBits(dup::recentBits()) {}
 
     void push(const Tuple& t) {
         const auto i = static_cast<std::size_t>(threadIndex());
         assert(i < lanes.size() && "more threads than insert buffer lanes");
-        lanes[i].v.push_back(t);
+        auto& lane = lanes[i];
+        if (recentBits != 0 && lane.recent.seen(t, recentBits)) {
+            return;
+        }
+        lane.v.push_back(t);
     }
 
+    /** The lanes, for a flush: the recent-push tables forget their tuples. */
     Lanes<Tuple>& getLanes() {
+        if (recentBits != 0) {
+            for (auto& l : lanes) {
+                l.recent.reset();
+            }
+        }
         return lanes;
     }
 
 private:
     Lanes<Tuple> lanes;
+    const unsigned recentBits;
 };
 
 namespace detail {
@@ -159,6 +172,22 @@ void sortRun(std::vector<Tuple>& run, const Cmp& cmp) {
     std::sort(run.begin(), run.end(), [&](const Tuple& a, const Tuple& b) { return cmp.less(a, b); });
 }
 
+/** SOUFFLE_DUP_LANE: sort one insert buffer lane in master order and drop repeats. */
+template <class Tuple, class Cmp>
+void dedupLane(std::vector<Tuple>& v, const Cmp& cmp) {
+    if (!dup::laneDedup() || v.size() < 2) {
+        return;
+    }
+    const std::size_t in = v.size();
+    sortRun(v, cmp);
+    v.erase(std::unique(v.begin(), v.end(), [&](const Tuple& a, const Tuple& b) { return cmp.equal(a, b); }),
+            v.end());
+    if (dup::statsOn()) {
+        dup::detail::stats().laneIn += in;
+        dup::detail::stats().laneOut += v.size();
+    }
+}
+
 /**
  * The partitioned insert, in one parallel region of lanes.size() threads.
  * If part is not null, its chunks are first copied into the lanes (by all threads).
@@ -206,6 +235,9 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
 #pragma omp for schedule(dynamic, 1)
         for (std::size_t l = 0; l < T; l++) {
             rel.bulkWithIndex(M, [&](auto& /* ind */, const auto& cmp) {
+                if (part == nullptr) {
+                    dedupLane(lanes[l].v, cmp);
+                }
                 auto& mine = buckets[l];
                 for (const Tuple& x : lanes[l].v) {
                     mine[bucketOf(masterSplit, x, cmp)].push_back(x);
@@ -295,6 +327,7 @@ void flush(Rel& rel, InsertBuffer<Tuple>& buf) {
     if (n == 0) {
         return;
     }
+    dup::touch(rel);
     if (n < std::max<std::size_t>(minParallelTuples(), 2) || lanes.size() < 2) {
         auto ctx = rel.createContext();
         for (auto& l : lanes) {
@@ -330,15 +363,17 @@ void merge(Dst& dst, const Src& src) {
     if (n == 0) {
         return;
     }
+    dup::beginMerge(dst);
     if (n < minTuples || T < 2) {
         auto ctx = dst.createContext();
         for (const auto& x : src) {
             dst.insert(x, ctx);
         }
-        return;
+    } else {
+        Lanes<Tuple> lanes(static_cast<std::size_t>(T));
+        detail::partitionedInsert(dst, lanes, &part);
     }
-    Lanes<Tuple> lanes(static_cast<std::size_t>(T));
-    detail::partitionedInsert(dst, lanes, &part);
+    dup::endMerge(dst, src);
 }
 
 
@@ -382,6 +417,9 @@ void partitionedInsertTasked(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
 #pragma omp taskloop default(shared) grainsize(1)
     for (std::size_t l = 0; l < T; l++) {
         rel.bulkWithIndex(M, [&](auto& /* ind */, const auto& cmp) {
+            if (part == nullptr) {
+                dedupLane(lanes[l].v, cmp);
+            }
             auto& mine = buckets[l];
             for (const Tuple& x : lanes[l].v) {
                 mine[bucketOf(masterSplit, x, cmp)].push_back(x);
@@ -476,6 +514,7 @@ public:
             if (n == 0) {
                 return;
             }
+            dup::touch(rel);
             if (n < std::max<std::size_t>(minParallelTuples(), 2) || lanes.size() < 2) {
                 auto ctx = rel.createContext();
                 for (auto& l : lanes) {
@@ -512,15 +551,17 @@ public:
             if (n == 0) {
                 return;
             }
+            dup::beginMerge(dst);
             if (n < minTuples) {
                 auto ctx = dst.createContext();
                 for (const auto& x : src) {
                     dst.insert(x, ctx);
                 }
-                return;
+            } else {
+                Lanes<Tuple> lanes(static_cast<std::size_t>(maxThreads()));
+                detail::partitionedInsertTasked(dst, lanes, &part);
             }
-            Lanes<Tuple> lanes(static_cast<std::size_t>(maxThreads()));
-            detail::partitionedInsertTasked(dst, lanes, &part);
+            dup::endMerge(dst, src);
         });
     }
 
