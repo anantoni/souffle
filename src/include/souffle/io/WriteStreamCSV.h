@@ -323,7 +323,11 @@ public:
         file << std::setprecision(std::numeric_limits<RamFloat>::max_digits10);
     }
 
-    ~WriteFileCSV() override = default;
+    ~WriteFileCSV() override {
+        if (cacheFd >= 0) {
+            ::close(cacheFd);
+        }
+    }
 
 protected:
     const std::string path;
@@ -377,6 +381,42 @@ protected:
     void copyBlockAt(const Block& block, std::size_t offset) override {
         mapped->copy(mappedStart + offset, block.text.data(), block.text.size());
     }
+    /**
+     * Streaming: write bytes older than the last 1 GiB to disk and drop them from the page
+     * cache, every 1 GiB, so that a file written during evaluation does not fill memory
+     * (SOUFFLE_STREAM_KEEP_CACHE=1 keeps them).
+     */
+    void streamWritten(std::size_t bytes) override {
+#ifdef __linux__
+        static const bool keep = []() {
+            const char* v = std::getenv("SOUFFLE_STREAM_KEEP_CACHE");
+            return v != nullptr && std::string(v) == "1";
+        }();
+        constexpr std::size_t step = std::size_t(1) << 30;
+        if (keep || bytes < droppedUpTo + 2 * step) {
+            return;
+        }
+        if (cacheFd < 0) {
+            cacheFd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (cacheFd < 0) {
+                return;
+            }
+        }
+        // bytes below `end` were handed to write() long ago (the stream buffers less than a block)
+        const std::size_t end = (bytes - step) & ~std::size_t(4095);
+        const auto from = static_cast<off_t>(droppedUpTo);
+        const auto len = static_cast<off_t>(end - droppedUpTo);
+        ::sync_file_range(cacheFd, from, len,
+                SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
+        ::posix_fadvise(cacheFd, from, len, POSIX_FADV_DONTNEED);
+        droppedUpTo = end;
+#else
+        (void)bytes;
+#endif
+    }
+    int cacheFd = -1;
+    std::size_t droppedUpTo = 0;
+
     void endPositional(std::size_t total) override {
         const int err = mapped->close(mappedStart + total);
         mapped.reset();

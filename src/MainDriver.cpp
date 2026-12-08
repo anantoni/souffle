@@ -691,6 +691,9 @@ std::vector<MainOption> getMainOptions() {
       {"no-bulk-groups", nextOptChar++, "", "", false,
           "Compiled programs: run independent flushes and merges one after another instead of "
           "concurrently."},
+      {"no-stream-outputs", nextOptChar++, "", "", false,
+          "Compiled programs: never write an output relation while its fixpoint loop runs "
+          "(streaming is enabled at run time with SOUFFLE_STREAM_OUTPUT=1)."},
       {"no-split-loops", nextOptChar++, "", "", false,
           "Compiled programs: parallel scans hand out whole partition chunks only, instead of "
           "splitting a running chunk when threads are idle."},

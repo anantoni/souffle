@@ -97,6 +97,18 @@ private:
     /** Ids of load statements, for parallel IO (prefetched loads) */
     std::map<const ram::IO*, std::size_t> loadIds;
 
+    /**
+     * Streamed outputs (AsyncIO::streamBegin): stores of relations computed by a fixpoint
+     * loop, with their stream ids; the loops before which the streams start; the swaps of
+     * @delta/@new after which a round's new tuples are appended.
+     */
+    std::map<const ram::IO*, std::size_t> streamIds;
+    std::map<const ram::Loop*, std::vector<const ram::IO*>> streamLoops;
+    std::map<const ram::Swap*, std::vector<const ram::IO*>> streamSwaps;
+
+    /** Find the outputs that can be streamed (see streamIds). */
+    void planStreamedOutputs(const ram::Program& prog);
+
 protected:
     /** Convert RAM identifier */
     const std::string convertRamIdent(const std::string& name);

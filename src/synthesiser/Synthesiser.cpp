@@ -1149,6 +1149,10 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     << io.getRelation() << " data: \") + e.what() + \"\\n\");}\n";
                 out << "}\n";
             } else if (op == "output" || op == "printsize") {
+                const auto streamed = synthesiser.streamIds.find(&io);
+                if (streamed != synthesiser.streamIds.end()) {
+                    out << "if (!asyncIO.streamFinish(" << streamed->second << ", &*" << relName << ")) {\n";
+                }
                 out << "try {";
                 out << "std::map<std::string, std::string> directiveMap(";
                 printDirectives(directives);
@@ -1174,6 +1178,9 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 out << "});\n";
                 out << "}\n";
                 out << "} catch (std::exception& e) {asyncIO.exitWithError(e.what());}\n";
+                if (streamed != synthesiser.streamIds.end()) {
+                    out << "}\n";
+                }
             } else {
                 assert("Wrong i/o operation");
             }
@@ -1956,8 +1963,36 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             PRINT_END_COMMENT(out);
         }
 
+        /** C++ initializer of a directive map. */
+        static void printDirectiveMap(const std::map<std::string, std::string>& registry, std::ostream& out) {
+            out << "std::map<std::string, std::string> directiveMap({";
+            bool first = true;
+            for (const auto& [key, value] : registry) {
+                out << (first ? "" : ",") << "{" << raw_str(key) << "," << raw_str(value) << "}";
+                first = false;
+            }
+            out << "});\n";
+        }
+
         void visit_(type_identity<Loop>, const Loop& loop, std::ostream& out) override {
             PRINT_BEGIN_COMMENT(out);
+            if (auto streams = synthesiser.streamLoops.find(&loop); streams != synthesiser.streamLoops.end()) {
+                // streamed outputs: start them with the tuples found before the loop
+                for (const IO* io : streams->second) {
+                    const std::string relName = synthesiser.getRelationName(synthesiser.lookup(io->getRelation()));
+                    out << "if (performIO) {\ntry {";
+                    printDirectiveMap(io->getDirectives(), out);
+                    out << R"_(if (outputDirectory == "-"){directiveMap["IO"] = "stdout"; directiveMap["headers"] = "true";})_";
+                    out << "\n";
+                    out << R"_(else if (!outputDirectory.empty()) {directiveMap["output-dir"] = outputDirectory;})_";
+                    out << "\n";
+                    const std::size_t id = synthesiser.streamIds.at(io);
+                    out << "if (asyncIO.streamBegin(" << id << ", directiveMap, symTable, recordTable)) {\n";
+                    out << "asyncIO.streamAppend(" << id << ", *" << relName << ");\n";
+                    out << "}\n";
+                    out << "} catch (std::exception& e) {asyncIO.exitWithError(e.what());}\n}\n";
+                }
+            }
             const auto buffers = planInsertBuffers(loop);
             if (!buffers.empty()) {
                 synthesiser.currentClass->addInclude("\"souffle/datastructure/BulkInsert.h\"");
@@ -2004,6 +2039,15 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     synthesiser.getRelationName(synthesiser.lookup(swap.getSecondRelation()));
 
             out << "std::swap(" << deltaKnowledge << ", " << newKnowledge << ");\n";
+            if (auto streams = synthesiser.streamSwaps.find(&swap); streams != synthesiser.streamSwaps.end()) {
+                // streamed outputs: this round's new tuples
+                out << "try {\n";
+                for (const IO* io : streams->second) {
+                    out << "asyncIO.streamAppend(" << synthesiser.streamIds.at(io) << ", *" << deltaKnowledge
+                        << ");\n";
+                }
+                out << "} catch (std::exception& e) {asyncIO.exitWithError(e.what());}\n";
+            }
             PRINT_END_COMMENT(out);
         }
 
@@ -4075,6 +4119,167 @@ std::set<std::string> Synthesiser::accessedUserDefinedFunctors(Statement& stmt) 
     return accessed;
 };
 
+namespace {
+
+/** True if `node` may change relation `rel` (insert, erase, clear, swap, load, extend). */
+bool writesRelation(const Node& node, const std::string& rel) {
+    bool writes = false;
+    visit(node, [&](const Insert& insert) { writes |= insert.getRelation() == rel; });
+    visit(node, [&](const Erase& erase) { writes |= erase.getRelation() == rel; });
+    visit(node, [&](const Clear& clear) { writes |= clear.getRelation() == rel; });
+    visit(node, [&](const Swap& swap) {
+        writes |= swap.getFirstRelation() == rel || swap.getSecondRelation() == rel;
+    });
+    visit(node, [&](const IO& io) { writes |= io.getRelation() == rel && io.get("operation") == "input"; });
+    visit(node, [&](const MergeExtend& extend) {
+        writes |= extend.getTargetRelation() == rel || extend.getSourceRelation() == rel;
+    });
+    return writes;
+}
+
+/** The statements of `stmt` in order, with nested sequences flattened. */
+std::vector<const Statement*> flattenSequences(const Statement& stmt) {
+    std::vector<const Statement*> out;
+    if (const auto* seq = as<Sequence>(stmt)) {
+        for (const auto* inner : seq->getStatements()) {
+            const auto part = flattenSequences(*inner);
+            out.insert(out.end(), part.begin(), part.end());
+        }
+    } else {
+        out.push_back(&stmt);
+    }
+    return out;
+}
+
+/** True if `stmt` is FOR t IN src INSERT (t.0, .., t.n) INTO dst (also parallel). */
+bool isCopy(const Statement& stmt, const std::string& src, const std::string& dst) {
+    const auto* query = as<Query>(stmt);
+    if (query == nullptr) {
+        return false;
+    }
+    const Operation* op = &query->getOperation();
+    if (typeid(*op) != typeid(Scan) && typeid(*op) != typeid(ParallelScan)) {
+        return false;
+    }
+    const auto* scan = as<Scan>(op);
+    const auto* insert = as<Insert>(&scan->getOperation());
+    if (scan->getRelation() != src || insert == nullptr || typeid(*insert) != typeid(Insert) ||
+            insert->getRelation() != dst) {
+        return false;
+    }
+    const auto values = insert->getValues();
+    for (std::size_t i = 0; i < values.size(); i++) {
+        const auto* te = as<TupleElement>(values[i]);
+        if (te == nullptr || te->getTupleId() != scan->getTupleId() || te->getElement() != i) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
+ * The swap of @delta_rel and @new_rel in `loop` after which @delta_rel holds exactly the tuples
+ * the round added to rel, or nullptr. Requires: in the loop body (sequences flattened) the only statement
+ * that changes rel is the copy of @new_rel into rel; the swap comes after that copy with no exit
+ * in between.
+ */
+const Swap* streamSwapOf(const Loop& loop, const std::string& rel) {
+    const auto stmts = flattenSequences(loop.getBody());
+    const std::string delta = "@delta_" + rel;
+    const std::string fresh = "@new_" + rel;
+    std::size_t merges = 0, mergeAt = 0, swapAt = 0;
+    const Swap* found = nullptr;
+    for (std::size_t k = 0; k < stmts.size(); ++k) {
+        if (isCopy(*stmts[k], fresh, rel)) {
+            ++merges;
+            mergeAt = k;
+            continue;
+        }
+        if (const auto* swap = as<Swap>(stmts[k]);
+                swap != nullptr && swap->getFirstRelation() == delta && swap->getSecondRelation() == fresh) {
+            if (found != nullptr) {
+                return nullptr;
+            }
+            found = swap;
+            swapAt = k;
+            continue;
+        }
+        if (writesRelation(*stmts[k], rel) || writesRelation(*stmts[k], delta)) {
+            return nullptr;
+        }
+    }
+    if (found == nullptr || merges != 1 || swapAt < mergeAt) {
+        return nullptr;
+    }
+    for (std::size_t k = mergeAt + 1; k < swapAt; ++k) {
+        bool exits = false;
+        visit(*stmts[k], [&](const Exit&) { exits = true; });
+        if (exits) {
+            return nullptr;
+        }
+    }
+    return found;
+}
+
+}  // namespace
+
+void Synthesiser::planStreamedOutputs(const Program& prog) {
+    for (const auto& sub : prog.getSubroutines()) {
+        // the statements of the subroutine in order, nested sequences flattened
+        const auto stmts = flattenSequences(*sub.second);
+        for (std::size_t i = 0; i < stmts.size(); ++i) {
+            const auto* io = as<IO>(stmts[i]);
+            if (io == nullptr || io->get("operation") != "output") {
+                continue;
+            }
+            const std::string& rel = io->getRelation();
+            const auto* relation = lookup(rel);
+            const auto rep = relation->getRepresentation();
+            if (relation->getArity() == 0 || relation->getAuxiliaryArity() > 0 ||
+                    rep == RelationRepresentation::EQREL || rep == RelationRepresentation::BTREE_DELETE ||
+                    rep == RelationRepresentation::INFO) {
+                continue;
+            }
+            // Streaming writes the rows in the order they are found. Only relations with a record
+            // or ADT column, whose ids (and so the order of the written rows) already depend on
+            // the timing of the evaluation threads; the order of other outputs stays as it is.
+            bool timingOrdered = false;
+            for (const auto& type : relation->getAttributeTypes()) {
+                timingOrdered |= !type.empty() && (type[0] == 'r' || type[0] == '+');
+            }
+            if (!timingOrdered) {
+                continue;
+            }
+            // the loop before this store; in between only clears of other relations and stores
+            const Loop* loop = nullptr;
+            for (std::size_t j = i; j-- > 0;) {
+                if (const auto* found = as<Loop>(stmts[j])) {
+                    loop = found;
+                    break;
+                }
+                if (const auto* clear = as<Clear>(stmts[j]); clear != nullptr && clear->getRelation() != rel) {
+                    continue;
+                }
+                if (const auto* other = as<IO>(stmts[j]); other != nullptr && other->get("operation") == "output") {
+                    continue;
+                }
+                break;
+            }
+            if (loop == nullptr) {
+                continue;
+            }
+            const Swap* swap = streamSwapOf(*loop, rel);
+            if (swap == nullptr) {
+                continue;
+            }
+            const std::size_t id = streamIds.size();
+            streamIds[io] = id;
+            streamLoops[loop].push_back(io);
+            streamSwaps[swap].push_back(io);
+        }
+    }
+}
+
 void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withSharedLibrary) {
     // ---------------------------------------------------------------
     //                      Auto-Index Generation
@@ -4239,6 +4444,11 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
             assert("wrong I/O operation");
         }
     });
+
+    if (!glb.config().has("no-stream-outputs") && !glb.config().has("profile") &&
+            !glb.config().has("provenance")) {
+        planStreamedOutputs(prog);
+    }
 
     // identify relations used by each subroutines
     std::multimap<std::string /* stratum_* */, std::string> subroutineUses;

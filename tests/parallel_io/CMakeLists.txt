@@ -14,6 +14,7 @@ set(PARALLEL_IO_TEST_CASES
     same_file
     errors
     options
+    output_flags
 )
 if (SOUFFLE_USE_PARQUET)
     list(APPEND PARALLEL_IO_TEST_CASES parquet)

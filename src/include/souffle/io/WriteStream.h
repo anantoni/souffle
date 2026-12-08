@@ -28,6 +28,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <type_traits>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <condition_variable>
 #include <exception>
 #include <mutex>
@@ -82,6 +86,178 @@ public:
         writeSize(relation.size());
     }
 
+    /*
+     * Streaming: the tuples of a relation handed over in several parts while it is still being
+     * computed (each part, for example a round's new tuples, is copied at once), formatted on
+     * the IO pool and written in order by a writer thread. Used by AsyncIO::streamBegin().
+     */
+
+    /** True if this stream can be written in parts (a block format, not a size summary). */
+    bool streamable() const {
+        return !summary && arity > 0 && blockRows() > 0;
+    }
+
+    /** Start streaming; blocks are formatted on `pool`. */
+    void streamStart(IOPool& pool) {
+        stream = std::make_unique<StreamState>();
+        stream->pool = &pool;
+        stream->window = 2 * pool.size() + 2;
+        stream->started = StatsClock::now();
+        stream->writer = std::thread([this]() {
+            // not on the (possibly pinned) evaluation thread that started the stream
+            souffle::placement::restoreProcessMask();
+            streamWriterLoop();
+        });
+    }
+
+    /**
+     * Copy all tuples of `relation` now (in parallel with OpenMP over its partition when it is
+     * big) and queue them to be written after the parts before them.
+     */
+    template <typename T>
+    void streamRelation(const T& relation) {
+        StreamState& st = *stream;
+        const auto t0 = StatsClock::now();
+        const std::size_t rowsPerBlock = blockRows();
+        std::vector<std::shared_ptr<Block>> parts;
+        auto copyRange = [&](const auto& range, std::vector<std::shared_ptr<Block>>& out) {
+            std::shared_ptr<Block> block;
+            for (const auto& tuple : range) {
+                if (!block) {
+                    block = std::make_shared<Block>();
+                }
+                const RamDomain* data = tupleData(tuple);
+                block->data.insert(block->data.end(), data, data + arity);
+                if (++block->rows == rowsPerBlock) {
+                    out.push_back(std::move(block));
+                    block.reset();
+                }
+            }
+            if (block) {
+                out.push_back(std::move(block));
+            }
+        };
+        bool done = false;
+        if constexpr (HasPartition<T>::value) {
+#ifdef _OPENMP
+            auto chunks = relation.partition();
+            if (chunks.size() >= 4 && omp_get_max_threads() > 1 && !omp_in_parallel()) {
+                std::vector<std::vector<std::shared_ptr<Block>>> chunkBlocks(chunks.size());
+#pragma omp parallel for schedule(dynamic, 1)
+                for (std::size_t c = 0; c < chunks.size(); ++c) {
+                    copyRange(chunks[c], chunkBlocks[c]);
+                }
+                // join small neighbouring blocks
+                std::shared_ptr<Block> acc;
+                for (auto& blocks : chunkBlocks) {
+                    for (auto& block : blocks) {
+                        if (acc && acc->rows + block->rows <= rowsPerBlock) {
+                            acc->data.insert(acc->data.end(), block->data.begin(), block->data.end());
+                            acc->rows += block->rows;
+                            continue;
+                        }
+                        if (acc) {
+                            parts.push_back(std::move(acc));
+                        }
+                        acc = std::move(block);
+                    }
+                }
+                if (acc) {
+                    parts.push_back(std::move(acc));
+                }
+                done = true;
+            }
+#endif
+        }
+        if (!done) {
+            copyRange(relation, parts);
+        }
+        std::size_t rows = 0;
+        std::size_t rawBytes = 0;
+        for (const auto& part : parts) {
+            rows += part->rows;
+            rawBytes += part->data.size() * sizeof(RamDomain);
+        }
+        {
+            std::unique_lock<std::mutex> lock(st.mutex);
+            // bound the copied tuples that wait to be written
+            st.changed.wait(lock, [&] { return st.rawBytes < StreamState::RAW_LIMIT || st.failed; });
+            for (auto& part : parts) {
+                st.raw.push_back(std::move(part));
+            }
+            st.rawBytes += rawBytes;
+            st.rows += rows;
+            ++st.appends;
+            st.copySeconds += since(t0);
+        }
+        st.changed.notify_all();
+    }
+
+    /**
+     * Write everything queued, then finish() (close the file). Throws the first write error.
+     * May run on an IO pool worker: it helps with formatting while it waits.
+     */
+    void streamClose() {
+        StreamState& st = *stream;
+        const auto t0 = StatsClock::now();
+        {
+            std::lock_guard<std::mutex> lock(st.mutex);
+            st.closed = true;
+        }
+        st.changed.notify_all();
+        while (true) {
+            std::vector<IOPool::TaskPtr> tasks;
+            {
+                std::unique_lock<std::mutex> lock(st.mutex);
+                if (st.writerDone) {
+                    break;
+                }
+                for (const auto& entry : st.formatting) {
+                    tasks.push_back(entry.second);
+                }
+                if (tasks.empty()) {
+                    st.changed.wait(lock, [&] { return st.writerDone || !st.formatting.empty(); });
+                    continue;
+                }
+            }
+            for (const auto& task : tasks) {
+                st.pool->wait(task);
+            }
+            std::unique_lock<std::mutex> lock(st.mutex);
+            st.changed.wait(lock, [&] {
+                return st.writerDone || st.formatting.empty() || st.formatting.front().second != tasks.front();
+            });
+        }
+        st.writer.join();
+        if (st.error) {
+            std::rethrow_exception(st.error);
+        }
+        finish();
+        if (writeStatsEnabled()) {
+            char buf[512];
+            std::snprintf(buf, sizeof(buf),
+                    "io-stats: stream %s rows=%zu bytes=%.3fG appends=%zu copy=%.3f write=%.3f "
+                    "close-wait=%.3f open=%.3f\n",
+                    statsName.c_str(), st.rows, st.bytes / 1e9, st.appends, st.copySeconds, st.writeSeconds,
+                    since(t0), since(st.started));
+            std::cerr << buf;
+        }
+        stream.reset();
+    }
+
+    ~WriteStream() override {
+        if (stream && stream->writer.joinable()) {
+            // abandoned (the program stops on an error): stop writing, wait for queued work
+            {
+                std::lock_guard<std::mutex> lock(stream->mutex);
+                stream->closed = true;
+                stream->failed = true;
+            }
+            stream->changed.notify_all();
+            stream->writer.join();
+        }
+    }
+
 protected:
     const bool summary;
     /** Relation name, for SOUFFLE_IO_STATS=2 lines. */
@@ -107,6 +283,133 @@ protected:
         std::string text;               // formatted output (text formats)
         std::shared_ptr<void> payload;  // formatted output (other formats)
     };
+
+    template <typename S, typename = void>
+    struct HasPartition : std::false_type {};
+    template <typename S>
+    struct HasPartition<S, std::void_t<decltype(std::declval<const S&>().partition())>> : std::true_type {};
+
+    /** State of a stream written in parts (streamStart()). */
+    struct StreamState {
+        /** Copied tuples waiting to be formatted, in bytes, above which streamRelation() waits. */
+        static constexpr std::size_t RAW_LIMIT = std::size_t(4) << 30;
+        IOPool* pool = nullptr;
+        std::size_t window = 0;  // blocks being formatted at most
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::deque<std::shared_ptr<Block>> raw;  // copied, not yet given to the pool
+        std::deque<std::pair<std::shared_ptr<Block>, IOPool::TaskPtr>> formatting;  // in output order
+        std::size_t rawBytes = 0;
+        bool closed = false;
+        bool failed = false;
+        bool writerDone = false;
+        std::exception_ptr error;
+        std::thread writer;
+        // statistics
+        StatsClock::time_point started;
+        std::size_t rows = 0, appends = 0, bytes = 0;
+        double copySeconds = 0, writeSeconds = 0;
+    };
+    std::unique_ptr<StreamState> stream;
+
+    /** Writer thread of a stream: keeps up to `window` blocks formatting, writes them in order. */
+    void streamWriterLoop() {
+        StreamState& st = *stream;
+        std::size_t written = 0;
+        try {
+            while (true) {
+                std::pair<std::shared_ptr<Block>, IOPool::TaskPtr> entry;
+                std::vector<std::shared_ptr<Block>> toFormat;
+                {
+                    std::unique_lock<std::mutex> lock(st.mutex);
+                    st.changed.wait(lock, [&] { return !st.raw.empty() || !st.formatting.empty() || st.closed; });
+                    if (st.failed) {
+                        break;
+                    }
+                    while (st.formatting.size() + toFormat.size() < st.window && !st.raw.empty()) {
+                        st.rawBytes -= st.raw.front()->data.size() * sizeof(RamDomain);
+                        toFormat.push_back(std::move(st.raw.front()));
+                        st.raw.pop_front();
+                    }
+                }
+                if (!toFormat.empty()) {
+                    st.changed.notify_all();  // raw bytes went down
+                    std::vector<std::pair<std::shared_ptr<Block>, IOPool::TaskPtr>> submitted;
+                    for (auto& block : toFormat) {
+                        auto task = st.pool->submit([this, block]() { formatBlock(*block); }, true);
+                        submitted.emplace_back(std::move(block), std::move(task));
+                    }
+                    std::lock_guard<std::mutex> lock(st.mutex);
+                    for (auto& e : submitted) {
+                        st.formatting.push_back(std::move(e));
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lock(st.mutex);
+                    if (st.formatting.empty()) {
+                        if (st.closed && st.raw.empty()) {
+                            break;
+                        }
+                        continue;
+                    }
+                    entry = st.formatting.front();
+                }
+                st.changed.notify_all();  // streamClose() may help with these
+                st.pool->wait(entry.second);
+                if (entry.second->error()) {
+                    std::rethrow_exception(entry.second->error());
+                }
+                const auto t0 = StatsClock::now();
+                const std::size_t n = entry.first->text.size();
+                writeBlock(*entry.first);
+                written += n;
+                bool closing;
+                {
+                    std::lock_guard<std::mutex> lock(st.mutex);
+                    closing = st.closed;
+                }
+                if (!closing) {
+                    streamWritten(written);
+                }
+                {
+                    std::lock_guard<std::mutex> lock(st.mutex);
+                    st.formatting.pop_front();
+                    st.bytes = written;
+                    st.writeSeconds += since(t0);
+                }
+                st.changed.notify_all();
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(st.mutex);
+            st.error = std::current_exception();
+            st.failed = true;
+        }
+        // format tasks refer to this stream: wait for those still queued
+        std::vector<IOPool::TaskPtr> pending;
+        {
+            std::lock_guard<std::mutex> lock(st.mutex);
+            for (const auto& e : st.formatting) {
+                pending.push_back(e.second);
+            }
+        }
+        for (const auto& task : pending) {
+            st.pool->wait(task);
+        }
+        {
+            std::lock_guard<std::mutex> lock(st.mutex);
+            st.formatting.clear();
+            st.raw.clear();
+            st.rawBytes = 0;
+            st.writerDone = true;
+        }
+        st.changed.notify_all();
+    }
+
+    /**
+     * Streaming: `bytes` have been written so far and more will follow. A file format may
+     * write older bytes to disk and drop them from the page cache here (see WriteFileCSV).
+     */
+    virtual void streamWritten(std::size_t /* bytes */) {}
 
     /**
      * Rows per block when this format can format blocks in parallel, 0 otherwise.

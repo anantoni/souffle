@@ -128,6 +128,7 @@ public:
     AsyncIO& operator=(const AsyncIO&) = delete;
 
     ~AsyncIO() {
+        streams.clear();  // abandoned streams stop their writer threads while the pool still runs
         pool.reset();
     }
 
@@ -327,6 +328,74 @@ public:
         relTasks[rel].push_back(task);
         pathTasks[path] = task;
         stores.push_back(task);
+    }
+
+    /**
+     * Streamed output (SOUFFLE_STREAM_OUTPUT=1): an output relation computed in a fixpoint
+     * loop is written while the loop runs. The program calls streamBegin() before the loop and
+     * streamAppend() with the relation's tuples so far and then with each round's new tuples;
+     * its store statement then calls streamFinish() instead of writing the relation.
+     * The rows are the same; their order is the order in which they were found. Only used
+     * for relations with a record or ADT column and more than one evaluation thread, where
+     * the order of the rows already depends on thread timing.
+     */
+    static bool streamingEnabled() {
+        static const bool enabled = envFlag("SOUFFLE_STREAM_OUTPUT");
+        return enabled;
+    }
+
+    /** Start streaming output `id` to the store with directives `d`. False if it is not streamed. */
+    bool streamBegin(std::size_t id, const Directives& d, const SymbolTable& symbols, const RecordTable& records) {
+        if (!enabled() || !streamingEnabled() || !deferrable(d) || d.at("IO") != "file" ||
+                d.count("compress") > 0) {
+            return false;
+        }
+#ifdef _OPENMP
+        // with one evaluation thread record ids, and so the row order, do not depend on timing
+        if (omp_get_max_threads() <= 1) {
+            return false;
+        }
+#else
+        return false;
+#endif
+        startPrefetched();
+        checkErrors();
+        const std::string path = targetPath(d, false);
+        auto prev = pathTasks.find(path);
+        if (prev != pathTasks.end()) {
+            pool->wait(prev->second);
+            checkErrors();
+        }
+        streams.erase(id);
+        std::shared_ptr<WriteStream> writer = IOSystem::getInstance().getWriter(d, symbols, records);
+        if (!writer->streamable()) {
+            return false;  // the store writes the file as usual
+        }
+        writer->streamStart(*pool);
+        streams[id] = {std::move(writer), d};
+        return true;
+    }
+
+    /** Queue a copy of the tuples of `rel` for output `id` (no-op if it is not streamed). */
+    template <typename Rel>
+    void streamAppend(std::size_t id, const Rel& rel) {
+        auto it = streams.find(id);
+        if (it != streams.end()) {
+            it->second.first->streamRelation(rel);
+        }
+    }
+
+    /** At the store of output `id`: finish its stream in the background. False if it was not streamed. */
+    bool streamFinish(std::size_t id, const void* rel) {
+        auto it = streams.find(id);
+        if (it == streams.end()) {
+            return false;
+        }
+        auto writer = std::move(it->second.first);
+        const Directives d = std::move(it->second.second);
+        streams.erase(it);
+        submitStore(rel, d, [writer]() { writer->streamClose(); });
+        return true;
     }
 
     /** Wait for all queued loads/stores of a relation (before it is changed). */
@@ -680,6 +749,7 @@ private:
 
     std::unique_ptr<IOPool> pool;
     std::size_t ioJobs = 1;
+    std::map<std::size_t, std::pair<std::shared_ptr<WriteStream>, Directives>> streams;
     std::map<std::size_t, std::pair<IOPool::TaskPtr, std::string>> loads;
     std::map<const void*, std::vector<IOPool::TaskPtr>> relTasks;
     std::map<std::string, IOPool::TaskPtr> pathTasks;

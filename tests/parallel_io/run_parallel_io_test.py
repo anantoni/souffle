@@ -42,7 +42,7 @@ def fresh_dir(path):
     return path
 
 
-def run(args, program, workdir, io_jobs, extra=(), expect_ok=True, env_jobs=None):
+def run(args, program, workdir, io_jobs, extra=(), expect_ok=True, env_jobs=None, env_extra=None):
     cmd = [args.souffle]
     if args.mode == "compiled":
         cmd.append("-c")
@@ -54,6 +54,9 @@ def run(args, program, workdir, io_jobs, extra=(), expect_ok=True, env_jobs=None
     env.pop("SOUFFLE_IO_JOBS", None)
     if env_jobs is not None:
         env["SOUFFLE_IO_JOBS"] = str(env_jobs)
+    for key in ("SOUFFLE_IO_FAST_FORMAT", "SOUFFLE_IO_MMAP_WRITE", "SOUFFLE_STREAM_OUTPUT"):
+        env.pop(key, None)
+    env.update(env_extra or {})
     proc = subprocess.run(cmd, cwd=workdir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     if expect_ok and proc.returncode != 0:
         raise TestFailure("souffle failed ({}): {}\n{}{}".format(
@@ -370,6 +373,68 @@ def case_parquet(args, work):
         compare_dirs(dumps[1], dumps[jobs])
 
 
+OUTPUT_FLAGS = r"""
+.type Pair = [a:number, b:symbol]
+.type Ctx = [p:Pair, u:unsigned]
+.type Chain = [head:number, tail:Chain]
+.decl Edge(x:number, y:number)
+.input Edge
+// recursive, record columns: written while computed with SOUFFLE_STREAM_OUTPUT=1
+.decl Reach(x:number, y:number, c:Ctx, s:symbol)
+.output Reach(headers=true)
+Reach(x, y, [[x, "e"], as(y, unsigned)], cat("s", to_string(y % 97))) :- Edge(x, y).
+Reach(x, z, [[y, "r"], as(z, unsigned)], s) :- Reach(x, y, _, s), Edge(y, z), x < 40.
+// recursive, recursive record type
+.decl Lists(n:number, l:Chain)
+.output Lists(delimiter=",")
+Lists(0, nil).
+Lists(n + 1, [n, l]) :- Lists(n, l), n < 50.
+// recursive, numbers only: written in index order as always
+.decl Dist(x:number, y:number, d:number)
+.output Dist
+Dist(x, y, 1) :- Edge(x, y), x < 30.
+Dist(x, z, d + 1) :- Dist(x, y, d), Edge(y, z), d < 4.
+// floats and rfc4180 keep the iostream formatter
+.decl Fl(x:number, f:float)
+.output Fl
+Fl(x, to_float(x) / 7.0) :- Edge(x, _), x < 1000.
+.decl Quoted(p:Pair, s:symbol)
+.output Quoted(rfc4180=true)
+Quoted([x, "a\"b"], "q,r") :- Edge(x, _), x < 100.
+.decl Signs(x:number, u:unsigned)
+.output Signs
+Signs(-x, as(x, unsigned)) :- Edge(x, _).
+"""
+
+
+def case_output_flags(args, work):
+    """Fast formatter, mapped writes and streamed outputs (run-time flags) against the plain writer."""
+    rnd = random.Random(11)
+    facts = fresh_dir(work / "facts")
+    write_facts(facts / "Edge.facts", [[i, (i * 7 + rnd.randint(1, 50)) % 20000] for i in range(20000)] +
+                [[i, i + 1] for i in range(20000)])
+    program = work / "flags.dl"
+    program.write_text(OUTPUT_FLAGS, encoding="utf-8")
+    ref = fresh_dir(work / "out1")
+    run(args, program, work, 1, ["-F", str(facts), "-D", str(ref)])
+    exact = ["Dist.csv", "Fl.csv", "Signs.csv"]
+    variants = [
+        {},
+        {"SOUFFLE_IO_FAST_FORMAT": "1"},
+        {"SOUFFLE_IO_MMAP_WRITE": "1"},
+        {"SOUFFLE_STREAM_OUTPUT": "1"},
+        {"SOUFFLE_IO_FAST_FORMAT": "1", "SOUFFLE_IO_MMAP_WRITE": "1", "SOUFFLE_STREAM_OUTPUT": "1"},
+    ]
+    for k, flags in enumerate(variants):
+        out = fresh_dir(work / "flags{}".format(k))
+        run(args, program, work, 4, ["-F", str(facts), "-D", str(out)], env_extra=flags)
+        compare_dirs(ref, out, exact)
+        if read_bytes(out / "Reach.csv").split(b"\n")[0] != read_bytes(ref / "Reach.csv").split(b"\n")[0]:
+            raise TestFailure("header of Reach.csv is not the first line with {}".format(flags))
+    if len(read_bytes(ref / "Reach.csv")) < 4 * 1024 * 1024:
+        raise TestFailure("Reach.csv too small to have several blocks")
+
+
 CASES = {
     "many_relations": case_many_relations,
     "special": case_special,
@@ -377,6 +442,7 @@ CASES = {
     "errors": case_errors,
     "options": case_options,
     "parquet": case_parquet,
+    "output_flags": case_output_flags,
 }
 
 
