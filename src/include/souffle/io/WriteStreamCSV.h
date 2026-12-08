@@ -27,8 +27,10 @@
 
 #include <cerrno>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <type_traits>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -53,11 +55,152 @@ protected:
             errorMessage << "CSV delimiter cannot contain '\"' character when rfc4180 is enabled.";
             throw std::invalid_argument(errorMessage.str());
         }
+        buildFastFormat();
     };
 
     const bool rfc4180;
 
     const std::string delimiter;
+
+    /**
+     * Fast block formatter: the column types resolved once into a small tree of
+     * nodes, values appended to a string without iostreams. Produces exactly the
+     * text of writeNextTupleCSV(). Used for integer, unsigned, symbol and record
+     * columns without rfc4180 quoting; anything else (floats, ADTs, rfc4180) keeps
+     * the iostream path. SOUFFLE_IO_FAST_FORMAT=0 turns it off.
+     */
+    struct FastNode {
+        char kind = 0;           // 'i', 'u', 's' or 'r'
+        std::size_t arity = 0;   // records: number of fields
+        std::vector<int> elems;  // records: node of each field
+    };
+    std::vector<FastNode> fastNodes;
+    std::vector<int> fastCols;  // node of each column
+    bool fastFormat = false;
+
+    static bool fastFormatEnabled() {
+        static const bool enabled = []() {
+            const char* v = std::getenv("SOUFFLE_IO_FAST_FORMAT");
+            return v != nullptr && std::string(v) == "1";
+        }();
+        return enabled;
+    }
+
+    /** Node for a type attribute; -1 if the fast formatter does not handle it. */
+    int fastNodeOf(const std::string& type, std::map<std::string, int>& records) {
+        if (type.empty()) {
+            return -1;
+        }
+        const char kind = type[0];
+        if (kind == 'i' || kind == 'u' || kind == 's') {
+            fastNodes.push_back(FastNode{kind, 0, {}});
+            return static_cast<int>(fastNodes.size()) - 1;
+        }
+        if (kind != 'r') {
+            return -1;
+        }
+        auto known = records.find(type);
+        if (known != records.end()) {
+            return known->second;  // recursive record types refer to their own node
+        }
+        auto&& info = types["records"][type];
+        if (info.is_null() || !info["types"].is_array()) {
+            return -1;
+        }
+        const auto& fieldTypes = info["types"].array_items();
+        const auto arityValue = info["arity"].long_value();
+        if (arityValue < 0 || static_cast<std::size_t>(arityValue) != fieldTypes.size()) {
+            return -1;
+        }
+        fastNodes.push_back(FastNode{'r', fieldTypes.size(), {}});
+        const int id = static_cast<int>(fastNodes.size()) - 1;
+        records[type] = id;
+        std::vector<int> elems;
+        for (const auto& fieldType : fieldTypes) {
+            const int e = fastNodeOf(fieldType.string_value(), records);
+            if (e < 0) {
+                return -1;
+            }
+            elems.push_back(e);
+        }
+        fastNodes[id].elems = std::move(elems);
+        return id;
+    }
+
+    void buildFastFormat() {
+        if (rfc4180 || arity == 0 || typeAttributes.size() < arity) {
+            return;
+        }
+        std::map<std::string, int> records;
+        for (std::size_t col = 0; col < arity; ++col) {
+            const int node = fastNodeOf(typeAttributes[col], records);
+            if (node < 0) {
+                fastNodes.clear();
+                fastCols.clear();
+                return;
+            }
+            fastCols.push_back(node);
+        }
+        fastFormat = true;
+    }
+
+    template <typename Int>
+    static void appendDecimal(std::string& out, Int value) {
+        using U = std::make_unsigned_t<Int>;
+        char buf[3 * sizeof(Int) + 2];
+        char* const end = buf + sizeof(buf);
+        char* p = end;
+        const bool negative = value < 0;
+        U u = negative ? static_cast<U>(U(0) - static_cast<U>(value)) : static_cast<U>(value);
+        do {
+            *--p = static_cast<char>('0' + u % 10);
+            u /= 10;
+        } while (u != 0);
+        if (negative) {
+            *--p = '-';
+        }
+        out.append(p, static_cast<std::size_t>(end - p));
+    }
+
+    void appendFast(std::string& out, int node, RamDomain value) const {
+        const FastNode& n = fastNodes[static_cast<std::size_t>(node)];
+        switch (n.kind) {
+            case 'i': appendDecimal(out, value); break;
+            case 'u': appendDecimal(out, ramBitCast<RamUnsigned>(value)); break;
+            case 's': out.append(symbolTable.decode(value)); break;
+            default: {
+                if (value == 0) {
+                    out.append("nil", 3);
+                    break;
+                }
+                const RamDomain* fields = recordTable.unpack(value, n.arity);
+                out.push_back('[');
+                for (std::size_t i = 0; i < n.arity; ++i) {
+                    if (i > 0) {
+                        out.append(", ", 2);
+                    }
+                    appendFast(out, n.elems[i], fields[i]);
+                }
+                out.push_back(']');
+            }
+        }
+    }
+
+    void formatBlockFast(Block& block) const {
+        std::string out;
+        out.reserve(block.rows * (16 * arity + 1));
+        const RamDomain* row = block.data.data();
+        for (std::size_t i = 0; i < block.rows; ++i, row += arity) {
+            appendFast(out, fastCols[0], row[0]);
+            for (std::size_t col = 1; col < arity; ++col) {
+                out.append(delimiter);
+                appendFast(out, fastCols[col], row[col]);
+            }
+            out.push_back('\n');
+        }
+        block.text = std::move(out);
+        std::vector<RamDomain>().swap(block.data);
+    }
 
     void writeNextTupleCSV(std::ostream& destination, const RamDomain* tuple) {
         writeNextTupleElement(destination, typeAttributes.at(0), tuple[0]);
@@ -76,6 +219,10 @@ protected:
 
     /** Format a block of tuples into block.text exactly as writeNextTupleCSV() would write them. */
     void formatBlockCSV(Block& block) const {
+        if (fastFormat && fastFormatEnabled()) {
+            formatBlockFast(block);
+            return;
+        }
         std::ostringstream out;
         out << std::setprecision(std::numeric_limits<RamFloat>::max_digits10);
         // writeNextTupleCSV() only reads the stream's settings and the (thread-safe) tables
