@@ -106,6 +106,7 @@ public:
         stream->writer = std::thread([this]() {
             // not on the (possibly pinned) evaluation thread that started the stream
             souffle::placement::restoreProcessMask();
+            IOPool::lowerThreadPriority();
             streamWriterLoop();
         });
     }

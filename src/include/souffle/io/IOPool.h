@@ -42,6 +42,11 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#ifdef __linux__
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace souffle {
 
@@ -163,6 +168,31 @@ public:
         return enabled;
     }
 
+    /**
+     * Nice value of IO threads: SOUFFLE_IO_NICE if set, otherwise 19 with streamed outputs
+     * (SOUFFLE_STREAM_OUTPUT=1, where IO threads work while evaluation runs and should only
+     * use the CPU time evaluation leaves idle), otherwise 0 (unchanged).
+     */
+    static int threadNice() {
+        static const int nice = []() {
+            if (const char* v = std::getenv("SOUFFLE_IO_NICE")) {
+                return std::atoi(v);
+            }
+            const char* stream = std::getenv("SOUFFLE_STREAM_OUTPUT");
+            return stream != nullptr && *stream != '\0' && std::string(stream) != "0" ? 19 : 0;
+        }();
+        return nice;
+    }
+
+    /** Lower the priority of the calling thread to threadNice() (Linux: per thread). */
+    static void lowerThreadPriority() {
+#ifdef __linux__
+        if (const int nice = threadNice(); nice > 0) {
+            ::setpriority(PRIO_PROCESS, static_cast<id_t>(::syscall(SYS_gettid)), nice);
+        }
+#endif
+    }
+
     /** The pool of the calling thread if it is a worker thread, otherwise nullptr. */
     static IOPool*& current() {
         static thread_local IOPool* pool = nullptr;
@@ -173,6 +203,7 @@ private:
     void workerLoop(std::size_t lane) {
         // IO threads use all CPUs of the process, not only the evaluation threads' L3 groups
         souffle::placement::restoreProcessMask();
+        lowerThreadPriority();
 #ifdef IS_PARALLEL
         ioThreadLane() = static_cast<std::ptrdiff_t>(lane);
 #else
