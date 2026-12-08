@@ -101,7 +101,8 @@ public:
     void streamStart(IOPool& pool) {
         stream = std::make_unique<StreamState>();
         stream->pool = &pool;
-        stream->window = 2 * pool.size() + 2;
+        stream->window = streamWindow();
+        stream->closeWindow = 2 * pool.size() + 2;
         stream->started = StatsClock::now();
         stream->writer = std::thread([this]() {
             // not on the (possibly pinned) evaluation thread that started the stream
@@ -295,7 +296,8 @@ protected:
         /** Copied tuples waiting to be formatted, in bytes, above which streamRelation() waits. */
         static constexpr std::size_t RAW_LIMIT = std::size_t(4) << 30;
         IOPool* pool = nullptr;
-        std::size_t window = 0;  // blocks being formatted at most
+        std::size_t window = 0;       // blocks being formatted at most while evaluation runs
+        std::size_t closeWindow = 0;  // the same after streamClose()
         std::mutex mutex;
         std::condition_variable changed;
         std::deque<std::shared_ptr<Block>> raw;  // copied, not yet given to the pool
@@ -313,6 +315,24 @@ protected:
     };
     std::unique_ptr<StreamState> stream;
 
+    /**
+     * Blocks of a stream formatted at once while evaluation runs (SOUFFLE_STREAM_WINDOW, default 4):
+     * a stream only has to keep up with evaluation, and fewer IO threads at a time disturb
+     * fewer evaluation threads. After streamClose() the whole IO pool formats.
+     */
+    static std::size_t streamWindow() {
+        static const std::size_t window = []() -> std::size_t {
+            if (const char* v = std::getenv("SOUFFLE_STREAM_WINDOW")) {
+                const long n = std::atol(v);
+                if (n > 0) {
+                    return static_cast<std::size_t>(n);
+                }
+            }
+            return 4;
+        }();
+        return window;
+    }
+
     /** Writer thread of a stream: keeps up to `window` blocks formatting, writes them in order. */
     void streamWriterLoop() {
         StreamState& st = *stream;
@@ -327,7 +347,8 @@ protected:
                     if (st.failed) {
                         break;
                     }
-                    while (st.formatting.size() + toFormat.size() < st.window && !st.raw.empty()) {
+                    const std::size_t window = st.closed ? st.closeWindow : st.window;
+                    while (st.formatting.size() + toFormat.size() < window && !st.raw.empty()) {
                         st.rawBytes -= st.raw.front()->data.size() * sizeof(RamDomain);
                         toFormat.push_back(std::move(st.raw.front()));
                         st.raw.pop_front();

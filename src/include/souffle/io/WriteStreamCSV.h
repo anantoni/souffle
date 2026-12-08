@@ -382,18 +382,24 @@ protected:
         mapped->copy(mappedStart + offset, block.text.data(), block.text.size());
     }
     /**
-     * Streaming: write bytes older than the last 1 GiB to disk and drop them from the page
-     * cache, every 1 GiB, so that a file written during evaluation does not fill memory
-     * (SOUFFLE_STREAM_KEEP_CACHE=1 keeps them).
+     * Streaming: keep the page cache of a file written during evaluation small, so that it does
+     * not fill the memory evaluation needs. SOUFFLE_STREAM_CACHE selects how:
+     * - lag (default): every 1 GiB, drop the pages more than 48 GiB behind the end; the kernel
+     *   has written those back by then (dirty pages expire after 30 s), so nothing waits;
+     * - sync: every 1 GiB, write the bytes older than 1 GiB to disk, wait, and drop them;
+     * - keep: leave the pages to the kernel.
      */
     void streamWritten(std::size_t bytes) override {
 #ifdef __linux__
-        static const bool keep = []() {
-            const char* v = std::getenv("SOUFFLE_STREAM_KEEP_CACHE");
-            return v != nullptr && std::string(v) == "1";
+        enum Mode { Lag, Sync, Keep };
+        static const Mode mode = []() {
+            const char* v = std::getenv("SOUFFLE_STREAM_CACHE");
+            const std::string m = v == nullptr ? "" : v;
+            return m == "sync" ? Sync : m == "keep" ? Keep : Lag;
         }();
         constexpr std::size_t step = std::size_t(1) << 30;
-        if (keep || bytes < droppedUpTo + 2 * step) {
+        const std::size_t behind = mode == Sync ? step : 48 * step;
+        if (mode == Keep || bytes < droppedUpTo + behind + step) {
             return;
         }
         if (cacheFd < 0) {
@@ -403,11 +409,13 @@ protected:
             }
         }
         // bytes below `end` were handed to write() long ago (the stream buffers less than a block)
-        const std::size_t end = (bytes - step) & ~std::size_t(4095);
+        const std::size_t end = (bytes - behind) & ~std::size_t(4095);
         const auto from = static_cast<off_t>(droppedUpTo);
         const auto len = static_cast<off_t>(end - droppedUpTo);
-        ::sync_file_range(cacheFd, from, len,
-                SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
+        if (mode == Sync) {
+            ::sync_file_range(cacheFd, from, len,
+                    SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
+        }
         ::posix_fadvise(cacheFd, from, len, POSIX_FADV_DONTNEED);
         droppedUpTo = end;
 #else
