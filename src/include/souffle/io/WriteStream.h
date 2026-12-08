@@ -123,6 +123,22 @@ protected:
     virtual void writeBlock(Block& /* block */) {}
 
     /**
+     * Positional output: if this returns true, writeAllBlocks() does not call writeBlock();
+     * it gives each formatted block its offset in the output (the sum of the sizes of the
+     * blocks before it) and copies blocks to their offsets on the IO pool, several at once.
+     * Called once, on the writing thread, before the first block.
+     */
+    virtual bool beginPositional() {
+        return false;
+    }
+    /** Make room for output bytes [0, end); called in order on the writing thread. May throw. */
+    virtual void preparePositional(std::size_t /* end */) {}
+    /** Copy a formatted block to output offset `offset`. Called concurrently for different blocks. */
+    virtual void copyBlockAt(const Block& /* block */, std::size_t /* offset */) {}
+    /** All `total` bytes have been copied (not called after an error). May throw. */
+    virtual void endPositional(std::size_t /* total */) {}
+
+    /**
      * Copy the relation into blocks, format the blocks on the IO pool in parallel and
      * write them in order: the output is the same as writing tuple by tuple.
      *
@@ -150,7 +166,18 @@ protected:
         std::uint64_t bytes = 0, rowsTotal = 0, blocks = 0;
 
         std::thread writer([&]() {
+            // positional output: copies of formatted blocks that may still run
+            std::deque<IOPool::TaskPtr> copies;
+            const std::size_t maxCopies = pool.size() + 2;
+            auto waitCopies = [&](std::size_t keep) {
+                while (copies.size() > keep) {
+                    pool.wait(copies.front());
+                    copies.pop_front();
+                }
+            };
             try {
+                const bool positional = beginPositional();
+                std::size_t placed = 0;
                 while (true) {
                     Entry entry;
                     auto t0 = StatsClock::now();
@@ -158,7 +185,7 @@ protected:
                         std::unique_lock<std::mutex> lock(mutex);
                         changed.wait(lock, [&] { return !inFlight.empty() || producerDone; });
                         if (inFlight.empty()) {
-                            return;
+                            break;
                         }
                         entry = inFlight.front();
                     }
@@ -175,7 +202,20 @@ protected:
                         t0 = StatsClock::now();
                         bytes += entry.first->text.size();
                     }
-                    writeBlock(*entry.first);
+                    if (positional) {
+                        const std::size_t offset = placed;
+                        placed += entry.first->text.size();
+                        preparePositional(placed);
+                        copies.push_back(pool.submit(
+                                [this, block = entry.first, offset]() {
+                                    copyBlockAt(*block, offset);
+                                    std::string().swap(block->text);
+                                },
+                                true));
+                        waitCopies(maxCopies);
+                    } else {
+                        writeBlock(*entry.first);
+                    }
                     if (stats) {
                         wWrite += since(t0);
                     }
@@ -185,7 +225,13 @@ protected:
                     }
                     changed.notify_all();
                 }
+                waitCopies(0);
+                if (positional) {
+                    endPositional(placed);
+                }
             } catch (...) {
+                // copy tasks refer to this stream
+                waitCopies(0);
                 std::lock_guard<std::mutex> lock(mutex);
                 writerError = std::current_exception();
                 writerFailed = true;
