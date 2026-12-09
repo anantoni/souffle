@@ -273,7 +273,11 @@ TEST(BulkInsert, BulkLoad) {
         std::set<t_tuple> exp(raw.begin(), raw.end());
         std::vector<t_tuple> keys(exp.begin(), exp.end());
         Set set;
-        auto load = [&]() { set.bulkLoad(keys.size(), [&](std::size_t i) -> const t_tuple& { return keys[i]; }); };
+        // every third size leaves room in the nodes (60% fill)
+        const unsigned fill = n % 3 == 0 ? 60 : 100;
+        auto load = [&]() {
+            set.bulkLoad(keys.size(), [&](std::size_t i) -> const t_tuple& { return keys[i]; }, fill);
+        };
         if (n % 2 == 0) {
             // inside a parallel region: the leaves are filled by tasks
 #pragma omp parallel

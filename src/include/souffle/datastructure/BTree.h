@@ -1891,13 +1891,15 @@ public:
      * the nodes of each level.
      */
     template <typename Get>
-    void bulkLoad(std::size_t n, const Get& get) {
+    void bulkLoad(std::size_t n, const Get& get, unsigned fillPercent = 100) {
         static_assert(bulk_loadable, "bulkLoad needs a set ordered by key identity");
         assert(empty());
         if (n == 0) {
             return;
         }
-        constexpr std::size_t C = node::maxKeys;
+        // keys per node: the capacity, or the given share of it (room for later inserts)
+        const std::size_t C = std::max<std::size_t>(
+                2, std::min<std::size_t>(node::maxKeys, node::maxKeys * std::min(fillPercent, 100u) / 100));
         // leaf i holds inLeaves/nLeaves (+1 for the first rem leaves) keys; one separator key
         // follows every leaf but the last and goes to the level above
         const std::size_t nLeaves = (n + C + 1) / (C + 1);

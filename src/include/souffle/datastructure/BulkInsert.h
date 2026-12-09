@@ -89,6 +89,20 @@ inline std::size_t rangesPerThread() {
     return v;
 }
 
+/**
+ * Node fill (percent of capacity) of a bulk load done by a merge (env SOUFFLE_BULK_LOAD_FILL,
+ * default 100). A merge into an empty full relation is followed by more merges; nodes with
+ * room take their inserts without splits. Flushes always fill the nodes.
+ */
+inline unsigned mergeLoadFill() {
+    static const unsigned v = [] {
+        const char* e = std::getenv("SOUFFLE_BULK_LOAD_FILL");
+        const unsigned long f = e ? std::strtoul(e, nullptr, 10) : 100;
+        return static_cast<unsigned>(std::max<unsigned long>(10, std::min<unsigned long>(100, f)));
+    }();
+    return v;
+}
+
 inline int threadIndex() {
 #ifdef _OPENMP
     return omp_get_thread_num();
@@ -370,7 +384,7 @@ void sortUniqueRun(Rel& rel, std::vector<Tuple>& run) {
 
 /** Build the (empty) master index from the sorted, distinct, ordered ranges. */
 template <class Rel, class Tuple>
-void loadRuns(Rel& rel, const Lanes<Tuple>& runs) {
+void loadRuns(Rel& rel, const Lanes<Tuple>& runs, unsigned fillPercent) {
     std::vector<std::size_t> start(runs.size() + 1, 0);
     for (std::size_t p = 0; p < runs.size(); p++) {
         start[p + 1] = start[p] + runs[p].v.size();
@@ -383,7 +397,7 @@ void loadRuns(Rel& rel, const Lanes<Tuple>& runs) {
                 const std::size_t p =
                         static_cast<std::size_t>(std::upper_bound(start.begin(), start.end(), g) - start.begin()) - 1;
                 return runs[p].v[g - start[p]];
-            });
+            }, fillPercent);
         }
     });
 }
@@ -471,7 +485,7 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
                 sortUniqueRun(rel, runs[p].v);
             }
 #pragma omp single
-            loadRuns(rel, runs);
+            loadRuns(rel, runs, part != nullptr ? mergeLoadFill() : 100u);
         } else
 #pragma omp for schedule(dynamic, 1)
         for (std::size_t p = 0; p < P; p++) {
@@ -663,7 +677,7 @@ void partitionedInsertTasked(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
             gather(runs[p].v, buckets, p);
             sortUniqueRun(rel, runs[p].v);
         }
-        loadRuns(rel, runs);
+        loadRuns(rel, runs, part != nullptr ? mergeLoadFill() : 100u);
     } else
 #pragma omp taskloop default(shared) grainsize(1)
     for (std::size_t p = 0; p < P; p++) {

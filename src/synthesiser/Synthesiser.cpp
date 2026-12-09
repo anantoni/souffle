@@ -1718,8 +1718,10 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
         std::optional<RunAccess> runAccess(const Statement& stmt) const {
             RunAccess acc;
             if (const auto* query = as<Query>(stmt)) {
-                auto m = matchMerge(*query);
-                if (!m) {
+                // a set-layout merge (mergeFrom) is part of the run but stays out of the bulk group
+                const bool setLayout = matchSetLayoutMerge(*query).has_value();
+                auto m = setLayout ? std::nullopt : matchMerge(*query);
+                if (!m && !setLayout) {
                     return std::nullopt;
                 }
                 const auto* scan = as<Scan>(&query->getOperation());
@@ -1800,15 +1802,18 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
         }
 
         /**
-         * The statements of a merge run that stay out of the bulk group, in order. A clear that
-         * conflicts with no later statement moves to the end, where all such clears run as
-         * concurrent tasks (souffle::bulk::ClearGroup): freeing the nodes of several relations
-         * at the same time.
+         * The statements of a merge run that stay out of the bulk group, in order. A clear of a
+         * direct B-tree relation that conflicts with no later statement moves to the end, where
+         * all such clears run as concurrent tasks (souffle::bulk::ClearGroup): freeing the nodes
+         * of several relations at the same time. Other relations (e.g. set layouts, which hand
+         * their memory back to the system) keep their clear in place: concurrent unmaps were
+         * slower than one after another.
          */
         void emitKept(const std::vector<std::pair<const Statement*, RunAccess>>& kept, std::ostream& out) {
             std::vector<const Statement*> late;
             for (std::size_t a = 0; a < kept.size(); a++) {
-                bool movable = isA<Clear>(kept[a].first);
+                const auto* clear = as<Clear>(kept[a].first);
+                bool movable = clear != nullptr && bulkCapable(*synthesiser.lookup(clear->getRelation()));
                 for (std::size_t b = a + 1; b < kept.size() && movable; b++) {
                     movable = !conflict(kept[a].second, kept[b].second);
                 }
