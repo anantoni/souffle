@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include "souffle/datastructure/BTreeSizeProf.h"
 #include "souffle/datastructure/BTreeUtil.h"
 #include "souffle/utility/CacheUtil.h"
 #include "souffle/utility/ContainerUtil.h"
@@ -1162,7 +1163,7 @@ public:
 
     // determines the number of elements in this tree
     size_type size() const {
-        return (root) ? root->countEntries() : 0;
+        SOUFFLE_BTREE_SIZE_PROF((root) ? root->countEntries() : 0);
     }
 
     /**
