@@ -76,11 +76,14 @@ inline bool bulkLoadOn() {
     return v;
 }
 
-/** Key ranges per thread in a partitioned insert (env SOUFFLE_BULK_SPLIT, default 1). */
+/**
+ * Key ranges per thread in a partitioned insert (env SOUFFLE_BULK_SPLIT, default 2): with more
+ * ranges than threads, a thread that is done early takes another range.
+ */
 inline std::size_t rangesPerThread() {
     static const std::size_t v = [] {
         const char* e = std::getenv("SOUFFLE_BULK_SPLIT");
-        const std::size_t k = e ? static_cast<std::size_t>(std::strtoull(e, nullptr, 10)) : 1;
+        const std::size_t k = e ? static_cast<std::size_t>(std::strtoull(e, nullptr, 10)) : 2;
         return std::max<std::size_t>(1, std::min<std::size_t>(k, 16));
     }();
     return v;
