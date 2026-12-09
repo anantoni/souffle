@@ -1,0 +1,24 @@
+// Transitive closure of a chain of 300 nodes, with a size limit that is reached
+// (path stops growing in the round that crosses it) and one that is not.
+.decl edge(x:number, y:number)
+edge(x, x + 1) :- x = range(0, 299).
+
+.decl path(x:number, y:number)
+path(x, y) :- edge(x, y).
+path(x, z) :- path(x, y), edge(y, z).
+.limitsize path(n=5000)
+.printsize path
+
+.decl full(x:number, y:number)
+full(x, y) :- edge(x, y).
+full(x, z) :- full(x, y), edge(y, z).
+.limitsize full(n=2000000000)
+.printsize full
+
+.decl pathCount(n:number)
+pathCount(n) :- n = count : { path(_, _) }.
+.output pathCount
+
+.decl fullCount(n:number)
+fullCount(n) :- n = count : { full(_, _) }.
+.output fullCount
