@@ -296,8 +296,8 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
         std::map<const Exit*, std::vector<std::pair<std::string, std::string>>> flushBeforeExit;
 
         // Head checks (souffle/datastructure/HeadCheck.h): a Filter whose operation is a buffered
-        // Insert and whose condition has a conjunct NOT R(t), t the inserted tuple, R not written
-        // before the loop exit. Maps the filter to that conjunct.
+        // Insert of t into @new_R and whose condition has a conjunct NOT R(t), R not written before
+        // the loop exit. Maps the filter to that conjunct.
         std::map<const Filter*, const ExistenceCheck*> headChecks;
 
         /** Feature switch: on unless --no-<name>; off with profiling and provenance. */
@@ -460,8 +460,13 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                         if (neg == nullptr) {
                             continue;
                         }
+                        // only the check against the target's own full relation (insert into
+                        // @new_R, NOT R(t)): the buffer's checks and its recent-push filter assume
+                        // that every head check of the buffer asks the same relation
                         const auto* ex = as<ExistenceCheck>(&neg->getOperand());
-                        if (ex == nullptr || typeid(*ex) != typeid(ExistenceCheck) || contains(written, ex->getRelation())) {
+                        if (ex == nullptr || typeid(*ex) != typeid(ExistenceCheck) ||
+                                ins->getRelation() != "@new_" + ex->getRelation() ||
+                                contains(written, ex->getRelation())) {
                             continue;
                         }
                         const auto exValues = ex->getValues();

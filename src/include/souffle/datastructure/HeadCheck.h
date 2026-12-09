@@ -13,23 +13,31 @@
  * Run-time switches of the head check in compiled programs. A recursive rule pushes a derived
  * tuple t into the insert buffer of the new relation only if the full relation R does not hold
  * it yet (NOT R(t)). R is not written while the round's rules run, so the check can use finger
- * searches and can be deferred to a later point of the round (souffle::bulk::InsertBuffer):
+ * searches and can be deferred to a later point of the round (souffle::bulk::InsertBuffer).
+ * The synthesiser routes such checks here (--no-head-check turns that off).
  *
  *   SOUFFLE_HCK=M        0 = R.contains(t) at the push (the original code);
- *                        1 = finger search at the push: the search starts at the B-tree node of
- *                            the thread's previous head check of R and climbs only as far as needed;
+ *                        1 = finger search at the push (default): the search starts at the B-tree
+ *                            node of the thread's previous head check of R and climbs only as far
+ *                            as needed instead of starting at the root;
  *                        2 = deferred, sorted: each thread collects its candidates; every
  *                            SOUFFLE_HCK_BLOCK candidates (and before the flush) it sorts them in
  *                            R's master index order, drops repeats and checks them with finger
- *                            searches, so neighbouring candidates share the walk.
- *   SOUFFLE_HCK_RF=1     mode 1: look the candidate up in the recent-push filter (SOUFFLE_DUP_RECENT)
- *                        before the head check; a hit is dropped without a B-tree search.
+ *                            searches;
  *                        3 = adaptive per site: finger search at the push while the site finds
  *                            duplicates; a site whose candidates are almost never in R defers them
  *                            to the flush, where each thread checks its queue sorted (see SiteLane).
+ *   SOUFFLE_HCK_RF=0|1   mode 1 (default 1): look the candidate up in the thread's recent-push
+ *                        filter (SOUFFLE_DUP_RECENT) before the head check; a hit is dropped without
+ *                        a B-tree search. The filter then also remembers candidates found in R.
  *   SOUFFLE_HCK_BLOCK=N  block size of mode 2 (default 4096).
  *   SOUFFLE_HCK_DEFER_CAP=N  mode 3 queue size per thread before an early check (default 2^20).
- *   SOUFFLE_HCK_STATS=1  print mode 2 counters to stderr at exit.
+ *   SOUFFLE_HCK_STATS=1  print counters to stderr at exit (finger-search steps, deferred checks).
+ *
+ * Measured on Doop points-to programs (16 threads): mode 1 with RF cuts user CPU by 3-6%; modes
+ * 2 and 3 are slower than mode 0. Deferred checks lose the cache locality of the immediate check
+ * (a rule usually probes R near the head tuple just before the check), and per-thread blocks are
+ * too sparse in R for sorting to make neighbouring candidates share B-tree nodes.
  *
  * None of the modes changes the result.
  *
@@ -61,9 +69,9 @@ inline long envLong(const char* name, long dflt) {
 }
 }  // namespace detail
 
-/** SOUFFLE_HCK: 0 = plain contains, 1 = finger search, 2 = deferred sorted blocks, 3 = adaptive. */
+/** SOUFFLE_HCK: 0 = plain contains, 1 = finger search (default), 2 = deferred sorted blocks, 3 = adaptive. */
 inline int mode() {
-    static const int v = static_cast<int>(detail::envLong("SOUFFLE_HCK", 0));
+    static const int v = static_cast<int>(detail::envLong("SOUFFLE_HCK", 1));
     return v;
 }
 
@@ -73,9 +81,9 @@ inline std::size_t block() {
     return v;
 }
 
-/** SOUFFLE_HCK_RF=1: in mode 1, consult the recent-push filter before the head check (default 0). */
+/** SOUFFLE_HCK_RF: in mode 1, consult the recent-push filter before the head check (default 1). */
 inline bool recentFirst() {
-    static const bool v = detail::envLong("SOUFFLE_HCK_RF", 0) != 0;
+    static const bool v = detail::envLong("SOUFFLE_HCK_RF", 1) != 0;
     return v;
 }
 
