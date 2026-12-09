@@ -526,6 +526,13 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
         def << "ind_" << i << ".checkCount(name, " << i << ");\n";
     }
     def << "}\n";
+    // finger-search membership, for head checks of a relation that is read-only meanwhile
+    // (souffle/datastructure/HeadCheck.h)
+    if (supportsBulkInsert()) {
+        decl << "bool containsFinger(const t_tuple& t, context& h, std::uint64_t* steps = nullptr) const {\n";
+        decl << "return ind_" << masterIndex << ".containsFinger(t, h.hints_" << masterIndex << "_lower, steps);\n";
+        decl << "}\n";
+    }
 
     // size method
     decl << "std::size_t size() const;\n";

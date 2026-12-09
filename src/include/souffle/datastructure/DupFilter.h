@@ -232,6 +232,29 @@ public:
         return false;
     }
 
+    /** True if t is in its slot (pushed since the last flush); does not record t. */
+    bool has(const Tuple& t) const {
+        if (!slots) {
+            return false;
+        }
+        const Slot& s = slots[hashTuple(t) & mask];
+        return s.ep == epoch && s.t == t;
+    }
+
+    /** Record t (its slot forgets the tuple it held). */
+    void put(const Tuple& t, unsigned bits) {
+        if (!slots) {
+            mask = (std::size_t(1) << bits) - 1;
+            slots.reset(new Slot[mask + 1]);
+            for (std::size_t i = 0; i <= mask; i++) {
+                slots[i].ep = 0;
+            }
+        }
+        Slot& s = slots[hashTuple(t) & mask];
+        s.t = t;
+        s.ep = epoch;
+    }
+
     /** Forget all tuples (called when the lane is flushed). */
     void reset() {
         epoch++;

@@ -1691,6 +1691,58 @@ public:
     }
 
     /**
+     * Membership test with a finger search, for a tree that no thread modifies during the call
+     * (e.g. the full relation while a fixpoint round evaluates its rules). Like contains(k, hints),
+     * but when the node of the previous lookup does not cover k, the search climbs from that node
+     * to the nearest ancestor whose key range covers k and descends from there instead of starting
+     * at the root. Cheap when successive keys are close in index order. Every tree key strictly
+     * inside the key range of a node lies in that node's subtree, so descending from a covering
+     * ancestor finds k if it is present.
+     */
+    bool containsFinger(const Key& k, operation_hints& hints, std::uint64_t* steps = nullptr) const {
+        if (empty()) {
+            return false;
+        }
+        node* cur = nullptr;
+        hints.last_find_end.any([&](node* n) {
+            cur = n;
+            return true;
+        });
+        // steps (optional statistics): [0] lookups, [1] levels climbed, [2] nodes searched,
+        // [3] lookups that started at the root
+        std::uint64_t climbed = 0;
+        while (cur != nullptr && !covers(cur, k)) {
+            cur = cur->parent;
+            climbed++;
+        }
+        if (cur == nullptr) {
+            cur = root;
+        }
+        if (steps != nullptr) {
+            steps[0]++;
+            steps[1] += climbed;
+            steps[3] += (cur == root) ? 1 : 0;
+        }
+        while (true) {
+            if (steps != nullptr) {
+                steps[2]++;
+            }
+            auto a = &(cur->keys[0]);
+            auto b = &(cur->keys[cur->numElements]);
+            auto pos = search(k, a, b, comp);
+            if (pos < b && equal(*pos, k)) {
+                hints.last_find_end.access(cur);
+                return true;
+            }
+            if (!cur->inner) {
+                hints.last_find_end.access(cur);
+                return false;
+            }
+            cur = cur->getChild(pos - a);
+        }
+    }
+
+    /**
      * Locates the given key within this tree and returns an iterator
      * referencing its position. If not found, an end-iterator will be returned.
      */

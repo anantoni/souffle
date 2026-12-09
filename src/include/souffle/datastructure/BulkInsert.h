@@ -34,6 +34,7 @@
 #pragma once
 
 #include "souffle/datastructure/DupFilter.h"
+#include "souffle/datastructure/HeadCheck.h"
 #include "souffle/utility/ParallelUtil.h"
 #include <algorithm>
 #include <cassert>
@@ -190,6 +191,11 @@ template <class Tuple>
 struct alignas(64) Lane {
     std::vector<Tuple> v;
     dup::RecentTable<Tuple> recent;  // insert buffers only (SOUFFLE_DUP_RECENT)
+    // deferred head checks (SOUFFLE_HCK=2): candidates not yet checked against pendRel
+    std::vector<Tuple> pend;
+    const void* pendRel = nullptr;
+    void (*pendDrain)(Lane&) = nullptr;
+    hck::LaneStats st;
 };
 
 template <class Tuple>
@@ -211,6 +217,145 @@ public:
         lane.v.push_back(t);
     }
 
+    /**
+     * Push t unless the relation rel (read-only until the next flush of this buffer) holds it:
+     * the head check of a rule (NOT rel(t)), done per SOUFFLE_HCK (souffle/datastructure/HeadCheck.h):
+     * 0 = rel.contains() now, 1 = finger search now, 2 = deferred: candidates are collected per
+     * thread and checked in blocks, sorted in rel's master index order, with finger searches;
+     * 3 = adaptive per site between 1 and a deferral to the flush. post() evaluates the rule's
+     * conditions after the head check; it is called only for candidates that are not in rel
+     * (modes 0, 1) or before a candidate is deferred (modes 2, 3).
+     */
+    template <class Rel, class Ctx, class Post>
+    void pushHead(const Tuple& t, const Rel& rel, Ctx& ctx, hck::Site& site, Post&& post) {
+        const auto i = static_cast<std::size_t>(threadIndex());
+        assert(i < lanes.size() && "more threads than insert buffer lanes");
+        auto& lane = lanes[i];
+        std::uint64_t* steps = hck::statsOn() ? lane.st.steps : nullptr;
+        switch (hck::mode()) {
+            case 0:
+                if (!rel.contains(t, ctx) && post()) {
+                    push(t);
+                }
+                return;
+            case 1:
+                if (hck::recentFirst() && recentBits != 0) {
+                    // the recent table holds only tuples that are in rel or already buffered
+                    if (lane.recent.has(t)) {
+                        return;
+                    }
+                    if (rel.containsFinger(t, ctx, steps)) {
+                        lane.recent.put(t, recentBits);
+                        return;
+                    }
+                    if (post()) {
+                        lane.recent.put(t, recentBits);
+                        lane.v.push_back(t);
+                    }
+                    return;
+                }
+                if (!rel.containsFinger(t, ctx, steps) && post()) {
+                    push(t);
+                }
+                return;
+            case 2:
+                if (!post() || (recentBits != 0 && lane.recent.seen(t, recentBits))) {
+                    return;
+                }
+                deferTo(lane, t, rel, hck::block());
+                return;
+            default: break;
+        }
+        // mode 3 (adaptive, see hck::SiteLane)
+        hck::SiteLane* sl = site.lane(i);
+        if (sl == nullptr || !sl->defer || (++sl->tick & 15) == 0) {
+            // checked now: always while checking, every 16th candidate while deferring (sample)
+            const bool in = rel.containsFinger(t, ctx, steps);
+            if (sl != nullptr) {
+                sl->record(in);
+            }
+            if (!in && post()) {
+                push(t);
+            }
+            return;
+        }
+        if (!post() || (recentBits != 0 && lane.recent.seen(t, recentBits))) {
+            return;
+        }
+        deferTo(lane, t, rel, hck::deferCap());
+    }
+
+    /** Queue t for a deferred check against rel; check the queue once it holds cap candidates. */
+    template <class Rel>
+    static void deferTo(Lane<Tuple>& lane, const Tuple& t, const Rel& rel, std::size_t cap) {
+        if (lane.pendRel != static_cast<const void*>(&rel)) {
+            if (!lane.pend.empty()) {
+                lane.pendDrain(lane);
+            }
+            lane.pendRel = &rel;
+            lane.pendDrain = &drainPending<Rel>;
+        }
+        lane.pend.push_back(t);
+        if (lane.pend.size() >= cap) {
+            drainPending<Rel>(lane);
+        }
+    }
+
+    /**
+     * Check the deferred candidates of every lane (before a flush). In a parallel region
+     * (tasked = true, called from a task) as a task loop, else in its own parallel region.
+     */
+    void drainAll(bool tasked) {
+        std::size_t n = 0;
+        for (const auto& l : lanes) {
+            n += l.pend.size();
+        }
+        if (n == 0) {
+            return;
+        }
+        const std::size_t L = lanes.size();
+        if (n < 4096 || L < 2) {
+            for (auto& l : lanes) {
+                if (!l.pend.empty()) {
+                    l.pendDrain(l);
+                }
+            }
+            return;
+        }
+#ifdef _OPENMP
+        if (tasked) {
+#pragma omp taskloop default(shared) grainsize(1)
+            for (std::size_t l = 0; l < L; l++) {
+                if (!lanes[l].pend.empty()) {
+                    lanes[l].pendDrain(lanes[l]);
+                }
+            }
+        } else {
+#pragma omp parallel for schedule(dynamic, 1) num_threads(static_cast<int>(L))
+            for (std::size_t l = 0; l < L; l++) {
+                if (!lanes[l].pend.empty()) {
+                    lanes[l].pendDrain(lanes[l]);
+                }
+            }
+        }
+#else
+        (void)tasked;
+        for (auto& l : lanes) {
+            if (!l.pend.empty()) {
+                l.pendDrain(l);
+            }
+        }
+#endif
+    }
+
+    ~InsertBuffer() {
+        if (hck::statsOn()) {
+            for (const auto& l : lanes) {
+                hck::addStats(l.st);
+            }
+        }
+    }
+
     /** The lanes, for a flush: the recent-push tables forget their tuples. */
     Lanes<Tuple>& getLanes() {
         if (recentBits != 0) {
@@ -222,6 +367,47 @@ public:
     }
 
 private:
+    /** Sort the lane's candidates in rel's master order, drop repeats, keep those not in rel. */
+    template <class Rel>
+    static void drainPending(Lane<Tuple>& lane) {
+        auto& p = lane.pend;
+        auto& rel = const_cast<Rel&>(*static_cast<const Rel*>(lane.pendRel));
+        const bool st = hck::statsOn();
+        const std::uint64_t t0 = st ? dup::detail::nowNs() : 0;
+        std::uint64_t t1 = 0;
+        const std::size_t in = p.size();
+        std::size_t uniq = 0;
+        std::size_t out = 0;
+        rel.bulkWithIndex(Rel::BulkMasterIndex, [&](auto& ind, const auto& cmp) {
+            using Ind = std::remove_reference_t<decltype(ind)>;
+            std::sort(p.begin(), p.end(), [&](const Tuple& a, const Tuple& b) { return cmp.less(a, b); });
+            p.erase(std::unique(p.begin(), p.end(), [&](const Tuple& a, const Tuple& b) { return cmp.equal(a, b); }),
+                    p.end());
+            uniq = p.size();
+            if (st) {
+                t1 = dup::detail::nowNs();
+            }
+            typename Ind::operation_hints hints;
+            const std::size_t before = lane.v.size();
+            for (const Tuple& x : p) {
+                if (!ind.containsFinger(x, hints, st ? lane.st.steps : nullptr)) {
+                    lane.v.push_back(x);
+                }
+            }
+            out = lane.v.size() - before;
+        });
+        p.clear();
+        if (st) {
+            const std::uint64_t t2 = dup::detail::nowNs();
+            lane.st.drains++;
+            lane.st.in += in;
+            lane.st.uniq += uniq;
+            lane.st.out += out;
+            lane.st.sortNs += t1 - t0;
+            lane.st.checkNs += t2 - t1;
+        }
+    }
+
     Lanes<Tuple> lanes;
     const unsigned recentBits;
 };
@@ -561,6 +747,7 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
 template <class Rel, class Tuple>
 void flush(Rel& rel, InsertBuffer<Tuple>& buf) {
     Times::Scope timeScope(Times::Flush);
+    buf.drainAll(false);
     auto& lanes = buf.getLanes();
     std::size_t n = 0;
     for (const auto& l : lanes) {
@@ -764,6 +951,7 @@ public:
                 bulk::flush(rel, buf);
                 return;
             }
+            buf.drainAll(true);
             auto& lanes = buf.getLanes();
             std::size_t n = 0;
             for (const auto& l : lanes) {

@@ -295,6 +295,11 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
         std::map<const Insert*, std::string> bufferedInserts;
         std::map<const Exit*, std::vector<std::pair<std::string, std::string>>> flushBeforeExit;
 
+        // Head checks (souffle/datastructure/HeadCheck.h): a Filter whose operation is a buffered
+        // Insert and whose condition has a conjunct NOT R(t), t the inserted tuple, R not written
+        // before the loop exit. Maps the filter to that conjunct.
+        std::map<const Filter*, const ExistenceCheck*> headChecks;
+
         /** Feature switch: on unless --no-<name>; off with profiling and provenance. */
         bool bulkFeatureOn(const std::string& name) const {
             const auto& cfg = glb.config();
@@ -400,11 +405,81 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     }
                 });
             }
+            planHeadChecks(body, exitPos);
             auto& flushes = flushBeforeExit[as<Exit>(body[exitPos])];
             for (const auto& [name, buf, arity] : chosen) {
                 flushes.emplace_back(synthesiser.getRelationName(synthesiser.lookup(name)), buf);
             }
             return chosen;
+        }
+
+        static void flattenConjunction(const Condition& c, std::vector<const Condition*>& out) {
+            if (const auto* conj = as<Conjunction>(c)) {
+                flattenConjunction(conj->getLHS(), out);
+                flattenConjunction(conj->getRHS(), out);
+            } else {
+                out.push_back(&c);
+            }
+        }
+
+        /**
+         * Find the head checks of the statements before the loop exit (body[0..exitPos)): filters
+         * around a buffered insert of t with a conjunct NOT R(t), where no statement before the exit
+         * writes R, so R stays unchanged until the buffer is flushed.
+         */
+        void planHeadChecks(const std::vector<const Statement*>& body, std::size_t exitPos) {
+            if (!bulkFeatureOn("head-check")) {
+                return;
+            }
+            std::set<std::string> written;
+            for (std::size_t i = 0; i < exitPos; i++) {
+                visit(*body[i], [&](const Node& n) {
+                    if (const auto* ins = as<Insert>(n)) {
+                        written.insert(ins->getRelation());
+                    } else if (const auto* er = as<Erase>(n)) {
+                        written.insert(er->getRelation());
+                    } else if (const auto* rs = as<RelationStatement>(n)) {
+                        written.insert(rs->getRelation());
+                    } else if (const auto* bs = as<BinRelationStatement>(n)) {
+                        written.insert(bs->getFirstRelation());
+                        written.insert(bs->getSecondRelation());
+                    }
+                });
+            }
+            for (std::size_t i = 0; i < exitPos; i++) {
+                visit(*body[i], [&](const Filter& filter) {
+                    const auto* ins = as<Insert>(&filter.getOperation());
+                    if (ins == nullptr || bufferedInserts.count(ins) == 0) {
+                        return;
+                    }
+                    const auto values = ins->getValues();
+                    std::vector<const Condition*> conds;
+                    flattenConjunction(filter.getCondition(), conds);
+                    for (const auto* c : conds) {
+                        const auto* neg = as<Negation>(c);
+                        if (neg == nullptr) {
+                            continue;
+                        }
+                        const auto* ex = as<ExistenceCheck>(&neg->getOperand());
+                        if (ex == nullptr || typeid(*ex) != typeid(ExistenceCheck) || contains(written, ex->getRelation())) {
+                            continue;
+                        }
+                        const auto exValues = ex->getValues();
+                        if (exValues.size() != values.size() || !isa->isTotalSignature(ex)) {
+                            continue;
+                        }
+                        bool same = true;
+                        for (std::size_t k = 0; k < values.size() && same; k++) {
+                            same = !isUndefValue(values[k]) && *values[k] == *exValues[k];
+                        }
+                        if (!same || !bulkCapable(*synthesiser.lookup(ex->getRelation()))) {
+                            continue;
+                        }
+                        headChecks[&filter] = ex;
+                        break;
+                    }
+                });
+            }
         }
 
         /**
@@ -3126,6 +3201,49 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
 
         void visit_(type_identity<Filter>, const Filter& filter, std::ostream& out) override {
             PRINT_BEGIN_COMMENT(out);
+            if (auto hc = headChecks.find(&filter); hc != headChecks.end()) {
+                // head check NOT R(t) done by the insert buffer (souffle/datastructure/HeadCheck.h)
+                const auto* ins = as<Insert>(&filter.getOperation());
+                const auto* rel = synthesiser.lookup(hc->second->getRelation());
+                const auto* target = synthesiser.lookup(ins->getRelation());
+                std::vector<const Condition*> conds;
+                flattenConjunction(filter.getCondition(), conds);
+                // conjuncts before the head check guard the push; the ones after it go to the
+                // buffer as a predicate, evaluated after an immediate check (original order) or
+                // before a deferred one
+                std::size_t at = 0;
+                while (at < conds.size()) {
+                    const auto* neg = as<Negation>(conds[at]);
+                    if (neg != nullptr && &neg->getOperand() == hc->second) {
+                        break;
+                    }
+                    at++;
+                }
+                auto emitConds = [&](std::size_t from, std::size_t to) {
+                    if (from == to) {
+                        out << "true";
+                        return;
+                    }
+                    for (std::size_t k = from; k < to; k++) {
+                        out << (k == from ? "(" : " && (");
+                        dispatch(*conds[k], out);
+                        out << ")";
+                    }
+                };
+                out << "if( ";
+                emitConds(0, at);
+                out << ") {\n";
+                out << "Tuple<RamDomain," << target->getArity() << "> tuple{{" << join(ins->getValues(), ",", rec)
+                    << "}};\n";
+                out << "static souffle::hck::Site hckSite;\n";
+                out << bufferedInserts.at(ins) << ".pushHead(tuple, *" << synthesiser.getRelationName(rel)
+                    << ", READ_OP_CONTEXT(" << synthesiser.getOpContextName(*rel) << "), hckSite, [&]() -> bool { return ";
+                emitConds(at + 1, conds.size());
+                out << "; });\n";
+                out << "}\n";
+                PRINT_END_COMMENT(out);
+                return;
+            }
             out << "if( ";
             dispatch(filter.getCondition(), out);
             out << ") {\n";
