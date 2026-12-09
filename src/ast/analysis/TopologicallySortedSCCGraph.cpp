@@ -23,6 +23,9 @@
 #include "ast/analysis/SCCGraph.h"
 #include "souffle/utility/StreamUtil.h"
 #include <algorithm>
+#include <cstdlib>
+#include <utility>
+#include <vector>
 #include <set>
 #include <string>
 
@@ -136,6 +139,84 @@ void TopologicallySortedSCCGraphAnalysis::run(const TranslationUnit& translation
             return sccLeastQN[lhs].lexicalLess(sccLeastQN[rhs]);
         }
     });
+
+    // The order above runs every SCC as early as possible: all inputs are loaded first, and every
+    // relation is computed as soon as its predecessors exist. Relations then stay alive from their
+    // early creation to their (possibly much later) last use, which raises peak memory. The default
+    // order is demand-driven instead: the sinks (SCCs without successors) are taken in the order
+    // above, and each one is preceded by those of its transitive predecessors that are not placed
+    // yet (depth first, predecessors in the order above). An input is then loaded just before the
+    // first SCC that needs it, and a relation is computed close to its first use. The result is a
+    // deterministic topological order.
+    //
+    // SOUFFLE_SCC_ORDER (environment of the compiler) selects the order: `demand` (default),
+    // `asap` (the order above), `inputs-late` (the order above, but each SCC without predecessors
+    // is placed just before its first successor).
+    const char* mode = std::getenv("SOUFFLE_SCC_ORDER");
+    const std::string orderMode = mode == nullptr ? "demand" : mode;
+    if (orderMode == "asap") {
+        return;
+    }
+    const std::size_t numSCCs = sccOrder.size();
+    std::vector<std::size_t> rank(numSCCs);
+    for (std::size_t i = 0; i < numSCCs; ++i) {
+        rank[sccOrder[i]] = i;
+    }
+    auto byRank = [&](std::size_t a, std::size_t b) { return rank[a] < rank[b]; };
+    std::vector<bool> placed(numSCCs, false);
+    std::vector<std::size_t> result;
+    result.reserve(numSCCs);
+    // place scc after its unplaced transitive predecessors (iterative depth-first search)
+    auto pull = [&](std::size_t root) {
+        if (placed[root]) {
+            return;
+        }
+        std::vector<std::pair<std::size_t, std::vector<std::size_t>>> stack;
+        auto push = [&](std::size_t scc) {
+            const auto& preds = sccGraph->getPredecessorSCCs(scc);
+            std::vector<std::size_t> todo(preds.begin(), preds.end());
+            // visited from the back: highest rank last in, so the lowest rank is visited first
+            std::sort(todo.begin(), todo.end(), [&](std::size_t a, std::size_t b) { return byRank(b, a); });
+            stack.emplace_back(scc, std::move(todo));
+        };
+        push(root);
+        while (!stack.empty()) {
+            auto& todo = stack.back().second;
+            while (!todo.empty() && placed[todo.back()]) {
+                todo.pop_back();
+            }
+            if (!todo.empty()) {
+                const std::size_t next = todo.back();
+                todo.pop_back();
+                push(next);
+                continue;
+            }
+            const std::size_t scc = stack.back().first;
+            stack.pop_back();
+            if (!placed[scc]) {
+                placed[scc] = true;
+                result.push_back(scc);
+            }
+        }
+    };
+    const std::vector<std::size_t> asap = sccOrder;
+    if (orderMode == "inputs-late") {
+        for (const std::size_t scc : asap) {
+            if (!sccGraph->getPredecessorSCCs(scc).empty() || sccGraph->getSuccessorSCCs(scc).empty()) {
+                pull(scc);
+            }
+        }
+    } else {
+        for (const std::size_t scc : asap) {
+            if (sccGraph->getSuccessorSCCs(scc).empty()) {
+                pull(scc);
+            }
+        }
+    }
+    for (const std::size_t scc : asap) {
+        pull(scc);
+    }
+    sccOrder = std::move(result);
 }
 
 void TopologicallySortedSCCGraphAnalysis::print(std::ostream& os) const {
