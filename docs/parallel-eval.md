@@ -292,9 +292,103 @@ left are the flushes and merges (bulk groups, 6 to 8 per iteration), the
 skipping forms of payload-delta queries (4 to 7) and the set-layout merges (4
 to 6).
 
+### 10. End-of-iteration merges, clears and inserts into empty indexes (compiled programs)
+
+A profile of the combo3 build (16 threads) put 77 s of h2 2-type-sensitive+heap
+into merges, 48 s into flushes and 27 s into swaps and clears; eclipse
+1-call-site-sensitive: 26, 18 and 7 s. Only 10 to 12 of 16 cores were busy in
+merges and about 7 in clears.
+
+What changes:
+
+- **One group for the merges of an iteration.** The translator puts the merge,
+  swap and clear of each relation in a sequence of its own, so each merge run of
+  item 6 held one merge and the merges ran one after another. A sequence that
+  holds only merges (bulk or set-layout), swaps and clears is now spliced into
+  its parent, so all bulk merges of an iteration (and of a stratum's start and
+  end) form one `bulk::Group`. Set-layout merges (`mergeFrom`) stay in the run,
+  in place. Switch: `SOUFFLE_MERGE_GROUP=0`.
+- **Concurrent clears.** In such a run, a clear of a direct B-tree relation
+  that no later statement of the run touches moves to the end; these clears run
+  as concurrent tasks (`bulk::ClearGroup`). Inside a parallel region
+  `btree::clear` frees the subtrees of the top two levels by tasks. Clears of
+  other relations stay in place: with set-layout relations in the clear groups
+  (which give their memory back to the system), h22typeH spent 100 s more
+  system time and the clear groups took 12.2 s instead of 6.9 s on one thread.
+  Switch: `SOUFFLE_CLEAR_GROUP=0`.
+- **Parallel free of big trees.** The generated `purge()` of a direct B-tree
+  relation calls `btree::clearParallel()`: a tree of four or more levels that is
+  cleared outside a parallel region is freed by the tasks of a region of its
+  own (for example the end-of-stratum frees of big intermediate relations).
+  Switch: `SOUFFLE_PAR_CLEAR=0`.
+- **Bulk load into an empty index.** A flush into a new relation, or a merge
+  into an empty relation, inserts into an empty master index. Then each key
+  range is sorted and freed of repeats, and the B-tree is built bottom up from
+  the ranges (`btree::bulkLoad`): leaves filled by tasks, inner levels on one
+  thread. No locks and no node splits. Switch: `SOUFFLE_BULK_LOAD=0`.
+- **Radix sort.** Generated comparators of up to four integer columns get
+  `sort_key(t)`, an unsigned key in the comparator's order (signed columns have
+  their sign bit flipped). The range sorts of flushes and merges use an LSD radix
+  sort on it (8-bit digits; a digit that is equal in all keys is skipped).
+  Switch: `SOUFFLE_BULK_RADIX=0`.
+- **Two key ranges per thread** in every partitioned insert, so a thread that
+  finishes its range early takes another one. Switch: `SOUFFLE_BULK_SPLIT=k`.
+- `SOUFFLE_BULK_TIMES=1` prints the wall time of flushes, merges and clear
+  groups at exit (outermost calls only).
+
+Not done: a lock-free merge into the full relation. The full relation is not
+empty, so neighbouring ranges share leaves and inner nodes at their edges; and
+the lock cost the profile showed is mostly the first touch of a leaf that is not
+in cache, which a lock-free insert would pay too. Node pools kept across
+iterations were not needed after the concurrent clears and the bulk load.
+
+Effect of each part on eclipse 1-call-site-sensitive (16 threads, one run each,
+phase times from `SOUFFLE_BULK_TIMES`; the clear column counts clear groups
+only):
+
+| configuration | compute s | flush s | merge s | clear s |
+|---|---|---|---|---|
+| all switches of item 10 off | 157.2 | 17.9 | 26.0 | 7.0 |
+| merge groups, clear groups, bulk load (no radix sort, 1 range per thread) | 140.4 | 15.0 | 22.1 | 1.9 |
+| the same without bulk load | 147.9 | 18.4 | 22.7 | 1.6 |
+| the same without merge groups | 146.5 | 15.4 | 26.7 | 1.5 |
+| plus radix sort | 133.1, 136.8 | 10.1, 11.0 | 20.1, 21.3 | 1.8, 1.9 |
+| plus 2 ranges per thread (the defaults) | 131.9 | 9.5 | 18.5 | 1.8 |
+| plus 4 ranges per thread | 153.5 (other load on the machine) | 10.4 | 18.2 | 1.9 |
+
+Clear groups on and off (`SOUFFLE_CLEAR_GROUP=0`) after the restriction to
+B-tree relations, compute seconds: eclipse 1cs 130.7 and 129.8 on, 133.2 and
+132.9 off; h22typeH (set-layout plans) 429.5 and 430.9 on, 439.1 and 439.7 off;
+h2 2typeH (one run each) 447.0 on, 460.8 off (clear groups 6.3 against 14.6 s).
+
+Against combo3 (cores 64-79, `numactl -m 1`, 16 threads, the builds
+alternating; median of 3 runs, of 2 for the two h2 2-type-sensitive+heap cases;
+every run of this branch hash-equal to the reference outputs; "compute" is wall
+time minus the final wait for the output files, which varied with other disk
+traffic on the machine):
+
+| case | combo3 compute | item 10 compute | combo3 wall | item 10 wall | user CPU | peak RSS GB |
+|---|---|---|---|---|---|---|
+| h2 2-type-sensitive+heap | 524.1 | 452.1 (-13.7%) | 592.6 | 542.9 (-8.4%) | 7031 -> 6476 | 296.5 -> 296.1 |
+| h2 1-call-site-sensitive | 87.9 | 75.3 (-14.3%) | 94.2 | 85.1 (-9.7%) | 1152 -> 1070 | 46.8 -> 46.6 |
+| eclipse 1-call-site-sensitive | 156.2 | 131.3 (-15.9%) | 181.4 | 162.4 (-10.5%) | 2098 -> 1903 | 86.0 -> 85.7 |
+| spring 2-object-sensitive+heap | 65.0 | 58.0 (-10.7%) | 70.4 | 65.1 (-7.5%) | 844 -> 791 | 27.9 -> 27.0 |
+| h2 2-type-sensitive+heap, set-layout plans | 486.9 | 430.2 (-11.6%) | 552.8 | 518.8 (-6.2%) | 6367 -> 5901 | 138.8 -> 140.1 |
+
+The four plain-plan rows were measured before the last change (set-layout
+merges in the run, clear groups for B-tree relations only), which does not
+change their generated code except for clears of non-B-tree relations; eclipse
+with the final build: 130.7 and 129.8 s compute. The set-layout row is the final
+build.
+
+Phase times with the defaults (merge / flush / clear groups, s): h2 2typeH
+52.7 / 28.1 / 6.2 (profile of combo3: 77.4 / 47.8 / 26.6 swap and clear);
+eclipse 18.4 / 9.4 / 1.7 (26.0 / 17.9 / 6.8); h22typeH 25.2 / 28.2 / 5.2
+(bulk merges only; flush 48.0 in the profile).
+
 ### Interpreter coverage
 
-The interpreter gets items 3 and 4, not items 5 to 9. It does not get the partitioned merge or the
+The interpreter gets items 3 and 4, not items 5 to 10. It does not get the partitioned merge or the
 insert buffers, because it uses its own relation classes.
 
 ## Switches
@@ -315,6 +409,14 @@ insert buffers, because it uses its own relation classes.
 | `SOUFFLE_CONCURRENT_RULES=0` (run time) | the same, at run time |
 | `--no-batch-skip-groups` (souffle, when compiling) | batch-skip queries keep their own parallel region, as before item 9 |
 | `SOUFFLE_SCHED_REPORT=1` (souffle, when compiling) | print what was grouped and why the other statements kept their barrier |
+| `SOUFFLE_MERGE_GROUP=0` (run time) | the merges of a merge run go one after another (item 10) |
+| `SOUFFLE_CLEAR_GROUP=0` (run time) | the clears of a merge run go one after another, each on one thread |
+| `SOUFFLE_PAR_CLEAR=0` (run time) | a big B-tree cleared outside a parallel region is freed on one thread |
+| `SOUFFLE_BULK_LOAD=0` (run time) | inserts into an empty master index go tuple by tuple, as before item 10 |
+| `SOUFFLE_BULK_LOAD_FILL=p` (run time) | a bulk load done by a merge fills nodes to p percent (default 100) |
+| `SOUFFLE_BULK_RADIX=0` (run time) | range sorts use `std::sort` instead of the radix sort |
+| `SOUFFLE_BULK_SPLIT=k` (run time) | key ranges per thread in a partitioned insert (default 2, before item 10: 1) |
+| `SOUFFLE_BULK_TIMES=1` (run time) | print the wall time of flushes, merges and clear groups at exit |
 | `GOMP_SPINCOUNT=10000` (run time, GCC OpenMP) | optional, not a default: threads spin briefly before sleeping, which speeds up the many short parallel regions at the cost of CPU time |
 
 ## Measurements
@@ -461,6 +563,12 @@ operations, the flushes and the merges; how they split was not measured.
 - The unit test `test_bulk_insert` checks flushes and merges against `std::set`.
   It uses a relation with a full master index, a second full index and a partial
   multiset index, at sizes from 0 to 200,000, with duplicates and overlap.
+- Item 10: `test_bulk_insert` also checks `btree::bulkLoad` (sizes 1 to 199 and up
+  to 300,000; full and 60% fill; inside and outside a parallel region; with
+  `btree::check()` and with concurrent inserts afterwards), flushes and merges into
+  empty relations (plain and grouped), concurrent clears in a `ClearGroup`,
+  `clearParallel`, and the radix sort against `std::sort` (signed values, full and
+  partial orders).
 - The unit test `test_split_loop` checks that a `SplittingLoop` passes every
   tuple exactly once, for chunk counts, block sizes and thread counts, and that
   a loop with its cost in one chunk gets split.
