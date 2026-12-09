@@ -1976,6 +1976,8 @@ public:
         level[0]->position = 0;
         leftmost = first;
         root = level[0];
+        // the n keys are distinct (precondition): the built tree holds exactly n elements
+        count.store(n, std::memory_order_relaxed);
     }
 
     /**
@@ -1989,6 +1991,7 @@ public:
             auto* r = static_cast<inner_node*>(root);
             root = nullptr;
             leftmost = nullptr;
+            count.store(0, std::memory_order_relaxed);
 #pragma omp parallel
 #pragma omp single
             freeInner(r, 0);
