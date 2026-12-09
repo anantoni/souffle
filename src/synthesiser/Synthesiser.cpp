@@ -1302,6 +1302,15 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
         /** Appends stmt to out, or its statements if it is a sequence of rule tasks only. */
         void spliceRuleSequences(Statement* stmt, std::vector<Statement*>& out) {
             const auto* seq = as<Sequence>(stmt);
+            if (seq != nullptr && bulkFeatureOn("bulk-groups") && onlyMergeRun(*seq)) {
+                // the merge, swap and clear of one relation (end of a loop iteration, end of a
+                // stratum) sit in a sequence of their own; spliced in, the merges of all
+                // relations can form one bulk group
+                for (auto* cur : seq->getStatements()) {
+                    spliceRuleSequences(cur, out);
+                }
+                return;
+            }
             if (seq == nullptr || !bulkFeatureOn("concurrent-rules") || !onlyRuleTasks(*seq)) {
                 out.push_back(stmt);
                 return;
@@ -1309,6 +1318,23 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             for (auto* cur : seq->getStatements()) {
                 spliceRuleSequences(cur, out);
             }
+        }
+
+        /** True if seq (and every nested sequence) holds only merges, swaps and clears. */
+        bool onlyMergeRun(const Sequence& seq) const {
+            if (seq.getStatements().empty()) {
+                return false;
+            }
+            for (const auto* cur : seq.getStatements()) {
+                if (const auto* inner = as<Sequence>(cur)) {
+                    if (!onlyMergeRun(*inner)) {
+                        return false;
+                    }
+                } else if (!mergeSwapOrClear(*cur)) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         bool onlyRuleTasks(const Sequence& seq) {
@@ -1757,20 +1783,58 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 }
             }
             if (group.size() < 2) {
+                kept.clear();
                 for (std::size_t k = i; k < j; k++) {
-                    dispatch(*stmts[k], out);
+                    kept.emplace_back(&*stmts[k], *runAccess(*stmts[k]));
                 }
+                emitKept(kept, out);
                 return;
             }
             synthesiser.currentClass->addInclude("\"souffle/datastructure/BulkInsert.h\"");
-            out << "{\nsouffle::bulk::Group bulkGroup;\n";
+            out << "{\nsouffle::bulk::Group bulkGroup(souffle::bulk::Group::Merges);\n";
             for (const auto& g : group) {
                 out << "bulkGroup.merge(*" << g.merge->first << ", *" << g.merge->second << ");\n";
             }
             out << "bulkGroup.run();\n}\n";
-            for (const auto& kp : kept) {
-                dispatch(*kp.first, out);
+            emitKept(kept, out);
+        }
+
+        /**
+         * The statements of a merge run that stay out of the bulk group, in order. A clear that
+         * conflicts with no later statement moves to the end, where all such clears run as
+         * concurrent tasks (souffle::bulk::ClearGroup): freeing the nodes of several relations
+         * at the same time.
+         */
+        void emitKept(const std::vector<std::pair<const Statement*, RunAccess>>& kept, std::ostream& out) {
+            std::vector<const Statement*> late;
+            for (std::size_t a = 0; a < kept.size(); a++) {
+                bool movable = isA<Clear>(kept[a].first);
+                for (std::size_t b = a + 1; b < kept.size() && movable; b++) {
+                    movable = !conflict(kept[a].second, kept[b].second);
+                }
+                if (movable) {
+                    late.push_back(kept[a].first);
+                } else {
+                    dispatch(*kept[a].first, out);
+                }
             }
+            if (late.size() < 2) {
+                for (const auto* st : late) {
+                    dispatch(*st, out);
+                }
+                return;
+            }
+            synthesiser.currentClass->addInclude("\"souffle/datastructure/BulkInsert.h\"");
+            out << "{\nsouffle::bulk::ClearGroup clearGroup;\n";
+            for (const auto* st : late) {
+                std::stringstream body;
+                dispatch(*st, body);
+                if (body.str().find_first_not_of(" \n") == std::string::npos) {
+                    continue;
+                }
+                out << "clearGroup.add([&]() {\n" << body.str() << "});\n";
+            }
+            out << "clearGroup.run();\n}\n";
         }
 
         void visit_(type_identity<Parallel>, const Parallel& parallel, std::ostream& out) override {

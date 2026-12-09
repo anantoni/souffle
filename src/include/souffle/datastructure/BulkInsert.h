@@ -37,6 +37,9 @@
 #include "souffle/utility/ParallelUtil.h"
 #include <algorithm>
 #include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
 #include <cstddef>
 #include <cstdlib>
 #include <functional>
@@ -60,6 +63,29 @@ inline std::size_t minParallelTuples() {
     return v;
 }
 
+/**
+ * A partitioned insert into an empty master index builds the B-tree bottom-up from the sorted
+ * ranges (btree::bulkLoad) instead of inserting tuple by tuple: no locks, no node splits
+ * (env SOUFFLE_BULK_LOAD=0: off).
+ */
+inline bool bulkLoadOn() {
+    static const bool v = [] {
+        const char* e = std::getenv("SOUFFLE_BULK_LOAD");
+        return e == nullptr || std::string(e) != "0";
+    }();
+    return v;
+}
+
+/** Key ranges per thread in a partitioned insert (env SOUFFLE_BULK_SPLIT, default 1). */
+inline std::size_t rangesPerThread() {
+    static const std::size_t v = [] {
+        const char* e = std::getenv("SOUFFLE_BULK_SPLIT");
+        const std::size_t k = e ? static_cast<std::size_t>(std::strtoull(e, nullptr, 10)) : 1;
+        return std::max<std::size_t>(1, std::min<std::size_t>(k, 16));
+    }();
+    return v;
+}
+
 inline int threadIndex() {
 #ifdef _OPENMP
     return omp_get_thread_num();
@@ -75,6 +101,72 @@ inline int maxThreads() {
     return 1;
 #endif
 }
+
+/**
+ * Phase timers (env SOUFFLE_BULK_TIMES=1): wall time of the flushes, merges and clear groups,
+ * outermost calls only, printed to stderr at exit.
+ */
+class Times {
+public:
+    enum Kind { Flush = 0, Merge = 1, Clear = 2 };
+
+    static bool on() {
+        static const bool v = [] {
+            const char* e = std::getenv("SOUFFLE_BULK_TIMES");
+            return e != nullptr && std::string(e) != "0";
+        }();
+        return v;
+    }
+
+    class Scope {
+    public:
+        explicit Scope(Kind k) : kind(k), active(on() && depth() == 0) {
+            if (active) {
+                depth()++;
+                t0 = std::chrono::steady_clock::now();
+            }
+        }
+        ~Scope() {
+            if (active) {
+                const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                                        .count();
+                Times::get().ns[kind] += static_cast<std::uint64_t>(ns);
+                Times::get().calls[kind]++;
+                depth()--;
+            }
+        }
+        Scope(const Scope&) = delete;
+        Scope& operator=(const Scope&) = delete;
+
+    private:
+        Kind kind;
+        bool active;
+        std::chrono::steady_clock::time_point t0;
+    };
+
+    ~Times() {
+        if (on()) {
+            std::fprintf(stderr, "bulk-times: flush=%.3f merge=%.3f clear=%.3f s (calls %llu %llu %llu)\n",
+                    static_cast<double>(ns[0]) * 1e-9, static_cast<double>(ns[1]) * 1e-9,
+                    static_cast<double>(ns[2]) * 1e-9, static_cast<unsigned long long>(calls[0]),
+                    static_cast<unsigned long long>(calls[1]), static_cast<unsigned long long>(calls[2]));
+        }
+    }
+
+    static Times& get() {
+        static Times t;
+        return t;
+    }
+
+private:
+    static int& depth() {
+        static int d = 0;  // scopes are opened by the main thread only (outside parallel regions)
+        return d;
+    }
+    std::uint64_t ns[3] = {0, 0, 0};
+    std::uint64_t calls[3] = {0, 0, 0};
+};
 
 /** One thread's tuples, on its own cache lines. */
 template <class Tuple>
@@ -172,6 +264,51 @@ void sortRun(std::vector<Tuple>& run, const Cmp& cmp) {
     std::sort(run.begin(), run.end(), [&](const Tuple& a, const Tuple& b) { return cmp.less(a, b); });
 }
 
+/** True if the master index can be bulk loaded: bulk loading is on, the index is empty and a set. */
+template <class Rel>
+bool canBulkLoad(Rel& rel) {
+    bool ok = false;
+    if (bulkLoadOn()) {
+        rel.bulkWithIndex(Rel::BulkMasterIndex, [&](auto& ind, const auto& /* cmp */) {
+            using Ind = std::remove_reference_t<decltype(ind)>;
+            if constexpr (Ind::bulk_loadable) {
+                ok = ind.empty();
+            }
+        });
+    }
+    return ok;
+}
+
+/** Sort range p in master order and drop repeats (the bulk load path). */
+template <class Rel, class Tuple>
+void sortUniqueRun(Rel& rel, std::vector<Tuple>& run) {
+    rel.bulkWithIndex(Rel::BulkMasterIndex, [&](auto& /* ind */, const auto& cmp) {
+        sortRun(run, cmp);
+        run.erase(std::unique(run.begin(), run.end(), [&](const Tuple& a, const Tuple& b) { return cmp.equal(a, b); }),
+                run.end());
+    });
+}
+
+/** Build the (empty) master index from the sorted, distinct, ordered ranges. */
+template <class Rel, class Tuple>
+void loadRuns(Rel& rel, const Lanes<Tuple>& runs) {
+    std::vector<std::size_t> start(runs.size() + 1, 0);
+    for (std::size_t p = 0; p < runs.size(); p++) {
+        start[p + 1] = start[p] + runs[p].v.size();
+    }
+    const std::size_t n = start.back();
+    rel.bulkWithIndex(Rel::BulkMasterIndex, [&](auto& ind, const auto& /* cmp */) {
+        using Ind = std::remove_reference_t<decltype(ind)>;
+        if constexpr (Ind::bulk_loadable) {
+            ind.bulkLoad(n, [&](std::size_t g) -> const Tuple& {
+                const std::size_t p =
+                        static_cast<std::size_t>(std::upper_bound(start.begin(), start.end(), g) - start.begin()) - 1;
+                return runs[p].v[g - start[p]];
+            });
+        }
+    });
+}
+
 /** SOUFFLE_DUP_LANE: sort one insert buffer lane in master order and drop repeats. */
 template <class Tuple, class Cmp>
 void dedupLane(std::vector<Tuple>& v, const Cmp& cmp) {
@@ -198,7 +335,7 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
     constexpr std::size_t K = Rel::BulkIndexCount;
     constexpr std::size_t M = Rel::BulkMasterIndex;
     const std::size_t T = lanes.size();
-    const std::size_t P = T;
+    const std::size_t P = T * rangesPerThread();
 
     std::vector<Tuple> masterSplit;
     // buckets[l][p]: tuples of lane l in key range p of the master index
@@ -208,6 +345,7 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
     // secondary indexes: splitters and buckets [k][p][q]
     std::vector<std::vector<Tuple>> split(K);
     std::vector<std::vector<std::vector<std::vector<Tuple>>>> sbuckets(K);
+    const bool load = canBulkLoad(rel);
 
 #pragma omp parallel num_threads(static_cast<int>(T))
     {
@@ -246,6 +384,16 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
             lanes[l].v.clear();
         }
         // master index: sort each range, insert, keep the tuples that were new
+        if (load) {
+            // empty master index: sort and deduplicate every range, then build the tree
+#pragma omp for schedule(dynamic, 1)
+            for (std::size_t p = 0; p < P; p++) {
+                gather(runs[p].v, buckets, p);
+                sortUniqueRun(rel, runs[p].v);
+            }
+#pragma omp single
+            loadRuns(rel, runs);
+        } else
 #pragma omp for schedule(dynamic, 1)
         for (std::size_t p = 0; p < P; p++) {
             auto& run = runs[p].v;
@@ -319,6 +467,7 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
  */
 template <class Rel, class Tuple>
 void flush(Rel& rel, InsertBuffer<Tuple>& buf) {
+    Times::Scope timeScope(Times::Flush);
     auto& lanes = buf.getLanes();
     std::size_t n = 0;
     for (const auto& l : lanes) {
@@ -347,6 +496,7 @@ void flush(Rel& rel, InsertBuffer<Tuple>& buf) {
  */
 template <class Dst, class Src>
 void merge(Dst& dst, const Src& src) {
+    Times::Scope timeScope(Times::Merge);
     using Tuple = typename Dst::t_tuple;
     const std::size_t minTuples = std::max<std::size_t>(minParallelTuples(), 2);
     const int T = maxThreads();
@@ -390,13 +540,14 @@ void partitionedInsertTasked(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
     constexpr std::size_t K = Rel::BulkIndexCount;
     constexpr std::size_t M = Rel::BulkMasterIndex;
     const std::size_t T = lanes.size();
-    const std::size_t P = T;
+    const std::size_t P = T * rangesPerThread();
 
     std::vector<Tuple> masterSplit;
     std::vector<std::vector<std::vector<Tuple>>> buckets(T, std::vector<std::vector<Tuple>>(P));
     Lanes<Tuple> runs(P);
     std::vector<std::vector<Tuple>> split(K);
     std::vector<std::vector<std::vector<std::vector<Tuple>>>> sbuckets(K);
+    const bool load = canBulkLoad(rel);
 
     if (part != nullptr) {
         // copy the chunks into the lane of the thread that runs the task
@@ -427,6 +578,14 @@ void partitionedInsertTasked(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
         });
         lanes[l].v.clear();
     }
+    if (load) {
+#pragma omp taskloop default(shared) grainsize(1)
+        for (std::size_t p = 0; p < P; p++) {
+            gather(runs[p].v, buckets, p);
+            sortUniqueRun(rel, runs[p].v);
+        }
+        loadRuns(rel, runs);
+    } else
 #pragma omp taskloop default(shared) grainsize(1)
     for (std::size_t p = 0; p < P; p++) {
         auto& run = runs[p].v;
@@ -499,8 +658,14 @@ void partitionedInsertTasked(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
  */
 class Group {
 public:
+    /** Group::Merges: a group of merges only, run one after another with SOUFFLE_MERGE_GROUP=0. */
+    enum MergesTag { Merges };
+    Group() = default;
+    explicit Group(MergesTag) : mergesOnly(true) {}
+
     template <class Rel, class Tuple>
     void flush(Rel& rel, InsertBuffer<Tuple>& buf) {
+        hasFlush = true;
         ops.push_back([&rel, &buf](bool tasked) {
             if (!tasked) {
                 bulk::flush(rel, buf);
@@ -567,8 +732,9 @@ public:
 
     /** Run all operations; must be called outside of a parallel region. */
     void run() {
+        Times::Scope timeScope(hasFlush ? Times::Flush : Times::Merge);
         const int T = maxThreads();
-        if (ops.size() < 2 || T < 2 || !enabled()) {
+        if (ops.size() < 2 || T < 2 || !enabled() || (mergesOnly && !mergesEnabled())) {
             for (auto& op : ops) {
                 op(false);
             }
@@ -594,8 +760,64 @@ public:
         return on;
     }
 
+    static bool mergesEnabled() {
+        static const bool on = [] {
+            const char* e = std::getenv("SOUFFLE_MERGE_GROUP");
+            return e == nullptr || std::string(e) != "0";
+        }();
+        return on;
+    }
+
 private:
     std::vector<std::function<void(bool)>> ops;
+    bool mergesOnly = false;
+    bool hasFlush = false;
+};
+
+/**
+ * Independent clears (relation purges) run as concurrent tasks: the nodes of several relations
+ * are freed at the same time. The synthesiser only groups clears of different relations that no
+ * later statement of their run touches. SOUFFLE_CLEAR_GROUP=0: one after another.
+ */
+class ClearGroup {
+public:
+    template <class F>
+    void add(F&& f) {
+        ops.emplace_back(std::forward<F>(f));
+    }
+
+    /** Run all clears; must be called outside of a parallel region. */
+    void run() {
+        Times::Scope timeScope(Times::Clear);
+        const int T = maxThreads();
+        if (ops.size() < 2 || T < 2 || !enabled()) {
+            for (auto& op : ops) {
+                op();
+            }
+            return;
+        }
+#ifdef _OPENMP
+#pragma omp parallel num_threads(std::min<int>(T, static_cast<int>(ops.size())))
+#pragma omp single
+        {
+            for (std::size_t i = 0; i < ops.size(); i++) {
+#pragma omp task default(shared) firstprivate(i)
+                ops[i]();
+            }
+        }
+#endif
+    }
+
+    static bool enabled() {
+        static const bool on = [] {
+            const char* e = std::getenv("SOUFFLE_CLEAR_GROUP");
+            return e == nullptr || std::string(e) != "0";
+        }();
+        return on;
+    }
+
+private:
+    std::vector<std::function<void()>> ops;
 };
 
 }  // namespace bulk

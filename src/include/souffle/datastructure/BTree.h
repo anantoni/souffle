@@ -64,6 +64,9 @@ public:
     using element_type = Key;
     using chunk = range<iterator>;
 
+    /** True if bulkLoad() may be used: a set whose order is the order of its keys' identity. */
+    static constexpr bool bulk_loadable = isSet && std::is_same<Comparator, WeakComparator>::value;
+
 protected:
     /* ------------- static utilities ----------------- */
 
@@ -1871,13 +1874,130 @@ public:
             if (root->isLeaf()) {
                 delete static_cast<leaf_node*>(root);
             } else {
-                delete static_cast<inner_node*>(root);
+                freeInner(static_cast<inner_node*>(root), 0);
             }
         }
         root = nullptr;
         leftmost = nullptr;
         count.store(0, std::memory_order_relaxed);
     }
+
+    /**
+     * Builds the tree from n distinct keys in ascending order; get(i) returns the i-th key.
+     * The tree must be empty, and nobody else may access it during the call. The leaves are
+     * filled by tasks (in parallel when called inside a parallel region); every leaf and
+     * inner node is filled up to its capacity, except that the keys are spread evenly over
+     * the nodes of each level.
+     */
+    template <typename Get>
+    void bulkLoad(std::size_t n, const Get& get) {
+        static_assert(bulk_loadable, "bulkLoad needs a set ordered by key identity");
+        assert(empty());
+        if (n == 0) {
+            return;
+        }
+        constexpr std::size_t C = node::maxKeys;
+        // leaf i holds inLeaves/nLeaves (+1 for the first rem leaves) keys; one separator key
+        // follows every leaf but the last and goes to the level above
+        const std::size_t nLeaves = (n + C + 1) / (C + 1);
+        const std::size_t inLeaves = n - (nLeaves - 1);
+        const std::size_t lbase = inLeaves / nLeaves;
+        const std::size_t lrem = inLeaves % nLeaves;
+        auto leafStart = [&](std::size_t i) { return i * lbase + std::min(i, lrem) + i; };
+        std::vector<node*> level(nLeaves);
+        std::vector<Key> seps(nLeaves - 1);
+        auto fillLeaf = [&](std::size_t i) {
+            auto* l = new leaf_node();
+            const std::size_t s = leafStart(i);
+            const std::size_t e = s + lbase + (i < lrem ? 1 : 0);
+            for (std::size_t g = s; g < e; ++g) {
+                l->keys[g - s] = get(g);
+            }
+            l->numElements = e - s;
+            level[i] = l;
+            if (i + 1 < nLeaves) {
+                seps[i] = get(e);
+            }
+        };
+#ifdef _OPENMP
+        if (nLeaves >= 64) {
+            const std::size_t grain = 256;
+            const std::size_t nb = (nLeaves + grain - 1) / grain;
+#pragma omp taskloop default(shared) grainsize(1)
+            for (std::size_t b = 0; b < nb; ++b) {
+                const std::size_t hi = std::min(nLeaves, (b + 1) * grain);
+                for (std::size_t i = b * grain; i < hi; ++i) {
+                    fillLeaf(i);
+                }
+            }
+        } else
+#endif
+        {
+            for (std::size_t i = 0; i < nLeaves; ++i) {
+                fillLeaf(i);
+            }
+        }
+        leaf_node* first = static_cast<leaf_node*>(level[0]);
+        // inner levels: m children and m-1 separators become N nodes and N-1 separators
+        while (level.size() > 1) {
+            const std::size_t m = level.size();
+            const std::size_t N = (m + C) / (C + 1);
+            const std::size_t base = m / N;
+            const std::size_t rem = m % N;
+            std::vector<node*> up(N);
+            std::vector<Key> upSeps(N - 1);
+            std::size_t idx = 0;
+            for (std::size_t j = 0; j < N; ++j) {
+                const std::size_t c = base + (j < rem ? 1 : 0);
+                auto* in = new inner_node();
+                for (std::size_t t = 0; t < c; ++t) {
+                    node* child = level[idx + t];
+                    in->children[t] = child;
+                    child->parent = in;
+                    child->position = static_cast<field_index_type>(t);
+                    if (t + 1 < c) {
+                        in->keys[t] = seps[idx + t];
+                    }
+                }
+                in->numElements = c - 1;
+                if (j + 1 < N) {
+                    upSeps[j] = seps[idx + c - 1];
+                }
+                idx += c;
+                up[j] = in;
+            }
+            level.swap(up);
+            seps.swap(upSeps);
+        }
+        level[0]->parent = nullptr;
+        level[0]->position = 0;
+        leftmost = first;
+        root = level[0];
+    }
+
+private:
+    /**
+     * Deletes an inner node and its subtree. Called inside a parallel region (a task of a
+     * souffle::bulk::ClearGroup), the subtrees of the top two levels are freed by tasks.
+     */
+    static void freeInner(inner_node* n, int depth) {
+#ifdef _OPENMP
+        if (depth < 2 && omp_in_parallel() && n->getChild(0)->isInner()) {
+            const unsigned k = n->numElements + 1;
+            for (unsigned i = 0; i < k; ++i) {
+                auto* c = static_cast<inner_node*>(n->children[i]);
+                n->children[i] = nullptr;
+#pragma omp task default(none) firstprivate(c, depth)
+                freeInner(c, depth + 1);
+            }
+#pragma omp taskwait
+        }
+#endif
+        (void)depth;
+        delete n;
+    }
+
+public:
 
     /**
      * Swaps the content of this tree with the given tree. This

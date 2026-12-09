@@ -255,6 +255,143 @@ TEST(BulkInsert, Group) {
     }
 }
 
+TEST(BulkInsert, BulkLoad) {
+#ifdef _OPENMP
+    omp_set_num_threads(8);
+#endif
+    using Set = btree_set<t_tuple, Rel::t_comparator_0>;
+    // sizes around the node capacity and its powers, then large random sets
+    std::vector<std::size_t> sizes;
+    for (std::size_t n = 1; n < 200; n++) {
+        sizes.push_back(n);
+    }
+    for (std::size_t n : {1000, 4097, 20000, 100000, 300000}) {
+        sizes.push_back(n);
+    }
+    for (std::size_t n : sizes) {
+        auto raw = randomTuples(n, static_cast<unsigned>(n * 13 + 1), 1000);
+        std::set<t_tuple> exp(raw.begin(), raw.end());
+        std::vector<t_tuple> keys(exp.begin(), exp.end());
+        Set set;
+        auto load = [&]() { set.bulkLoad(keys.size(), [&](std::size_t i) -> const t_tuple& { return keys[i]; }); };
+        if (n % 2 == 0) {
+            // inside a parallel region: the leaves are filled by tasks
+#pragma omp parallel
+#pragma omp single
+            load();
+        } else {
+            load();
+        }
+        EXPECT_TRUE(set.check());
+        EXPECT_EQ(contents(set), keys);
+        EXPECT_EQ(set.size(), keys.size());
+        for (const auto& k : keys) {
+            EXPECT_TRUE(set.contains(k));
+        }
+        // the loaded tree takes ordinary inserts (with splits) afterwards, also concurrent ones
+        auto more = randomTuples(n, static_cast<unsigned>(n * 7 + 5), 1200);
+#pragma omp parallel
+        {
+            Set::operation_hints h;
+#pragma omp for schedule(dynamic, 16)
+            for (std::size_t i = 0; i < more.size(); i++) {
+                set.insert(more[i], h);
+            }
+        }
+        exp.insert(more.begin(), more.end());
+        EXPECT_TRUE(set.check());
+        EXPECT_EQ(contents(set), std::vector<t_tuple>(exp.begin(), exp.end()));
+    }
+}
+
+TEST(BulkInsert, IntoEmpty) {
+#ifdef _OPENMP
+    omp_set_num_threads(8);
+#endif
+    // flushes and merges into empty relations take the bulk load path (plain and in a group)
+    for (bool grouped : {false, true}) {
+        for (std::size_t n : {1, 10, 1000, 5000, 200000}) {
+            auto tuples = randomTuples(n, static_cast<unsigned>(n + grouped), 300);
+            std::set<t_tuple> expected(tuples.begin(), tuples.end());
+            Rel flushed;
+            bulk::InsertBuffer<t_tuple> buf;
+#pragma omp parallel for schedule(dynamic, 64)
+            for (std::size_t i = 0; i < n; i++) {
+                buf.push(tuples[i]);
+            }
+            Rel src;
+            auto cs = src.createContext();
+            for (const auto& t : tuples) {
+                src.insert(t, cs);
+            }
+            Rel merged;
+            if (grouped) {
+                bulk::Group group;
+                group.flush(flushed, buf);
+                group.merge(merged, src);
+                group.run();
+            } else {
+                bulk::flush(flushed, buf);
+                bulk::merge(merged, src);
+            }
+            EXPECT_TRUE(relationHolds(flushed, expected));
+            EXPECT_TRUE(relationHolds(merged, expected));
+            EXPECT_TRUE(flushed.ind_0.check());
+            EXPECT_TRUE(merged.ind_0.check());
+            // later rounds insert into the loaded trees
+            auto more = randomTuples(n, static_cast<unsigned>(n + 99), 400);
+#pragma omp parallel for schedule(dynamic, 64)
+            for (std::size_t i = 0; i < n; i++) {
+                buf.push(more[i]);
+            }
+            bulk::flush(flushed, buf);
+            expected.insert(more.begin(), more.end());
+            EXPECT_TRUE(relationHolds(flushed, expected));
+        }
+    }
+}
+
+TEST(BulkInsert, ClearGroup) {
+#ifdef _OPENMP
+    omp_set_num_threads(8);
+#endif
+    // concurrent clears of big and small trees; big trees are freed by nested tasks
+    const std::vector<std::size_t> sizes = {0, 1, 100, 5000, 300000, 300000};
+    std::vector<Rel> rels(sizes.size());
+    for (std::size_t r = 0; r < sizes.size(); r++) {
+        auto tuples = randomTuples(sizes[r], static_cast<unsigned>(r + 3), 1000);
+        auto ctx = rels[r].createContext();
+        for (const auto& t : tuples) {
+            rels[r].insert(t, ctx);
+        }
+    }
+    for (int round = 0; round < 2; round++) {
+        bulk::ClearGroup cg;
+        for (auto& rel : rels) {
+            cg.add([&rel]() {
+                rel.ind_0.clear();
+                rel.ind_1.clear();
+                rel.ind_2.clear();
+            });
+        }
+        cg.run();
+        for (auto& rel : rels) {
+            EXPECT_TRUE(rel.ind_0.empty());
+            EXPECT_TRUE(rel.ind_1.empty());
+            EXPECT_TRUE(rel.ind_2.empty());
+        }
+        // refill for the second round
+        for (std::size_t r = 0; r < sizes.size(); r++) {
+            auto tuples = randomTuples(sizes[r], static_cast<unsigned>(r + 50), 1000);
+            auto ctx = rels[r].createContext();
+            for (const auto& t : tuples) {
+                rels[r].insert(t, ctx);
+            }
+            EXPECT_TRUE(relationHolds(rels[r], std::set<t_tuple>(tuples.begin(), tuples.end())));
+        }
+    }
+}
+
 TEST(ParallelUtil, WorthIt) {
     Rel rel;
     auto ctx = rel.createContext();
