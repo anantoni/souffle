@@ -65,6 +65,8 @@ public:
     // rewriting this because of david's changes
     typename Functor::result_type insert(
             Key& k, typename parenttype::operation_hints& hints, const Functor& f) {
+        // may add k; the cached size is reset before the change
+        this->sizeChanged();
 #ifdef IS_PARALLEL
 
         // special handling for inserting first element

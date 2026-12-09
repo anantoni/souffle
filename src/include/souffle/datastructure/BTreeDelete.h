@@ -25,6 +25,7 @@
 #include "souffle/utility/MiscUtil.h"
 #include "souffle/utility/ParallelUtil.h"
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -1091,6 +1092,21 @@ protected:
     // a pointer to the left-most node of this tree (initial note for iteration)
     leaf_node* leftmost;
 
+    // marks a size not computed since the last change
+    static constexpr size_type unknownSize = ~size_type(0);
+
+    // the number of elements as last computed by size(); every change of the tree resets it, so
+    // repeated size() calls on an unchanged tree (e.g. once per query on a delta relation) cost O(1).
+    // Like the node walk it replaces, it assumes size() does not run concurrently with a change.
+    mutable std::atomic<size_type> sizeCache{unknownSize};
+
+    // resets the cached size; the load first keeps the cache line shared among concurrent inserters
+    void sizeChanged() {
+        if (sizeCache.load(std::memory_order_relaxed) != unknownSize) {
+            sizeCache.store(unknownSize, std::memory_order_relaxed);
+        }
+    }
+
     /* -------------- operator hint statistics ----------------- */
 
     // an aggregation of statistical values of the hint utilization
@@ -1129,9 +1145,11 @@ public:
 
     // a move constructor
     btree_delete(btree_delete&& other)
-            : comp(other.comp), weak_comp(other.weak_comp), root(other.root), leftmost(other.leftmost) {
+            : comp(other.comp), weak_comp(other.weak_comp), root(other.root), leftmost(other.leftmost),
+              sizeCache(other.sizeCache.load(std::memory_order_relaxed)) {
         other.root = nullptr;
         other.leftmost = nullptr;
+        other.sizeCache.store(0, std::memory_order_relaxed);
     }
 
     // a copy constructor
@@ -1163,7 +1181,7 @@ public:
 
     // determines the number of elements in this tree
     size_type size() const {
-        SOUFFLE_BTREE_SIZE_PROF((root) ? root->countEntries() : 0);
+        SOUFFLE_BTREE_SIZE_PROF(countSize());
     }
 
     /**
@@ -1178,6 +1196,26 @@ public:
      * Inserts the given key into this tree.
      */
     bool insert(const Key& k, operation_hints& hints) {
+        if (insertKey(k, hints)) {
+            sizeChanged();
+            return true;
+        }
+        return false;
+    }
+
+protected:
+    // the number of elements: the cached value, or a walk over all nodes that refreshes it
+    size_type countSize() const {
+        size_type n = sizeCache.load(std::memory_order_relaxed);
+        if (n == unknownSize) {
+            n = (root) ? root->countEntries() : 0;
+            sizeCache.store(n, std::memory_order_relaxed);
+        }
+        return n;
+    }
+
+    // inserts the given key; true if it was not present before
+    bool insertKey(const Key& k, operation_hints& hints) {
 #ifdef IS_PARALLEL
 
         // special handling for inserting first element
@@ -1549,6 +1587,7 @@ public:
 #endif
     }
 
+public:
     /**
      * Inserts the given range of elements into this tree.
      */
@@ -1623,6 +1662,7 @@ public:
      * Advance the iterator to the next position.
      */
     void erase(iterator& iter) {
+        sizeChanged();
         bool internal_delete = false;
         // @julienhenry
         // iter.cur->lock.start_write();
@@ -2306,6 +2346,7 @@ public:
         }
         root = nullptr;
         leftmost = nullptr;
+        sizeCache.store(0, std::memory_order_relaxed);
     }
 
     /**
@@ -2317,6 +2358,9 @@ public:
         // swap the content
         std::swap(root, other.root);
         std::swap(leftmost, other.leftmost);
+        const size_type mine = sizeCache.load(std::memory_order_relaxed);
+        sizeCache.store(other.sizeCache.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        other.sizeCache.store(mine, std::memory_order_relaxed);
     }
 
     // Implementation of the assignment operation for trees.
@@ -2325,6 +2369,7 @@ public:
         if (this == &other) {
             return *this;
         }
+        sizeChanged();
 
         // create a deep-copy of the content of the other tree
         // shortcut for empty sets
