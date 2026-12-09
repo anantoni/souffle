@@ -209,4 +209,36 @@ TEST(BTreeCount, HintsCopyMove) {
     t.checkCount("HintsCopyMove", 0);
 }
 
+TEST(BTreeCount, BulkLoadAndParallelClear) {
+    // bulkLoad into an empty tree counts the built tree once; clearParallel sets the count to 0,
+    // also when it frees a big tree with tasks of its own parallel region
+    for (std::size_t n : {0, 1, 17, 1000, 300000}) {
+        std::vector<int> keys(n);
+        for (std::size_t i = 0; i < n; i++) {
+            keys[i] = static_cast<int>(2 * i);
+        }
+        for (unsigned fill : {100u, 60u}) {
+            count_set t;
+            t.bulkLoad(n, [&](std::size_t i) -> const int& { return keys[i]; }, fill);
+            EXPECT_EQ(n, t.size());
+            EXPECT_EQ(walk(t), t.size());
+            t.checkCount("BulkLoad", 0);
+            // later inserts count on top of the loaded count
+            {
+                count_set::operation_hints h;
+                t.insert(-1, h);
+                t.insert(keys.empty() ? -1 : keys[0], h);  // present unless n == 0, then a repeat of -1
+            }
+            EXPECT_EQ(n + 1, t.size());
+            t.checkCount("BulkLoad", 0);
+            t.clearParallel();
+            EXPECT_EQ(0u, t.size());
+            t.checkCount("ParallelClear", 0);
+            EXPECT_TRUE(t.insert(5));
+            EXPECT_EQ(1u, t.size());
+            t.checkCount("ParallelClear", 0);
+        }
+    }
+}
+
 }  // namespace souffle::test
