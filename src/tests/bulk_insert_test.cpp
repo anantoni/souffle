@@ -21,6 +21,7 @@
 #include "souffle/RamTypes.h"
 #include "souffle/datastructure/BTree.h"
 #include "souffle/datastructure/BulkInsert.h"
+#include "souffle/datastructure/DupFilter.h"
 #include "souffle/utility/ParallelUtil.h"
 #include <algorithm>
 #include <cstdlib>
@@ -464,6 +465,41 @@ TEST(ParallelUtil, WorthIt) {
     rel.insert(t_tuple{{1, 2, 3}}, ctx);
     // default threshold forks for any work unless SOUFFLE_PAR_MIN_TUPLES says otherwise
     EXPECT_EQ(parallelWorthIt(rel.partition()), parallelMinTuples() <= 1);
+}
+
+TEST(DupFilter, RecentTableBacksOffAndStaysExact) {
+    dup::RecentTable<t_tuple> rt;
+    const unsigned bits = 12;
+    // all-distinct pushes: no drops, so the lane backs off after its first probe window
+    RamDomain next = 0;
+    for (int i = 0; i < 4096; i++) {
+        EXPECT_FALSE(rt.seen(t_tuple{{next, 0, 0}}, bits));
+        next++;
+    }
+    EXPECT_FALSE(rt.seen(t_tuple{{next++, 0, 0}}, bits));
+    EXPECT_TRUE(rt.backedOff());
+    // while backed off, nothing is dropped, not even a repeat
+    EXPECT_FALSE(rt.seen(t_tuple{{next - 1, 0, 0}}, bits));
+    // run out the back-off (65536 pushes), then a repeat-heavy window keeps the table on
+    for (int i = 0; i < 65536; i++) {
+        rt.seen(t_tuple{{next++, 1, 0}}, bits);
+    }
+    EXPECT_FALSE(rt.backedOff());
+    rt.reset();
+    std::size_t drops = 0;
+    for (int i = 0; i < 4096; i++) {
+        // pairs of equal pushes: every second one is a repeat in the same epoch
+        if (rt.seen(t_tuple{{i / 2, 2, 0}}, bits)) {
+            drops++;
+            EXPECT_EQ(i % 2, 1);
+        }
+    }
+    EXPECT_EQ(drops, 2048u);
+    EXPECT_FALSE(rt.seen(t_tuple{{100000, 2, 0}}, bits));
+    EXPECT_FALSE(rt.backedOff());
+    // a flush empties it: an earlier tuple is not a repeat any more
+    rt.reset();
+    EXPECT_FALSE(rt.seen(t_tuple{{0, 2, 0}}, bits));
 }
 
 }  // namespace test

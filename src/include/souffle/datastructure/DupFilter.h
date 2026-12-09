@@ -29,6 +29,11 @@
  *                         emptied (epoch bump) at every flush. Default 12 (4096 slots);
  *                         0 = off. On by default: it cut compute by 2-6% and peak RSS by up
  *                         to 21% on large points-to benchmarks, neutral (noise) elsewhere.
+ *                         Adaptive per lane: after every window of 4096 pushes that dropped
+ *                         under 1/32 of them, the lane skips the table for a back-off
+ *                         number of pushes (65536, doubling up to 2^22 while the probes keep
+ *                         failing), then probes again. A lane that drops little no longer
+ *                         pays the hash and the table access on every push.
  *   SOUFFLE_DUP_LANE=1    sort and de-duplicate each thread's insert buffer before the
  *                         partitioned insert. 0 = off (default).
  *   SOUFFLE_DUP_STATS=1   print counters to stderr at exit.
@@ -214,6 +219,26 @@ class RecentTable {
 public:
     /** True if t was pushed into this lane since the last flush (and is still in its slot). */
     bool seen(const Tuple& t, unsigned bits) {
+        if (offLeft != 0) {
+            // backed off: this lane drops too little to pay for the table
+            offLeft--;
+            return false;
+        }
+        if (winPushes == ProbeWindow) {
+            // end of a probe window: back off if under 1/32 of its pushes were dropped
+            if (winDrops * 32 < winPushes) {
+                offLeft = backoff;
+                backoff = std::min<std::uint64_t>(backoff * 2, MaxBackoff);
+            } else {
+                backoff = FirstBackoff;
+            }
+            winPushes = winDrops = 0;
+            if (offLeft != 0) {
+                offLeft--;
+                return false;
+            }
+        }
+        winPushes++;
         if (!slots) {
             mask = (std::size_t(1) << bits) - 1;
             slots.reset(new Slot[mask + 1]);
@@ -225,6 +250,7 @@ public:
         Slot& s = slots[hashTuple(t) & mask];
         if (s.ep == epoch && s.t == t) {
             drops++;
+            winDrops++;
             return true;
         }
         s.t = t;
@@ -282,6 +308,23 @@ private:
     std::uint32_t epoch = 1;
     std::uint64_t pushes = 0;
     std::uint64_t drops = 0;
+
+    // Adaptive use (see SOUFFLE_DUP_RECENT above). A slot keeps its epoch while the lane is
+    // backed off, and the epoch still moves at every flush, so a later hit is still an exact
+    // repeat of a tuple in the buffer.
+    static constexpr std::uint64_t ProbeWindow = 4096;
+    static constexpr std::uint64_t FirstBackoff = 65536;
+    static constexpr std::uint64_t MaxBackoff = std::uint64_t(1) << 22;
+    std::uint64_t winPushes = 0;
+    std::uint64_t winDrops = 0;
+    std::uint64_t offLeft = 0;
+    std::uint64_t backoff = FirstBackoff;
+
+public:
+    /** Whether the lane currently skips the table (for tests). */
+    bool backedOff() const {
+        return offLeft != 0;
+    }
 };
 
 /**

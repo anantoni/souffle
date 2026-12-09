@@ -151,6 +151,13 @@ hash-only mode.
     old one-shot exit (judged on the whole run so far, also after
     `SOUFFLE_BATCH_SKIP_MIN_QUERIES` queries (32) with a tenth of the
     activation minimum; off for good, tables freed).
+  - Zero-hit stop: a probe window with `SOUFFLE_BATCH_SKIP_ZERO_ACTS`
+    activations (default 1000) and not one skipped match stops the same way,
+    without waiting for `SOUFFLE_BATCH_SKIP_MIN_ACTS`. A rule that skips 10% of
+    its matches would almost surely skip one in 1000 activations, so the
+    verdict is as safe as the 20000-activation one. It matters for programs
+    with many small rules (each with a few thousand activations in all): they
+    otherwise pay the skipping form for their whole run.
   - While skipping, the rule is judged on its recent share of skipped matches
     (sums decayed by `SOUFFLE_BATCH_SKIP_DECAY` per query, default 0.9, so
     large queries weigh most). After `SOUFFLE_BATCH_SKIP_PROBE` skipping
@@ -246,6 +253,7 @@ claim time, lock wait and intern time.
 | `SOUFFLE_BATCH_SKIP_EXACT=0` (run time) | hash-only set ids |
 | `SOUFFLE_BATCH_SKIP_MIN_HIT`, `_DECAY`, `_PROBE`, `_REPROBE`, `_MIN_ACTS`, `_MIN_QUERIES`, `_EXIT_HIT`, `_FIRST_MAX_ROWS` (run time) | adaptive policy, see above |
 | `SOUFFLE_BATCH_SKIP_EXIT=final` (run time) | old never-fires exit: off for good, tables freed |
+| `SOUFFLE_BATCH_SKIP_ZERO_ACTS` (run time, default 1000, 0 = off) | zero-hit stop: a probe window with this many activations and no skipped match stops at once (back-off), without waiting for `_MIN_ACTS` |
 | `SOUFFLE_BATCH_SKIP_STATS=1` (run time) | per-rule counters on stderr |
 | `SOUFFLE_BATCH_SKIP_REPORT=1` (souffle, when compiling) | which rule versions qualify, and why not |
 

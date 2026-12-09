@@ -51,6 +51,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <unordered_set>
 #include <string>
@@ -258,6 +259,8 @@ public:
             return e != nullptr ? std::strtod(e, nullptr) : d;
         };
         exitHit = envD("SOUFFLE_BATCH_SKIP_EXIT_HIT", 0.10);
+        const char* za = std::getenv("SOUFFLE_BATCH_SKIP_ZERO_ACTS");
+        zeroActs = za != nullptr ? std::strtoull(za, nullptr, 10) : 1000;
         const char* xm = std::getenv("SOUFFLE_BATCH_SKIP_EXIT");
         exitFinal = xm != nullptr && std::strcmp(xm, "final") == 0;
         decay = envD("SOUFFLE_BATCH_SKIP_DECAY", 0.9);
@@ -273,6 +276,9 @@ public:
         if (!on.load()) {
             decided.store(2);  // switched off at run time: never probe
             freed = true;
+        } else if (!table) {
+            // the running-query claim table (64 KB): only while the loop of the rule runs
+            table = std::make_unique<TShard[]>(TSHARDS);
         }
     }
 
@@ -348,11 +354,16 @@ public:
         if (frozen.contains(k, h)) {
             inserted = false;
         } else {
-            TShard& sh = table[h >> (64 - TSHARD_BITS)];
+            const std::size_t t = static_cast<std::size_t>(h >> (64 - TSHARD_BITS));
+            TShard& sh = table[t];
             BS_PROF(const uint64_t t0 = nowNs();)
             sh.lk.lock();
             BS_PROF(loc.st.claimWaitNs += nowNs() - t0;)
             inserted = sh.insert(k, h);
+            if (inserted && sh.n == 1) {
+                // first claim of this shard in the query: endQuery visits only listed shards
+                touched[touchedCount.fetch_add(1, std::memory_order_relaxed)] = static_cast<uint16_t>(t);
+            }
             sh.lk.unlock();
         }
         loc.st.pendElems += n;
@@ -380,7 +391,8 @@ public:
         const uint64_t e = gElems.fetch_add(ls.pendElems, std::memory_order_relaxed) + ls.pendElems;
         const uint64_t k = gSkipped.fetch_add(ls.pendSkipped, std::memory_order_relaxed) + ls.pendSkipped;
         ls.pendActs = ls.pendHits = ls.pendElems = ls.pendSkipped = 0;
-        if (a >= minActs && static_cast<double>(k) < exitHit * static_cast<double>(e)) {
+        if ((a >= minActs && static_cast<double>(k) < exitHit * static_cast<double>(e)) ||
+                (zeroActs != 0 && a >= zeroActs && k == 0)) {
             if (exitFinal) {
                 decided.store(2);  // never-fires exit: off for good
             } else {
@@ -462,7 +474,11 @@ public:
             // and a rule whose hits come late loses the queries it sits out.
             const bool enough =
                     wActs >= minActs || (exitFinal && queries >= minQueries && wActs >= minActs / 10);
-            if (exitPending.exchange(false) || (enough && skipped < exitHit * elems)) {
+            // zero-hit stop: zeroActs activations of the window without one skipped match. If the
+            // rule skipped exitHit (10%) of its matches, a window of 1000 activations without a
+            // single skip would be very unlikely, so the never-fires verdict needs no more evidence.
+            const bool zeroHit = zeroActs != 0 && wActs >= zeroActs && st.skippedElems == winSkipped0;
+            if (exitPending.exchange(false) || (enough && skipped < exitHit * elems) || zeroHit) {
                 if (exitFinal) {
                     decided.store(2);
                 } else {
@@ -486,7 +502,9 @@ public:
             recentElems = recentElems * decay + static_cast<double>(qe);
             recentSkipped = recentSkipped * decay + static_cast<double>(qs);
             // move this query's claims into the read-only table that the next queries probe without locks
-            for (auto& sh : table) {
+            const std::size_t nTouched = touchedCount.exchange(0, std::memory_order_relaxed);
+            for (std::size_t j = 0; table && j < nTouched; j++) {
+                TShard& sh = table[touched[j]];
                 for (std::size_t i = 0; i < sh.hs.size(); i++) {
                     if (sh.hs[i] != 0) {
                         frozen.insert(sh.keys[i], sh.hs[i]);
@@ -536,6 +554,7 @@ public:
     void finish() {
         report("end");
         clear();
+        table.reset();
     }
 
 private:
@@ -684,9 +703,10 @@ private:
             std::vector<Rec>().swap(sh.recs);
             std::vector<std::array<RamDomain, W>>().swap(sh.rows);
         }
-        for (auto& sh : table) {
-            sh.reset();
+        for (std::size_t t = 0; table && t < TSHARDS; t++) {
+            table[t].reset();
         }
+        touchedCount.store(0, std::memory_order_relaxed);
         frozen.reset();
     }
 
@@ -726,8 +746,8 @@ private:
             nrows += sh.rows.size();
         }
         nkeys = frozen.n;
-        for (auto& sh : table) {
-            nkeys += sh.n;
+        for (std::size_t t = 0; table && t < TSHARDS; t++) {
+            nkeys += table[t].n;
         }
         const uint64_t elems = st.skippedElems + st.performedElems;
         std::fprintf(stderr,
@@ -760,7 +780,10 @@ private:
     }
 
     Shard sets[SHARDS];
-    TShard table[TSHARDS];
+    std::unique_ptr<TShard[]> table;  // TSHARDS shards, allocated by begin() when the rule may skip
+    // shards of `table` with claims of the running query, each listed once (when its count turns 1)
+    std::array<uint16_t, TSHARDS> touched{};
+    std::atomic<std::size_t> touchedCount{0};
     std::mutex statsLock;
     LocalStats st;
     std::string name;
@@ -775,6 +798,7 @@ private:
     bool noSkip = false;  // profiling build: do all table work but never skip
     bool printStats = false;
     uint64_t minActs = 20000;
+    uint64_t zeroActs = 1000;
     uint64_t minQueries = 32;
     double exitHit = 0.10;
     bool exitFinal = false;              // SOUFFLE_BATCH_SKIP_EXIT=final: never-fires stop is for good
