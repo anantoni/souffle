@@ -173,6 +173,11 @@ const std::string Synthesiser::convertStratumIdent(const std::string& name) {
     return convertRamIdent(name);
 }
 
+/** The size of the relation in the named variable; with the size check on, its B-tree counts are checked first */
+static std::string relSizeExpr(const std::string& relName) {
+    return "souffle::checkedSize(*" + relName + ", \"" + relName + "\")";
+}
+
 /** Get relation name */
 const std::string Synthesiser::getRelationName(const ram::Relation& rel) {
     return "rel_" + convertRamIdent(rel.getName());
@@ -816,8 +821,8 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 // weight (rows x edges). Phase 4 (parallel over work items): claim and run.
                 out << "auto part = " << outerName << "->partition();\n";
                 out << "const std::size_t bsNT = static_cast<std::size_t>(souffle::batchskip::maxThreads());\n";
-                out << "const std::size_t bsNB = souffle::batchskip::bucketsFor(" << outerName
-                    << "->size(), bsNT);\n";
+                out << "const std::size_t bsNB = souffle::batchskip::bucketsFor(" << relSizeExpr(outerName)
+                    << ", bsNT);\n";
                 out << "std::vector<std::vector<" << rowT << ">> bsBk(bsNT * bsNB);\n";
                 out << "std::vector<" << rowT << "> bsAll;\n";
                 out << "std::vector<std::size_t> bsOff(bsNB + 1, 0);\n";
@@ -1122,7 +1127,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 const std::string bsOuter = synthesiser.getRelationName(
                         synthesiser.lookup(as<RelationOperation>(bs->second.m.outer)->getRelation()));
                 out << "const bool bsQS = " << bsF << ".useSkip(" << (bs->second.m.outerIsPayload ? "true" : "false")
-                    << ", " << bsOuter << "->size());\n";
+                    << ", " << relSizeExpr(bsOuter) << ");\n";
                 out << "if (bsQS) {\n";
                 emitBatchSkipQuery(query, bs->second, out);
                 out << "} else {\n";
@@ -1247,7 +1252,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             PRINT_BEGIN_COMMENT(out);
             out << "ProfileEventSingleton::instance().makeQuantityEvent(";
             out << raw_str(size.getMessage()) << ",";
-            out << synthesiser.getRelationName(synthesiser.lookup(size.getRelation())) << "->size(),iter);";
+            out << relSizeExpr(synthesiser.getRelationName(synthesiser.lookup(size.getRelation()))) << ",iter);";
             PRINT_END_COMMENT(out);
         }
 
@@ -1613,7 +1618,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                         synthesiser.lookup(as<RelationOperation>(bs->m.outer)->getRelation()));
                 out << "BS_PROF(const uint64_t rg_bsq0_" << id << " = souffle::batchskip::nowNs();)\n";
                 out << "const bool rg_bsqs_" << id << " = " << bs->field << ".useSkip("
-                    << (bs->m.outerIsPayload ? "true" : "false") << ", " << bsOuter << "->size());\n";
+                    << (bs->m.outerIsPayload ? "true" : "false") << ", " << relSizeExpr(bsOuter) << ");\n";
                 schedNote(skipInGroup ? "batch-skip: skipping form in the group"
                                       : "batch-skip: skipping form alone");
             }
@@ -1904,8 +1909,8 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             const auto* rel = synthesiser.lookup(timer.getRelation());
             auto relName = synthesiser.getRelationName(rel);
 
-            out << "\tLogger logger(" << raw_str(timer.getMessage()) << ",iter, [&](){return " << relName
-                << "->size();});\n";
+            out << "\tLogger logger(" << raw_str(timer.getMessage()) << ",iter, [&](){return " << relSizeExpr(relName)
+                << ";});\n";
             // insert statement to be measured
             dispatch(timer.getStatement(), out);
 
@@ -2633,8 +2638,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             // special case: counting number elements over an unrestricted predicate
             if (isCount && keys.empty() && isTrue(&aggregate.getCondition())) {
                 // shortcut: use relation size
-                out << "env" << identifier << "[0] = " << relName << "->"
-                    << "size();\n";
+                out << "env" << identifier << "[0] = " << relSizeExpr(relName) << ";\n";
                 out << "{\n";  // to match PARALLEL_END closing bracket
                 out << preamble.str();
                 visit_(type_identity<TupleOperation>(), aggregate, out);
@@ -2793,8 +2797,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             // special case: counting number elements over an unrestricted predicate
             if (isCount && keys.empty() && isTrue(&aggregate.getCondition())) {
                 // shortcut: use relation size
-                out << "env" << identifier << "[0] = " << relName << "->"
-                    << "size();\n";
+                out << "env" << identifier << "[0] = " << relSizeExpr(relName) << ";\n";
                 visit_(type_identity<TupleOperation>(), aggregate, out);
                 PRINT_END_COMMENT(out);
                 return;
@@ -2892,8 +2895,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             // special case: counting number elements over an unrestricted predicate
             if (isCount && isTrue(&aggregate.getCondition())) {
                 // shortcut: use relation size
-                out << "env" << identifier << "[0] = " << relName << "->"
-                    << "size();\n";
+                out << "env" << identifier << "[0] = " << relSizeExpr(relName) << ";\n";
                 out << "PARALLEL_START\n";
                 out << preamble.str();
                 visit_(type_identity<TupleOperation>(), aggregate, out);
@@ -3006,8 +3008,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             // special case: counting number elements over an unrestricted predicate
             if (isCount && isTrue(&aggregate.getCondition())) {
                 // shortcut: use relation size
-                out << "env" << identifier << "[0] = " << relName << "->"
-                    << "size();\n";
+                out << "env" << identifier << "[0] = " << relSizeExpr(relName) << ";\n";
                 visit_(type_identity<TupleOperation>(), aggregate, out);
                 PRINT_END_COMMENT(out);
                 return;
@@ -3300,9 +3301,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
 
         void visit_(type_identity<RelationSize>, const RelationSize& size, std::ostream& out) override {
             PRINT_BEGIN_COMMENT(out);
-            out << "(RamDomain)" << synthesiser.getRelationName(synthesiser.lookup(size.getRelation()))
-                << "->"
-                << "size()";
+            out << "(RamDomain)" << relSizeExpr(synthesiser.getRelationName(synthesiser.lookup(size.getRelation())));
             PRINT_END_COMMENT(out);
         }
 

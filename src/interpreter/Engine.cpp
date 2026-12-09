@@ -1694,6 +1694,8 @@ RamDomain Engine::evalParallelScan(
 
     PARALLEL_START_IF(souffle::parallelWorthIt(pStream))
         Context newCtxt(ctxt);
+        // B-tree counts of this thread's inserts go to their trees once, at the end of the region
+        souffle::CountBatch countBatch;
         auto viewInfo = viewContext->getViewInfoForNested();
         for (const auto& info : viewInfo) {
             newCtxt.createView(*getRelationHandle(info[0]), info[1], info[2]);
@@ -1868,6 +1870,8 @@ RamDomain Engine::evalParallelIndexScan(
     auto pStream = rel.partitionRange(indexPos, low, high, numOfThreads * 20);
     PARALLEL_START_IF(souffle::parallelWorthIt(pStream))
         Context newCtxt(ctxt);
+        // B-tree counts of this thread's inserts go to their trees once, at the end of the region
+        souffle::CountBatch countBatch;
         auto viewInfo = viewContext->getViewInfoForNested();
         for (const auto& info : viewInfo) {
             newCtxt.createView(*getRelationHandle(info[0]), info[1], info[2]);
@@ -1914,6 +1918,8 @@ RamDomain Engine::evalParallelIfExists(
     auto viewInfo = viewContext->getViewInfoForNested();
     PARALLEL_START_IF(souffle::parallelWorthIt(pStream))
         Context newCtxt(ctxt);
+        // B-tree counts of this thread's inserts go to their trees once, at the end of the region
+        souffle::CountBatch countBatch;
         for (const auto& info : viewInfo) {
             newCtxt.createView(*getRelationHandle(info[0]), info[1], info[2]);
         }
@@ -1978,6 +1984,8 @@ RamDomain Engine::evalParallelIndexIfExists(const Rel& rel, const ram::ParallelI
 
     PARALLEL_START_IF(souffle::parallelWorthIt(pStream))
         Context newCtxt(ctxt);
+        // B-tree counts of this thread's inserts go to their trees once, at the end of the region
+        souffle::CountBatch countBatch;
         for (const auto& info : viewInfo) {
             newCtxt.createView(*getRelationHandle(info[0]), info[1], info[2]);
         }

@@ -65,8 +65,6 @@ public:
     // rewriting this because of david's changes
     typename Functor::result_type insert(
             Key& k, typename parenttype::operation_hints& hints, const Functor& f) {
-        // may add k; the cached size is reset before the change
-        this->sizeChanged();
 #ifdef IS_PARALLEL
 
         // special handling for inserting first element
@@ -97,6 +95,7 @@ public:
             this->root_lock.end_write();
 
             hints.last_insert.access(this->leftmost);
+            hints.countNew(this);
 
             return res;
         }
@@ -362,6 +361,7 @@ public:
 
             // remember last insertion position
             hints.last_insert.access(cur);
+            hints.countNew(this);
             return res;
         }
 
@@ -377,6 +377,7 @@ public:
             this->root = this->leftmost;
 
             hints.last_insert.access(this->leftmost);
+            hints.countNew(this);
 
             return res;
         }
@@ -472,6 +473,7 @@ public:
 
             // remember last insertion position
             hints.last_insert.access(cur);
+            hints.countNew(this);
             return res;
         }
 #endif
@@ -500,6 +502,9 @@ public:
         // swap the content
         std::swap(this->root, other.root);
         std::swap(this->leftmost, other.leftmost);
+        const auto mine = this->count.load(std::memory_order_relaxed);
+        this->count.store(other.count.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        other.count.store(mine, std::memory_order_relaxed);
     }
 
     // Implementation of the assignment operation for trees.
@@ -524,6 +529,7 @@ public:
             tmp = tmp->getChild(0);
         }
         this->leftmost = static_cast<typename parenttype::leaf_node*>(tmp);
+        this->count.store(other.count.load(std::memory_order_relaxed), std::memory_order_relaxed);
 
         // done
         return *this;

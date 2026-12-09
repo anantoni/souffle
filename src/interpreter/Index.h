@@ -16,6 +16,7 @@
 #pragma once
 
 #include "interpreter/Util.h"
+#include "souffle/datastructure/BTreeCount.h"
 #include "souffle/RamTypes.h"
 #include "souffle/datastructure/EquivalenceRelation.h"
 #include "souffle/datastructure/UnionFind.h"
@@ -229,6 +230,15 @@ public:
      */
     std::size_t size() const {
         return data.size();
+    }
+
+    /**
+     * Compares the element count of a B-tree index with a walk over it (size check, BTreeCount.h).
+     */
+    void checkCount(const char* rel, std::size_t pos) const {
+        if constexpr (souffle::detail::hasCheckCount<Data>::value) {
+            data.checkCount(rel, pos);
+        }
     }
 
     /**

@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "souffle/datastructure/BTreeCount.h"
 #include "souffle/datastructure/BTreeSizeProf.h"
 #include "souffle/datastructure/BTreeUtil.h"
 #include "souffle/utility/CacheUtil.h"
@@ -1008,8 +1009,73 @@ public:
         // the node where the last upper-bound operation terminated
         node_cache last_upper_bound_end;
 
+        // the tree whose new elements are counted in `pending`: inserts with these hints count here,
+        // and the total goes to that tree's count once (flushCount(), at the latest when the hints
+        // are destroyed). Like the node caches, hints must not span a clear() or swap() of the tree.
+        btree* counted = nullptr;
+        size_type pending = 0;
+
         // default constructor
         btree_operation_hints() = default;
+
+        // a copy takes the node caches, not the pending count
+        btree_operation_hints(const btree_operation_hints& o)
+                : last_insert(o.last_insert), last_find_end(o.last_find_end),
+                  last_lower_bound_end(o.last_lower_bound_end), last_upper_bound_end(o.last_upper_bound_end) {}
+
+        // a move takes the pending count too
+        btree_operation_hints(btree_operation_hints&& o) noexcept
+                : last_insert(o.last_insert), last_find_end(o.last_find_end),
+                  last_lower_bound_end(o.last_lower_bound_end), last_upper_bound_end(o.last_upper_bound_end),
+                  counted(o.counted), pending(o.pending) {
+            o.pending = 0;
+        }
+
+        btree_operation_hints& operator=(const btree_operation_hints& o) {
+            if (this != &o) {
+                flushCount();
+                last_insert = o.last_insert;
+                last_find_end = o.last_find_end;
+                last_lower_bound_end = o.last_lower_bound_end;
+                last_upper_bound_end = o.last_upper_bound_end;
+            }
+            return *this;
+        }
+
+        btree_operation_hints& operator=(btree_operation_hints&& o) noexcept {
+            if (this != &o) {
+                flushCount();
+                last_insert = o.last_insert;
+                last_find_end = o.last_find_end;
+                last_lower_bound_end = o.last_lower_bound_end;
+                last_upper_bound_end = o.last_upper_bound_end;
+                counted = o.counted;
+                pending = o.pending;
+                o.pending = 0;
+            }
+            return *this;
+        }
+
+        ~btree_operation_hints() {
+            flushCount();
+        }
+
+        // records one new element of tree t
+        void countNew(btree* t) {
+            if (counted != t) {
+                flushCount();
+                counted = t;
+            }
+            ++pending;
+        }
+
+        // adds the pending count to its tree (or to the thread's active CountBatch)
+        void flushCount() {
+            if (pending != 0 && counted != nullptr) {
+                ::souffle::CountBatch::add(counted->count, pending);
+                pending = 0;
+            }
+        }
 
         // resets all hints (to be triggered e.g. when deleting nodes)
         void clear() {
@@ -1040,20 +1106,11 @@ protected:
     // a pointer to the left-most node of this tree (initial note for iteration)
     leaf_node* leftmost;
 
-    // marks a size not computed since the last change
-    static constexpr size_type unknownSize = ~size_type(0);
-
-    // the number of elements as last computed by size(); every change of the tree resets it, so
-    // repeated size() calls on an unchanged tree (e.g. once per query on a delta relation) cost O(1).
-    // Like the node walk it replaces, it assumes size() does not run concurrently with a change.
-    mutable std::atomic<size_type> sizeCache{unknownSize};
-
-    // resets the cached size; the load first keeps the cache line shared among concurrent inserters
-    void sizeChanged() {
-        if (sizeCache.load(std::memory_order_relaxed) != unknownSize) {
-            sizeCache.store(unknownSize, std::memory_order_relaxed);
-        }
-    }
+    // the exact number of elements. Inserts add to their operation hints, which add their total
+    // here once (see btree_operation_hints::flushCount()), so concurrent inserters do not share a
+    // counter per tuple. A size() read while some hints still hold uncounted inserts would see a
+    // partial count; the size check (BTreeCount.h) catches that.
+    std::atomic<size_type> count{0};
 
     /* -------------- operator hint statistics ----------------- */
 
@@ -1094,10 +1151,10 @@ public:
     // a move constructor
     btree(btree&& other)
             : comp(other.comp), weak_comp(other.weak_comp), root(other.root), leftmost(other.leftmost),
-              sizeCache(other.sizeCache.load(std::memory_order_relaxed)) {
+              count(other.count.load(std::memory_order_relaxed)) {
         other.root = nullptr;
         other.leftmost = nullptr;
-        other.sizeCache.store(0, std::memory_order_relaxed);
+        other.count.store(0, std::memory_order_relaxed);
     }
 
     // a copy constructor
@@ -1111,7 +1168,9 @@ protected:
      * An internal constructor enabling the specific creation of a tree
      * based on internal parameters.
      */
-    btree(size_type /* size */, node* root, leaf_node* leftmost) : root(root), leftmost(leftmost) {}
+    btree(size_type /* size */, node* root, leaf_node* leftmost) : root(root), leftmost(leftmost) {
+        count.store(root ? root->countEntries() : 0, std::memory_order_relaxed);
+    }
 
 public:
     // the destructor freeing all contained nodes
@@ -1143,26 +1202,41 @@ public:
      * Inserts the given key into this tree.
      */
     bool insert(const Key& k, operation_hints& hints) {
-        if (insertKey(k, hints)) {
-            sizeChanged();
-            return true;
+        const int r = insertKey(k, hints);
+        if (r == 1) {
+            hints.countNew(this);
         }
-        return false;
+        return r != 0;
     }
 
 protected:
-    // the number of elements: the cached value, or a walk over all nodes that refreshes it
+    // the number of elements; with the size check on (BTreeCount.h), checked against a walk
     size_type countSize() const {
-        size_type n = sizeCache.load(std::memory_order_relaxed);
-        if (n == unknownSize) {
-            n = (root) ? root->countEntries() : 0;
-            sizeCache.store(n, std::memory_order_relaxed);
+        const size_type n = count.load(std::memory_order_relaxed);
+        if (::souffle::detail::sizeCheckOn()) {
+            checkCount(nullptr, 0);
         }
         return n;
     }
 
-    // inserts the given key; true if it was not present before
-    bool insertKey(const Key& k, operation_hints& hints) {
+public:
+    /**
+     * Compares the element count with a walk over all nodes; on a mismatch, reports the
+     * relation name and index position given and aborts.
+     */
+    void checkCount(const char* rel, std::size_t index) const {
+        const size_type n = count.load(std::memory_order_relaxed);
+        const size_type walk = (root) ? root->countEntries() : 0;
+        if (n != walk) {
+            ::souffle::detail::sizeCheckFailed(rel, index, this, n, walk);
+        }
+    }
+
+protected:
+
+    // inserts the given key: 1 if it was not present before, 2 if an equal key was updated
+    // (provenance), 0 otherwise. Does not count; insert() does.
+    int insertKey(const Key& k, operation_hints& hints) {
 #ifdef IS_PARALLEL
 
         // special handling for inserting first element
@@ -1191,7 +1265,7 @@ protected:
 
             hints.last_insert.access(leftmost);
 
-            return true;
+            return 1;
         }
 
         // insert using iterative implementation
@@ -1260,22 +1334,22 @@ protected:
                     // validate results
                     if (!cur->lock.validate(cur_lease)) {
                         // start over again
-                        return insert(k, hints);
+                        return insertKey(k, hints);
                     }
 
                     // update provenance information
                     if (typeid(Comparator) != typeid(WeakComparator)) {
                         if (!cur->lock.try_upgrade_to_write(cur_lease)) {
                             // start again
-                            return insert(k, hints);
+                            return insertKey(k, hints);
                         }
                         bool updated = update(*pos, k);
                         cur->lock.end_write();
-                        return updated;
+                        return updated ? 2 : 0;
                     }
 
                     // we found the element => no check of lock necessary
-                    return false;
+                    return 0;
                 }
 
                 // get next pointer
@@ -1287,7 +1361,7 @@ protected:
                 // check whether there was a write
                 if (!cur->lock.end_read(cur_lease)) {
                     // start over
-                    return insert(k, hints);
+                    return insertKey(k, hints);
                 }
 
                 // go to next
@@ -1315,29 +1389,29 @@ protected:
                 // validate result
                 if (!cur->lock.validate(cur_lease)) {
                     // start over again
-                    return insert(k, hints);
+                    return insertKey(k, hints);
                 }
 
                 // update provenance information
                 if (typeid(Comparator) != typeid(WeakComparator)) {
                     if (!cur->lock.try_upgrade_to_write(cur_lease)) {
                         // start again
-                        return insert(k, hints);
+                        return insertKey(k, hints);
                     }
                     bool updated = update(*(pos - 1), k);
                     cur->lock.end_write();
-                    return updated;
+                    return updated ? 2 : 0;
                 }
 
                 // we found the element => done
-                return false;
+                return 0;
             }
 
             // upgrade to write-permission
             if (!cur->lock.try_upgrade_to_write(cur_lease)) {
                 // something has changed => restart
                 hints.last_insert.access(cur);
-                return insert(k, hints);
+                return insertKey(k, hints);
             }
 
             if (cur->numElements >= node::maxKeys) {
@@ -1404,7 +1478,7 @@ protected:
                     cur->lock.end_write();
 
                     // insert in sibling
-                    return insert(k, hints);
+                    return insertKey(k, hints);
                 }
             }
 
@@ -1425,7 +1499,7 @@ protected:
 
             // remember last insertion position
             hints.last_insert.access(cur);
-            return true;
+            return 1;
         }
 
 #else
@@ -1439,7 +1513,7 @@ protected:
 
             hints.last_insert.access(leftmost);
 
-            return true;
+            return 1;
         }
 
         // insert using iterative implementation
@@ -1472,10 +1546,10 @@ protected:
                 if (isSet && pos != b && weak_equal(*pos, k)) {
                     // update provenance information
                     if (typeid(Comparator) != typeid(WeakComparator)) {
-                        return update(*pos, k);
+                        return update(*pos, k) ? 2 : 0;
                     }
 
-                    return false;
+                    return 0;
                 }
 
                 cur = cur->getChild(idx);
@@ -1497,10 +1571,10 @@ protected:
             if (isSet && pos != a && weak_equal(*(pos - 1), k)) {
                 // update provenance information
                 if (typeid(Comparator) != typeid(WeakComparator)) {
-                    return update(*(pos - 1), k);
+                    return update(*(pos - 1), k) ? 2 : 0;
                 }
 
-                return false;
+                return 0;
             }
 
             if (cur->numElements >= node::maxKeys) {
@@ -1529,7 +1603,7 @@ protected:
             // remember last insertion position
             hints.last_insert.access(cur);
 
-            return true;
+            return 1;
         }
 #endif
     }
@@ -1802,7 +1876,7 @@ public:
         }
         root = nullptr;
         leftmost = nullptr;
-        sizeCache.store(0, std::memory_order_relaxed);
+        count.store(0, std::memory_order_relaxed);
     }
 
     /**
@@ -1814,9 +1888,9 @@ public:
         // swap the content
         std::swap(root, other.root);
         std::swap(leftmost, other.leftmost);
-        const size_type mine = sizeCache.load(std::memory_order_relaxed);
-        sizeCache.store(other.sizeCache.load(std::memory_order_relaxed), std::memory_order_relaxed);
-        other.sizeCache.store(mine, std::memory_order_relaxed);
+        const size_type mine = count.load(std::memory_order_relaxed);
+        count.store(other.count.load(std::memory_order_relaxed), std::memory_order_relaxed);
+        other.count.store(mine, std::memory_order_relaxed);
     }
 
     // Implementation of the assignment operation for trees.
@@ -1825,7 +1899,6 @@ public:
         if (this == &other) {
             return *this;
         }
-        sizeChanged();
 
         // create a deep-copy of the content of the other tree
         // shortcut for empty sets
@@ -1842,6 +1915,7 @@ public:
             tmp = tmp->getChild(0);
         }
         leftmost = static_cast<leaf_node*>(tmp);
+        count.store(other.count.load(std::memory_order_relaxed), std::memory_order_relaxed);
 
         // done
         return *this;

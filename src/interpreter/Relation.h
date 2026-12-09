@@ -365,6 +365,13 @@ public:
      * Return number of tuples in relation (full-order)
      */
     std::size_t __size() const {
+        if constexpr (souffle::detail::hasCheckCount<Index>::value) {
+            if (souffle::detail::sizeCheckOn()) {
+                for (std::size_t i = 0; i < indexes.size(); ++i) {
+                    indexes[i]->checkCount(getName().c_str(), i);
+                }
+            }
+        }
         return main->size();
     }
 

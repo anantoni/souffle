@@ -395,6 +395,10 @@ if (NOT SOUFFLE_NDEBUG)
     endforeach()
 endif()
 
+# Debug builds check every B-tree size() against a walk over the tree (BTreeCount.h);
+# other builds check only with SOUFFLE_CHECK_SIZE=1 in the environment
+add_compile_definitions($<$<CONFIG:Debug>:SOUFFLE_CHECK_SIZE>)
+
 # --------------------------------------------------
 # Code Coverage Mode
 # --------------------------------------------------

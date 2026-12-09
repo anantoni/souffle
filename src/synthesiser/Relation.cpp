@@ -495,6 +495,14 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     def << "return contains(t, h);\n";
     def << "}\n";
 
+    // size check of every index (souffle::checkedSize, BTreeCount.h)
+    decl << "void checkCounts(const char* name) const;\n";
+    def << "void Type::checkCounts(const char* name) const {\n";
+    for (std::size_t i = 0; i < numIndexes; i++) {
+        def << "ind_" << i << ".checkCount(name, " << i << ");\n";
+    }
+    def << "}\n";
+
     // size method
     decl << "std::size_t size() const;\n";
     def << "std::size_t Type::size() const {\n";
@@ -880,6 +888,14 @@ void IndirectRelation::generateTypeStruct(GenDb& db) {
     def << "bool Type::contains(const t_tuple& t) const {\n";
     def << "context h;\n";
     def << "return contains(t, h);\n";
+    def << "}\n";
+
+    // size check of every index (souffle::checkedSize, BTreeCount.h)
+    decl << "void checkCounts(const char* name) const;\n";
+    def << "void Type::checkCounts(const char* name) const {\n";
+    for (std::size_t i = 0; i < numIndexes; i++) {
+        def << "ind_" << i << ".checkCount(name, " << i << ");\n";
+    }
     def << "}\n";
 
     // size method
