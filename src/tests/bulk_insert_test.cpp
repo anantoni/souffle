@@ -392,6 +392,67 @@ TEST(BulkInsert, ClearGroup) {
     }
 }
 
+TEST(BulkInsert, ClearParallel) {
+#ifdef _OPENMP
+    omp_set_num_threads(8);
+#endif
+    // a big tree cleared outside of a parallel region opens its own region; small trees do not
+    for (std::size_t n : {0, 1, 100, 300000, 1000000}) {
+        btree_set<t_tuple, Rel::t_comparator_0> set;
+        auto tuples = randomTuples(n, static_cast<unsigned>(n + 5), 100000);
+        btree_set<t_tuple, Rel::t_comparator_0>::operation_hints h;
+        for (const auto& t : tuples) {
+            set.insert(t, h);
+        }
+        set.clearParallel();
+        EXPECT_TRUE(set.empty());
+        EXPECT_EQ(set.size(), 0);
+        for (const auto& t : tuples) {
+            set.insert(t);
+        }
+        EXPECT_EQ(set.size(), std::set<t_tuple>(tuples.begin(), tuples.end()).size());
+    }
+}
+
+namespace {
+/** A comparator with a radix sort key: order (2, 0[, 1]) over signed columns. */
+template <std::size_t N>
+struct KeyCmp : Cmp<2, 0, 1, N> {
+    static constexpr bool has_sort_key = true;
+    using sort_key_type = unsigned __int128;
+    static sort_key_type sort_key(const t_tuple& t) {
+        sort_key_type k = 0;
+        for (std::size_t i = 0; i < N; i++) {
+            k = (k << 32) | (static_cast<std::uint32_t>(t[Cmp<2, 0, 1, N>::order[i]]) ^ 0x80000000u);
+        }
+        return k;
+    }
+};
+}  // namespace
+
+TEST(BulkInsert, RadixSort) {
+    for (std::size_t n : {0, 1, 255, 256, 1000, 100000}) {
+        std::mt19937 gen(static_cast<unsigned>(n));
+        std::uniform_int_distribution<RamDomain> dist(-70000, 70000);
+        std::vector<t_tuple> v(n);
+        for (auto& t : v) {
+            t = t_tuple{{dist(gen), dist(gen) % 7, dist(gen)}};
+        }
+        auto full = v;
+        bulk::detail::sortRun(full, KeyCmp<3>());
+        EXPECT_TRUE(std::is_sorted(full.begin(), full.end(), [](auto& a, auto& b) { return KeyCmp<3>().less(a, b); }));
+        auto part = v;
+        bulk::detail::sortRun(part, KeyCmp<1>());
+        EXPECT_TRUE(std::is_sorted(part.begin(), part.end(), [](auto& a, auto& b) { return KeyCmp<1>().less(a, b); }));
+        auto a = v;
+        std::sort(a.begin(), a.end());
+        std::sort(full.begin(), full.end());
+        std::sort(part.begin(), part.end());
+        EXPECT_TRUE(full == a);
+        EXPECT_TRUE(part == a);
+    }
+}
+
 TEST(ParallelUtil, WorthIt) {
     Rel rel;
     auto ctx = rel.createContext();

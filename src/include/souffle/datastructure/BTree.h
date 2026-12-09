@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <iostream>
 #include <iterator>
+#include <cstdlib>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -1973,6 +1974,34 @@ public:
         level[0]->position = 0;
         leftmost = first;
         root = level[0];
+    }
+
+    /**
+     * Clears this tree. A big tree (four levels or more) cleared outside of a parallel region
+     * is freed by the tasks of a parallel region of its own (env SOUFFLE_PAR_CLEAR=0: off).
+     */
+    void clearParallel() {
+#ifdef _OPENMP
+        if (root != nullptr && !omp_in_parallel() && root->isInner() && root->getChild(0)->isInner() &&
+                root->getChild(0)->getChild(0)->isInner() && parallelClearOn() && omp_get_max_threads() > 1) {
+            auto* r = static_cast<inner_node*>(root);
+            root = nullptr;
+            leftmost = nullptr;
+#pragma omp parallel
+#pragma omp single
+            freeInner(r, 0);
+            return;
+        }
+#endif
+        clear();
+    }
+
+    static bool parallelClearOn() {
+        static const bool on = [] {
+            const char* e = std::getenv("SOUFFLE_PAR_CLEAR");
+            return e == nullptr || std::string(e) != "0";
+        }();
+        return on;
     }
 
 private:

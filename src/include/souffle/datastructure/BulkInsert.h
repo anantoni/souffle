@@ -259,8 +259,84 @@ void gather(std::vector<Tuple>& out, std::vector<std::vector<std::vector<Tuple>>
     }
 }
 
+/** Comparators with an order-preserving integer key: static sort_key(t), has_sort_key. */
+template <class Cmp, class = void>
+struct HasSortKey : std::false_type {};
+template <class Cmp>
+struct HasSortKey<Cmp, std::void_t<decltype(Cmp::has_sort_key), typename Cmp::sort_key_type>>
+        : std::bool_constant<Cmp::has_sort_key> {};
+
+/**
+ * LSD radix sort of run by Cmp::sort_key, 8-bit digits; digits that are equal in all keys are
+ * skipped. Stable, so it orders ties like any sort by the key; tmp is scratch space.
+ */
+template <class Tuple, class Cmp>
+void radixSort(std::vector<Tuple>& run, std::vector<Tuple>& tmp) {
+    using K = typename Cmp::sort_key_type;
+    constexpr std::size_t D = sizeof(K);
+    const std::size_t n = run.size();
+    std::vector<std::uint32_t> hist(D * 256, 0);
+    for (const Tuple& t : run) {
+        K k = Cmp::sort_key(t);
+        for (std::size_t d = 0; d < D; d++) {
+            hist[d * 256 + static_cast<std::size_t>(k & 0xFF)]++;
+            k >>= 8;
+        }
+    }
+    tmp.resize(n);
+    Tuple* src = run.data();
+    Tuple* dst = tmp.data();
+    for (std::size_t d = 0; d < D; d++) {
+        std::uint32_t* h = &hist[d * 256];
+        bool constant = false;
+        for (std::size_t b = 0; b < 256; b++) {
+            if (h[b] == n) {
+                constant = true;
+                break;
+            }
+            if (h[b] != 0) {
+                break;
+            }
+        }
+        if (constant) {
+            continue;
+        }
+        std::uint32_t sum = 0;
+        for (std::size_t b = 0; b < 256; b++) {
+            const std::uint32_t c = h[b];
+            h[b] = sum;
+            sum += c;
+        }
+        const unsigned shift = static_cast<unsigned>(8 * d);
+        for (std::size_t i = 0; i < n; i++) {
+            const auto b = static_cast<std::size_t>((Cmp::sort_key(src[i]) >> shift) & 0xFF);
+            dst[h[b]++] = src[i];
+        }
+        std::swap(src, dst);
+    }
+    if (src != run.data()) {
+        run.swap(tmp);
+    }
+}
+
+/** Radix sort for keyed comparators (env SOUFFLE_BULK_RADIX=0: off). */
+inline bool radixOn() {
+    static const bool v = [] {
+        const char* e = std::getenv("SOUFFLE_BULK_RADIX");
+        return e == nullptr || std::string(e) != "0";
+    }();
+    return v;
+}
+
 template <class Tuple, class Cmp>
 void sortRun(std::vector<Tuple>& run, const Cmp& cmp) {
+    if constexpr (HasSortKey<Cmp>::value) {
+        if (run.size() >= 256 && run.size() < (std::size_t(1) << 32) && radixOn()) {
+            std::vector<Tuple> tmp;
+            radixSort<Tuple, Cmp>(run, tmp);
+            return;
+        }
+    }
     std::sort(run.begin(), run.end(), [&](const Tuple& a, const Tuple& b) { return cmp.less(a, b); });
 }
 

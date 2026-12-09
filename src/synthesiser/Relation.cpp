@@ -337,6 +337,30 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
             };
             geneq(0);
             decl << ";\n }\n";
+            // an unsigned integer key in the same order (up to 4 integer columns, 32-bit domain):
+            // lets bulk inserts sort with a radix sort (souffle/datastructure/BulkInsert.h)
+            bool keyable = bound >= 1 && bound <= 4;
+            for (std::size_t i = 0; i < bound && keyable; i++) {
+                keyable = typecasts[ind[i]] != "ramBitCast<RamFloat>";
+            }
+            if (keyable) {
+                const char* kt = bound <= 2 ? "std::uint64_t" : "unsigned __int128";
+                decl << "static constexpr bool has_sort_key = sizeof(RamDomain) == 4;\n";
+                decl << "using sort_key_type = " << kt << ";\n";
+                decl << "static sort_key_type sort_key(const t_tuple& t) {\n";
+                decl << "return ";
+                for (std::size_t i = 0; i < bound; i++) {
+                    std::size_t attrib = ind[i];
+                    const bool isSigned = typecasts[attrib] == "ramBitCast<RamSigned>";
+                    if (i > 0) {
+                        decl << " | ";
+                    }
+                    decl << "(static_cast<sort_key_type>(static_cast<std::uint32_t>(ramBitCast<RamUnsigned>(t["
+                         << attrib << "]))" << (isSigned ? " ^ 0x80000000u" : "") << ") << "
+                         << 32 * (bound - 1 - i) << ")";
+                }
+                decl << ";\n}\n";
+            }
             decl << "};\n";
         };
 
@@ -604,11 +628,11 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     def << "return ind_" << masterIndex << ".getChunks(400);\n";
     def << "}\n";
 
-    // purge method
+    // purge method (big B-trees are freed by parallel tasks, see btree::clearParallel)
     decl << "void purge();\n";
     def << "void Type::purge() {\n";
     for (std::size_t i = 0; i < numIndexes; i++) {
-        def << "ind_" << i << ".clear();\n";
+        def << "ind_" << i << (hasErase ? ".clear();\n" : ".clearParallel();\n");
     }
     if (dupSet) {
         def << "dupSet.clear();\n";
