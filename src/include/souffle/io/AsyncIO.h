@@ -138,14 +138,16 @@ public:
 
     /**
      * Number of IO threads: `requested` if positive, otherwise the SOUFFLE_IO_JOBS
-     * environment variable, otherwise 1; at most the number of CPUs the process may run on
-     * (its affinity mask). Always 1 without OpenMP, because the symbol table is then not
-     * thread-safe.
+     * environment variable, otherwise 1; but not more than the number of CPUs the process
+     * may run on (its affinity mask), or 2 if that is less. Always 1 without OpenMP, because
+     * the symbol table is then not thread-safe.
      *
-     * More IO threads than CPUs only take turns on the same CPUs: on one CPU, 16 IO threads
-     * made a run slower (load, format and evaluation share the CPU) and kept their blocks and
-     * allocator caches resident (Doop, one core: 86.7 s and 3.7 GB, against 76.7 s and
-     * 2.9 GB with one IO thread). SOUFFLE_IO_JOBS_CAP=0 turns the cap off (old behaviour).
+     * More IO threads than CPUs only take turns on the same CPUs and keep their blocks and
+     * allocator caches resident. Two threads, not one, keep the sorted symbol ids of
+     * parallel loading (see docs/parallel-io.md), which made evaluation faster. Doop on one
+     * core, io-jobs 16 / 2 / 1: avrora 89.9 s 3.7 GB / 88.9 s 3.0 GB / 81.7 s 2.9 GB,
+     * h2 1cs 945 s 46.1 GB / 940 s 45.2 GB / 1042 s 44.6 GB.
+     * SOUFFLE_IO_JOBS_CAP=0 turns the cap off (old behaviour).
      */
     static std::size_t resolveJobs(std::size_t requested) {
 #ifdef IS_PARALLEL
@@ -159,7 +161,7 @@ public:
                 jobs = static_cast<std::size_t>(n);
             }
         }
-        return std::min(jobs, cpusAvailable());
+        return std::min(jobs, std::max<std::size_t>(2, cpusAvailable()));
 #else
         (void)requested;
         return 1;

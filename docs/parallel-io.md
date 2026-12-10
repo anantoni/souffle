@@ -21,7 +21,8 @@ thread-safe and IO always runs on one thread. Embedded programs
 (`SouffleProgram`) have `setNumIOJobs(n)`.
 
 The number of IO threads is at most the number of CPUs in the process's
-affinity mask (`taskset`, cgroup cpusets): more IO threads than CPUs only take
+affinity mask (`taskset`, cgroup cpusets), but at least 2 when more were asked
+for (2 threads keep the sorted symbol ids): more IO threads than CPUs only take
 turns on the same CPUs. `SOUFFLE_IO_JOBS_CAP=0` turns this cap off.
 
 `SOUFFLE_IO_STATS=1` prints one line of timing totals at the end of a run:
