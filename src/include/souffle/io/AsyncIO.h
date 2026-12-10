@@ -52,12 +52,16 @@
 #include <mutex>
 #include <set>
 #include <iterator>
+#include <limits>
 #include <unordered_set>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 namespace souffle {
 
@@ -134,26 +138,51 @@ public:
 
     /**
      * Number of IO threads: `requested` if positive, otherwise the SOUFFLE_IO_JOBS
-     * environment variable, otherwise 1. Always 1 without OpenMP, because the
-     * symbol table is then not thread-safe.
+     * environment variable, otherwise 1; at most the number of CPUs the process may run on
+     * (its affinity mask). Always 1 without OpenMP, because the symbol table is then not
+     * thread-safe.
+     *
+     * More IO threads than CPUs only take turns on the same CPUs: on one CPU, 16 IO threads
+     * made a run slower (load, format and evaluation share the CPU) and kept their blocks and
+     * allocator caches resident (Doop, one core: 86.7 s and 3.7 GB, against 76.7 s and
+     * 2.9 GB with one IO thread). SOUFFLE_IO_JOBS_CAP=0 turns the cap off (old behaviour).
      */
     static std::size_t resolveJobs(std::size_t requested) {
 #ifdef IS_PARALLEL
+        std::size_t jobs = 1;
         if (requested > 0) {
-            return requested;
-        }
-        if (const char* env = std::getenv("SOUFFLE_IO_JOBS")) {
+            jobs = requested;
+        } else if (const char* env = std::getenv("SOUFFLE_IO_JOBS")) {
             char* end = nullptr;
             const long n = std::strtol(env, &end, 10);
             if (end != env && *end == '\0' && n > 0) {
-                return static_cast<std::size_t>(n);
+                jobs = static_cast<std::size_t>(n);
             }
         }
-        return 1;
+        return std::min(jobs, cpusAvailable());
 #else
         (void)requested;
         return 1;
 #endif
+    }
+
+    /** CPUs in the process's affinity mask (no limit if unknown or SOUFFLE_IO_JOBS_CAP=0). */
+    static std::size_t cpusAvailable() {
+        const char* cap = std::getenv("SOUFFLE_IO_JOBS_CAP");
+        if (cap != nullptr && std::string(cap) == "0") {
+            return std::numeric_limits<std::size_t>::max();
+        }
+#ifdef __linux__
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+            const int n = CPU_COUNT(&mask);
+            if (n > 0) {
+                return static_cast<std::size_t>(n);
+            }
+        }
+#endif
+        return std::numeric_limits<std::size_t>::max();
     }
 
     /** Symbols to reserve in the symbol table before parallel loading (SOUFFLE_SYMBOL_RESERVE). */
