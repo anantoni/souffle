@@ -272,6 +272,8 @@ public:
         minHit = mh != nullptr ? std::strtod(mh, nullptr) : 0.50;
         const char* ps = std::getenv("SOUFFLE_BATCH_SKIP_STATS");
         printStats = ps != nullptr && std::strcmp(ps, "0") != 0;
+        const char* tr = std::getenv("SOUFFLE_BATCH_SKIP_TRACE");
+        trace = tr != nullptr && std::strcmp(tr, "0") != 0;
         BS_PROF(noSkip = std::getenv("SOUFFLE_BATCH_SKIP_PROF_NOSKIP") != nullptr;)
         if (!on.load()) {
             decided.store(2);  // switched off at run time: never probe
@@ -393,6 +395,10 @@ public:
         ls.pendActs = ls.pendHits = ls.pendElems = ls.pendSkipped = 0;
         if ((a >= minActs && static_cast<double>(k) < exitHit * static_cast<double>(e)) ||
                 (zeroActs != 0 && a >= zeroActs && k == 0)) {
+            if (trace) {
+                inqCause.store((a >= minActs && static_cast<double>(k) < exitHit * static_cast<double>(e)) ? 1 : 2);
+                inqActs.store(a);
+            }
             if (exitFinal) {
                 decided.store(2);  // never-fires exit: off for good
             } else {
@@ -457,13 +463,38 @@ public:
      *    1024). Tables are kept while off, so a probe still finds the claims of earlier skipping periods.
      */
     void endQuery() {
+        endQueryImpl();
+        if (trace) {
+            std::fprintf(stderr, "bs-trace %s q=%llu act=%llu elems=%llu skipped=%llu was=%d now=%d why=%d inq_acts=%llu\n",
+                    name.c_str(), (unsigned long long)queries, (unsigned long long)tQa, (unsigned long long)tQe,
+                    (unsigned long long)tQs, tWas ? 1 : 0, active() ? 1 : 0, tWhy, (unsigned long long)inqActs.load());
+            inqActs.store(0);
+        }
+    }
+
+    void endQueryImpl() {
         queries++;
         const uint64_t qe = st.skippedElems + st.performedElems - lastElems;
         const uint64_t qs = st.skippedElems - lastSkipped;
+        tQe = qe;
+        tQs = qs;
         lastElems = st.skippedElems + st.performedElems;
         lastSkipped = st.skippedElems;
         const bool wasSkipping = active() || exitPending.load();
+        const uint64_t qa = st.acts - lastActsT;
+        lastActsT = st.acts;
+        int why = 0;  // trace: 1/2 in-query (minActs/zero), 3 enough+exitHit, 4 zero at end, 5 minHit off, 6 reprobe
+        if (trace && exitPending.load()) {
+            why = inqCause.load();
+        }
         bool stop = false;  // never-fires stop, back-off mode
+        tQa = qa;
+        tWas = wasSkipping;
+        struct WhySet {
+            int& w;
+            int& o;
+            ~WhySet() { o = w; }
+        } whySet{why, tWhy};
         if (decided.load() != 2 && (wasSkipping || exitFinal)) {
             // the old policy (exitFinal) judges the whole run so far; the back-off judges the window
             const uint64_t wActs = st.acts - winActs0;
@@ -478,6 +509,9 @@ public:
             // rule skipped exitHit (10%) of its matches, a window of 1000 activations without a
             // single skip would be very unlikely, so the never-fires verdict needs no more evidence.
             const bool zeroHit = zeroActs != 0 && wActs >= zeroActs && st.skippedElems == winSkipped0;
+            if (trace && why == 0) {
+                why = (enough && skipped < exitHit * elems) ? 3 : (zeroHit ? 4 : 0);
+            }
             if (exitPending.exchange(false) || (enough && skipped < exitHit * elems) || zeroHit) {
                 if (exitFinal) {
                     decided.store(2);
@@ -517,6 +551,7 @@ public:
                 switchOff();
             } else if (st.acts >= minActs && probeQueries >= probeLen) {
                 if (recentSkipped < minHit * recentElems) {
+                    why = 5;
                     on.store(false);
                     switchOff();
                 } else {
@@ -529,6 +564,7 @@ public:
                 probeQueries = 0;
                 recentElems = recentSkipped = 0;
                 reprobes++;
+                why = 6;
                 if (!exitFinal) {
                     // new probe window for the never-fires check
                     winActs0 = st.acts;
@@ -721,6 +757,7 @@ private:
         disabledAt = 0;
         decided.store(0);
         lastElems = lastSkipped = skipQueries = plainQueries = probeQueries = offQueries = 0;
+        lastActsT = 0;
         switchesOff = reprobes = 0;
         reprobeWait = reprobe;
         exitPending.store(false);
@@ -802,7 +839,13 @@ private:
     uint64_t minQueries = 32;
     double exitHit = 0.10;
     bool exitFinal = false;              // SOUFFLE_BATCH_SKIP_EXIT=final: never-fires stop is for good
-    std::atomic<bool> exitPending{false};  // set inside a query by the never-fires check (back-off mode)
+    std::atomic<bool> exitPending{false};
+    bool trace = false;  // SOUFFLE_BATCH_SKIP_TRACE: one line per query on stderr
+    std::atomic<int> inqCause{0};
+    std::atomic<uint64_t> inqActs{0};
+    uint64_t lastActsT = 0, tQa = 0, tQe = 0, tQs = 0;
+    bool tWas = false;
+    int tWhy = 0;  // set inside a query by the never-fires check (back-off mode)
     // current probe window (since the rule last switched on): counters at its start
     uint64_t winActs0 = 0, winElems0 = 0, winSkipped0 = 0;
     uint64_t exits = 0;  // never-fires stops (back-off mode)
