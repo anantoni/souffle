@@ -21,6 +21,7 @@
 #include "souffle/utility/ContainerUtil.h"
 #include "souffle/utility/MiscUtil.h"
 #include "souffle/utility/ParallelUtil.h"
+#include <atomic>
 #ifdef USE_LIBZ
 #include "souffle/io/gzfstream.h"
 #endif
@@ -82,6 +83,22 @@ protected:
     std::vector<FastNode> fastNodes;
     std::vector<int> fastCols;  // node of each column
     bool fastFormat = false;
+    // largest average bytes per row of a block formatted so far (0: none yet)
+    mutable std::atomic<std::size_t> rowBytes{0};
+
+    /**
+     * Text reserved for a block: rowBytes (plus 1/16) per row, once a block has been
+     * formatted; 16 characters per value before that. SOUFFLE_IO_FORMAT_RESERVE=fixed: always
+     * 16 characters per value (old behaviour; rows of long symbols then grow the text by
+     * doubling, so up to half of it stays unused).
+     */
+    static bool adaptiveReserve() {
+        static const bool enabled = []() {
+            const char* v = std::getenv("SOUFFLE_IO_FORMAT_RESERVE");
+            return v == nullptr || std::string(v) != "fixed";
+        }();
+        return enabled;
+    }
 
     static bool fastFormatEnabled() {
         static const bool enabled = []() {
@@ -193,7 +210,8 @@ protected:
 
     void formatBlockFast(Block& block) const {
         std::string out;
-        out.reserve(block.rows * (16 * arity + 1));
+        const std::size_t seen = adaptiveReserve() ? rowBytes.load(std::memory_order_relaxed) : 0;
+        out.reserve(block.rows * (seen > 0 ? seen + seen / 16 + 1 : 16 * arity + 1));
         const RamDomain* row = block.data.data();
         for (std::size_t i = 0; i < block.rows; ++i, row += arity) {
             appendFast(out, fastCols[0], row[0]);
@@ -202,6 +220,12 @@ protected:
                 appendFast(out, fastCols[col], row[col]);
             }
             out.push_back('\n');
+        }
+        if (block.rows > 0) {
+            const std::size_t perRow = (out.size() + block.rows - 1) / block.rows;
+            std::size_t cur = rowBytes.load(std::memory_order_relaxed);
+            while (perRow > cur && !rowBytes.compare_exchange_weak(cur, perRow, std::memory_order_relaxed)) {
+            }
         }
         block.text = std::move(out);
         std::vector<RamDomain>().swap(block.data);

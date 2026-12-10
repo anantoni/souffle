@@ -50,6 +50,83 @@
 
 namespace souffle {
 
+/**
+ * Bytes of IO blocks in flight (read or copied, being parsed or formatted, waiting to be
+ * inserted or written) of all block loads and stores of the process together. Each load or
+ * store may always hold OWN blocks; beyond that a block is charged its (estimated) size and
+ * waits, or the caller first finishes its own oldest block, while the total is over the limit.
+ * Without it each load and store kept up to 2 * pool size + 2 blocks: for a pool of 16 threads
+ * the loads at the start held several GB of 4 MB input blocks, and one store of rows with long
+ * symbols held over 1 GB of formatted text. With large OS pages (mimalloc) that memory, freed
+ * on the IO threads, mostly stays resident for the rest of the run.
+ * SOUFFLE_IO_BLOCK_BUDGET_MB: the limit in MiB (default 256); 0 = no shared limit (old
+ * behaviour: only the per-load and per-store limit of 2 * pool size + 2 blocks).
+ */
+class IOBlockBudget {
+public:
+    static constexpr std::size_t OWN = 2;
+
+    static IOBlockBudget& instance() {
+        static IOBlockBudget budget;
+        return budget;
+    }
+
+    /** The limit in bytes; 0 = no shared limit. */
+    static std::size_t limit() {
+        static const std::size_t bytes = []() -> std::size_t {
+            const char* v = std::getenv("SOUFFLE_IO_BLOCK_BUDGET_MB");
+            const long mb = v != nullptr && *v != '\0' ? std::atol(v) : 256;
+            return mb > 0 ? static_cast<std::size_t>(mb) << 20 : 0;
+        }();
+        return bytes;
+    }
+
+    /** Charge n bytes if they fit (true). */
+    bool tryAcquire(std::size_t lim, std::size_t n) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (fits(lim, n)) {
+            used += n;
+            return true;
+        }
+        return false;
+    }
+
+    /** Wait until n bytes fit (true, charged) or until stop() holds (false, nothing charged). */
+    template <typename P>
+    bool acquireOr(std::size_t lim, std::size_t n, P stop) {
+        std::unique_lock<std::mutex> lock(mutex);
+        changed.wait(lock, [&] { return fits(lim, n) || stop(); });
+        if (fits(lim, n)) {
+            used += n;
+            return true;
+        }
+        return false;
+    }
+
+    void release(std::size_t n) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            used -= n;
+        }
+        changed.notify_all();
+    }
+
+    /** Wake the waiters after a change of their stop condition. */
+    void poke() {
+        { std::lock_guard<std::mutex> lock(mutex); }
+        changed.notify_all();
+    }
+
+private:
+    bool fits(std::size_t lim, std::size_t n) const {
+        return used == 0 || used + n <= lim;
+    }
+
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::size_t used = 0;
+};
+
 class IOPool {
 public:
     class Task {

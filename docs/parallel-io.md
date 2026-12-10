@@ -70,6 +70,18 @@ splits it into blocks that the other IO threads process in parallel:
   parallel and written in order; the columns of a batch are encoded and
   compressed on an Arrow pool of `io-jobs` threads (`use_threads`).
 
+Memory of blocks. All block loads and stores of a run share one limit on the
+bytes of their blocks in flight (read or copied, being parsed or formatted,
+waiting to be inserted or written): `SOUFFLE_IO_BLOCK_BUDGET_MB` (default 256;
+0 = no shared limit). Each load or store may always keep two blocks; beyond
+that a load first inserts its own oldest block and a store waits for its
+writer. Before, each load and store kept up to 2 x io-jobs + 2 blocks, so the
+loads at the start held several GB of 4 MB blocks, and one output with long
+symbols (65536 rows of 560 bytes, 37 MB per block) held over 1 GB of text. A
+CSV block's text is reserved from the largest row size of the blocks formatted
+so far (`SOUFFLE_IO_FORMAT_RESERVE=fixed`: 16 characters per value, as before;
+wider rows then grow the text by doubling).
+
 ## Symbol table
 
 Loading is mostly symbol interning. IO threads use their own lanes of the

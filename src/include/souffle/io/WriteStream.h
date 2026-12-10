@@ -21,6 +21,7 @@
 #include "souffle/io/SerialisationStream.h"
 #include "souffle/utility/MiscUtil.h"
 #include "souffle/utility/json11.h"
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -284,6 +285,7 @@ protected:
         std::size_t rows = 0;
         std::string text;               // formatted output (text formats)
         std::shared_ptr<void> payload;  // formatted output (other formats)
+        std::size_t budgetBytes = 0;    // bytes charged to IOBlockBudget (writeAllBlocks)
     };
 
     template <typename S, typename = void>
@@ -474,6 +476,14 @@ protected:
         double wWrite = 0, wWaitFormat = 0, wWaitQueue = 0, pBlocked = 0;
         std::atomic<std::uint64_t> fmtNanos{0};
         std::uint64_t bytes = 0, rowsTotal = 0, blocks = 0;
+        // shared limit of bytes in flight over all loads and stores (see IOBlockBudget)
+        IOBlockBudget& budget = IOBlockBudget::instance();
+        const std::size_t budgetLimit = IOBlockBudget::limit();
+        std::atomic<std::size_t> ownCount{0};  // inFlight.size(), readable without `mutex`
+        // estimated bytes of a block until formatted: copied values plus the formatted text
+        // (largest formatted block of this store so far; before that 16 characters per value)
+        std::atomic<std::size_t> blockBytes{rowsPerBlock * arity * (sizeof(RamDomain) + 16)};
+        std::atomic<bool> failedFlag{false};   // writerFailed, readable without `mutex`
 
         std::thread writer([&]() {
             try {
@@ -508,14 +518,27 @@ protected:
                     {
                         std::lock_guard<std::mutex> lock(mutex);
                         inFlight.pop_front();
+                        ownCount.store(inFlight.size());
                     }
                     changed.notify_all();
+                    if (entry.first->budgetBytes > 0) {
+                        budget.release(entry.first->budgetBytes);
+                        entry.first->budgetBytes = 0;
+                    } else if (budgetLimit > 0) {
+                        budget.poke();
+                    }
                 }
             } catch (...) {
-                std::lock_guard<std::mutex> lock(mutex);
-                writerError = std::current_exception();
-                writerFailed = true;
-                changed.notify_all();
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    writerError = std::current_exception();
+                    writerFailed = true;
+                    failedFlag.store(true);
+                    changed.notify_all();
+                }
+                if (budgetLimit > 0) {
+                    budget.poke();
+                }
             }
         });
 
@@ -541,10 +564,34 @@ protected:
         };
         // queue a block for formatting and writing; false if the writer has failed
         auto submit = [&](std::shared_ptr<Block> block) {
+            if (budgetLimit > 0 && ownCount.load() >= IOBlockBudget::OWN) {
+                const std::size_t n = std::max<std::size_t>(blockBytes.load(), 1);
+                if (budget.tryAcquire(budgetLimit, n)) {
+                    block->budgetBytes = n;
+                } else {
+                    // all queued blocks formatted first: the writer can always make progress
+                    const auto t0 = StatsClock::now();
+                    helpFormat();
+                    if (budget.acquireOr(budgetLimit, n, [&] {
+                            return ownCount.load() < IOBlockBudget::OWN || failedFlag.load();
+                        })) {
+                        block->budgetBytes = n;
+                    }
+                    if (stats) {
+                        pBlocked += since(t0);
+                    }
+                }
+            }
             auto task = pool.submit(
-                    [this, block, stats, &fmtNanos]() {
+                    [this, block, stats, &fmtNanos, &blockBytes]() {
                         const auto t0 = StatsClock::now();
+                        const std::size_t copied = block->data.capacity() * sizeof(RamDomain);
                         formatBlock(*block);
+                        const std::size_t formatted = copied + block->text.capacity();
+                        std::size_t seen = blockBytes.load(std::memory_order_relaxed);
+                        while (formatted > seen &&
+                                !blockBytes.compare_exchange_weak(seen, formatted, std::memory_order_relaxed)) {
+                        }
                         if (stats) {
                             fmtNanos += static_cast<std::uint64_t>(
                                     std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -560,6 +607,7 @@ protected:
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 inFlight.emplace_back(std::move(block), std::move(task));
+                ownCount.store(inFlight.size());
             }
             changed.notify_all();
             while (true) {
@@ -617,6 +665,11 @@ protected:
         writer.join();
         for (auto& entry : inFlight) {
             pool.wait(entry.second);
+            if (entry.first->budgetBytes > 0) {
+                // not written (the writer failed)
+                budget.release(entry.first->budgetBytes);
+                entry.first->budgetBytes = 0;
+            }
         }
         if (stats && rowsTotal >= 1000000) {
             const double total = since(tStart);

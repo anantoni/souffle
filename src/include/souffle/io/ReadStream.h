@@ -23,6 +23,7 @@
 #include "souffle/utility/MiscUtil.h"
 #include "souffle/utility/StringUtil.h"
 #include "souffle/utility/json11.h"
+#include <algorithm>
 #include <cctype>
 #include <cstddef>
 #include <cstdlib>
@@ -63,6 +64,7 @@ protected:
         std::vector<RamDomain> data;   // rows * width values, row-major
         std::size_t rows = 0;
         std::shared_ptr<void> payload;  // raw input (other formats)
+        std::size_t budgetBytes = 0;    // bytes charged to IOBlockBudget (readAllBlocks)
     };
 
     /**
@@ -105,6 +107,15 @@ protected:
         // part of it) and the B-tree's optimistic locking shows up under ThreadSanitizer.
         const bool insertInTasks = parallelInsert();
         std::deque<std::pair<std::shared_ptr<Block>, IOPool::TaskPtr>> inFlight;
+        // shared limit of bytes in flight over all loads and stores (see IOBlockBudget)
+        IOBlockBudget& budget = IOBlockBudget::instance();
+        const std::size_t budgetLimit = IOBlockBudget::limit();
+        auto releaseBudget = [&budget](Block& block) {
+            if (block.budgetBytes > 0) {
+                budget.release(block.budgetBytes);
+                block.budgetBytes = 0;
+            }
+        };
         auto insertRows = [&relation, width](Block& block) {
             for (std::size_t i = 0; i < block.rows; ++i) {
                 const RamDomain* ramDomain = block.data.data() + i * width;
@@ -122,12 +133,24 @@ protected:
             if (!insertInTasks) {
                 insertRows(*block);
             }
+            releaseBudget(*block);
         };
         try {
             while (true) {
                 auto block = std::make_shared<Block>();
                 if (!nextBlock(*block)) {
                     break;
+                }
+                if (budgetLimit > 0) {
+                    // the input text and the parsed values (at most two per character)
+                    const std::size_t n = std::max<std::size_t>(3 * block->text.size(), 1);
+                    // over the shared limit: finish this load's own oldest blocks first
+                    while (inFlight.size() >= IOBlockBudget::OWN && !budget.tryAcquire(budgetLimit, n)) {
+                        insertFront();
+                    }
+                    if (inFlight.size() >= IOBlockBudget::OWN) {
+                        block->budgetBytes = n;
+                    }
                 }
                 auto task = pool.submit(
                         [this, block, insertInTasks, &insertRows]() {
@@ -149,6 +172,7 @@ protected:
             // block tasks refer to this stream: wait for them before unwinding
             for (auto& entry : inFlight) {
                 pool.wait(entry.second);
+                releaseBudget(*entry.first);
             }
             throw;
         }
