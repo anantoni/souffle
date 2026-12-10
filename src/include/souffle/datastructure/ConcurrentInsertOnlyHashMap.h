@@ -93,20 +93,14 @@ public:
     using self_type = ConcurrentInsertOnlyHashMap<Key, T, Hash, KeyEqual, KeyFactory>;
     using lane_id = typename LanesPolicy::lane_id;
 
+    /**
+     * A node of the map (the element of a bucket list). It has no virtual functions: with the
+     * key hash, a vtable pointer makes a std::string node 64 bytes, which glibc malloc puts in an
+     * 80-byte chunk (56 bytes: a 64-byte chunk), 16 MB more per million symbols.
+     */
     class Node {
     public:
-        virtual ~Node() {}
-        virtual const value_type& value() const = 0;
-        virtual const key_type& key() const = 0;
-        virtual const mapped_type& mapped() const = 0;
-    };
-
-private:
-    // Each bucket of the hash-map is a linked list.
-    struct BucketList : Node {
-        virtual ~BucketList() {}
-
-        BucketList(const Key& K, const T& V, BucketList* N) : Value(K, V), Next(N) {}
+        Node(const Key& K, const T& V, Node* N) : Value(K, V), Next(N) {}
 
         const value_type& value() const {
             return Value;
@@ -124,11 +118,15 @@ private:
         value_type Value;
 
         // Points to next element of the map that falls into the same bucket.
-        BucketList* Next;
+        Node* Next;
 
         // Hash of the key: compared before the keys, and reused when the map grows.
         std::size_t KeyHash = 0;
     };
+
+private:
+    // Each bucket of the hash-map is a linked list.
+    using BucketList = Node;
 
 public:
     /**
