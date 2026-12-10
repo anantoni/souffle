@@ -261,6 +261,10 @@ public:
         exitHit = envD("SOUFFLE_BATCH_SKIP_EXIT_HIT", 0.10);
         const char* za = std::getenv("SOUFFLE_BATCH_SKIP_ZERO_ACTS");
         zeroActs = za != nullptr ? std::strtoull(za, nullptr, 10) : 1000;
+        const char* iq = std::getenv("SOUFFLE_BATCH_SKIP_IN_QUERY");
+        inQuery = iq != nullptr && std::strcmp(iq, "0") != 0;
+        const char* ec = std::getenv("SOUFFLE_BATCH_SKIP_EXIT_CONFIRM");
+        exitConfirm = std::max<uint64_t>(1, ec != nullptr ? std::strtoull(ec, nullptr, 10) : 2);
         const char* xm = std::getenv("SOUFFLE_BATCH_SKIP_EXIT");
         exitFinal = xm != nullptr && std::strcmp(xm, "final") == 0;
         decay = envD("SOUFFLE_BATCH_SKIP_DECAY", 0.9);
@@ -385,14 +389,22 @@ public:
     }
 
     /**
-     * In-query adaptive check: publish a thread's recent counts; switch the rule off if it rarely hits.
-     * The counts cover the current probe window (since the rule last switched on).
+     * Publish a thread's recent counts (current probe window). With SOUFFLE_BATCH_SKIP_IN_QUERY=1 (the
+     * old policy) this also switches the rule off inside a query when it rarely hits so far. That
+     * verdict depends on which activations the threads happened to run first: early in a query few
+     * sets are claimed yet, so the share of skips seen so far is lower than the final share of the
+     * query, and the same program could stop a rule in one run and keep it in the next. By default
+     * all verdicts are taken in endQuery, on counts of whole queries, which do not depend on the
+     * thread schedule.
      */
     void publish(LocalStats& ls) {
         const uint64_t a = gActs.fetch_add(ls.pendActs, std::memory_order_relaxed) + ls.pendActs;
         const uint64_t e = gElems.fetch_add(ls.pendElems, std::memory_order_relaxed) + ls.pendElems;
         const uint64_t k = gSkipped.fetch_add(ls.pendSkipped, std::memory_order_relaxed) + ls.pendSkipped;
         ls.pendActs = ls.pendHits = ls.pendElems = ls.pendSkipped = 0;
+        if (!inQuery) {
+            return;
+        }
         if ((a >= minActs && static_cast<double>(k) < exitHit * static_cast<double>(e)) ||
                 (zeroActs != 0 && a >= zeroActs && k == 0)) {
             if (trace) {
@@ -509,10 +521,21 @@ public:
             // rule skipped exitHit (10%) of its matches, a window of 1000 activations without a
             // single skip would be very unlikely, so the never-fires verdict needs no more evidence.
             const bool zeroHit = zeroActs != 0 && wActs >= zeroActs && st.skippedElems == winSkipped0;
-            if (trace && why == 0) {
-                why = (enough && skipped < exitHit * elems) ? 3 : (zeroHit ? 4 : 0);
+            // hysteresis: the never-fires verdict (enough activations under exitHit, or no hit at all) must
+            // hold at exitConfirm consecutive query ends that saw activations, so no query is judged alone
+            bool neverFires = false;
+            if ((enough && skipped < exitHit * elems) || zeroHit) {
+                if (qa != 0 && ++exitStrikes >= exitConfirm) {
+                    neverFires = true;
+                }
+            } else {
+                exitStrikes = 0;
             }
-            if (exitPending.exchange(false) || (enough && skipped < exitHit * elems) || zeroHit) {
+            if (neverFires && why == 0) {
+                why = (enough && skipped < exitHit * elems) ? 3 : 4;
+            }
+            if (exitPending.exchange(false) || neverFires) {
+                exitStrikes = 0;
                 if (exitFinal) {
                     decided.store(2);
                 } else {
@@ -565,6 +588,7 @@ public:
                 recentElems = recentSkipped = 0;
                 reprobes++;
                 why = 6;
+                exitStrikes = 0;
                 if (!exitFinal) {
                     // new probe window for the never-fires check
                     winActs0 = st.acts;
@@ -758,6 +782,7 @@ private:
         decided.store(0);
         lastElems = lastSkipped = skipQueries = plainQueries = probeQueries = offQueries = 0;
         lastActsT = 0;
+        exitStrikes = 0;
         switchesOff = reprobes = 0;
         reprobeWait = reprobe;
         exitPending.store(false);
@@ -841,6 +866,9 @@ private:
     bool exitFinal = false;              // SOUFFLE_BATCH_SKIP_EXIT=final: never-fires stop is for good
     std::atomic<bool> exitPending{false};
     bool trace = false;  // SOUFFLE_BATCH_SKIP_TRACE: one line per query on stderr
+    bool inQuery = false;      // SOUFFLE_BATCH_SKIP_IN_QUERY=1: the old in-query never-fires stop
+    uint64_t exitConfirm = 2;  // SOUFFLE_BATCH_SKIP_EXIT_CONFIRM: query ends the never-fires verdict must hold
+    uint64_t exitStrikes = 0;  // consecutive query ends at which it held
     std::atomic<int> inqCause{0};
     std::atomic<uint64_t> inqActs{0};
     uint64_t lastActsT = 0, tQa = 0, tQe = 0, tQs = 0;

@@ -143,14 +143,26 @@ hash-only mode.
   - Verdicts need `SOUFFLE_BATCH_SKIP_MIN_ACTS` activations (default 20000).
   - Never-fires stop: a rule that skips under `SOUFFLE_BATCH_SKIP_EXIT_HIT` of
     its matches (default 10%) in the current probe window (since it last
-    switched on) stops at once. Checked after each query and inside queries
-    (each thread reports every 4096 activations), once the window has
+    switched on) stops. Checked after each query (see the hysteresis
+    below), once the window has
     `SOUFFLE_BATCH_SKIP_MIN_ACTS` activations. The stop
     is a back-off like the one below: tables are kept and the rule re-probes
     later with a fresh window. `SOUFFLE_BATCH_SKIP_EXIT=final` restores the
     old one-shot exit (judged on the whole run so far, also after
     `SOUFFLE_BATCH_SKIP_MIN_QUERIES` queries (32) with a tenth of the
     activation minimum; off for good, tables freed).
+  - All verdicts are taken between queries, on the counts of whole queries.
+    Those counts do not depend on the thread schedule: in a query every
+    distinct set is claimed once and every other activation with that set is
+    skipped, whatever the order. A check inside a query does depend on it:
+    early in a query few sets are claimed yet, so the share skipped so far is
+    lower than the final share. On Doop eclipse-1cs (16 threads) such a check
+    stopped the main points-to rule in about half of the runs and cost 14%
+    more CPU. `SOUFFLE_BATCH_SKIP_IN_QUERY=1`
+    restores the in-query check.
+  - Hysteresis: the never-fires verdict (and the zero-hit one below) must hold
+    at `SOUFFLE_BATCH_SKIP_EXIT_CONFIRM` consecutive query ends (default 2,
+    counting queries with activations), so one query is never judged alone.
   - Zero-hit stop: a probe window with `SOUFFLE_BATCH_SKIP_ZERO_ACTS`
     activations (default 1000) and not one skipped match stops the same way,
     without waiting for `SOUFFLE_BATCH_SKIP_MIN_ACTS`. A rule that skips 10% of
@@ -254,7 +266,10 @@ claim time, lock wait and intern time.
 | `SOUFFLE_BATCH_SKIP_MIN_HIT`, `_DECAY`, `_PROBE`, `_REPROBE`, `_MIN_ACTS`, `_MIN_QUERIES`, `_EXIT_HIT`, `_FIRST_MAX_ROWS` (run time) | adaptive policy, see above |
 | `SOUFFLE_BATCH_SKIP_EXIT=final` (run time) | old never-fires exit: off for good, tables freed |
 | `SOUFFLE_BATCH_SKIP_ZERO_ACTS` (run time, default 1000, 0 = off) | zero-hit stop: a probe window with this many activations and no skipped match stops at once (back-off), without waiting for `_MIN_ACTS` |
+| `SOUFFLE_BATCH_SKIP_IN_QUERY=1` (run time) | old never-fires check inside queries (depends on the thread schedule) |
+| `SOUFFLE_BATCH_SKIP_EXIT_CONFIRM` (run time, default 2) | consecutive query ends the never-fires verdict must hold |
 | `SOUFFLE_BATCH_SKIP_STATS=1` (run time) | per-rule counters on stderr |
+| `SOUFFLE_BATCH_SKIP_TRACE=1` (run time) | one line per query of each rule on stderr: activations, matches, skips, state, reason of a switch |
 | `SOUFFLE_BATCH_SKIP_REPORT=1` (souffle, when compiling) | which rule versions qualify, and why not |
 
 The interpreter does not do batch skip.
