@@ -221,7 +221,7 @@ std::string DirectRelation::getTypeNamespace() {
 
     std::stringstream res;
     res << "t_btree_";
-    res << hasErase << hasAuxiliary << hasProvenance << "_";
+    res << hasErase << hasAuxiliary << hasProvenance << (frozenLookup ? "f" : "") << "_";
     res << getTypeAttributeString(relation.getAttributeTypes(), attributesUsed);
 
     for (auto& ind : getIndices()) {
@@ -263,6 +263,9 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     const bool dupSet = supportsBulkInsert();
     if (dupSet) {
         cl.addInclude("\"souffle/datastructure/DupFilter.h\"");
+    }
+    if (frozenLookup) {
+        cl.addInclude("\"souffle/datastructure/FrozenSet.h\"");
     }
 
     // struct definition
@@ -461,6 +464,12 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     if (dupSet) {
         decl << "souffle::dup::MemberSet<t_tuple> dupSet;\n";
     }
+    if (frozenLookup) {
+        // read-only membership structure while the relation is final (FrozenSet.h)
+        decl << "souffle::frozen::Lookup<t_tuple> frozen;\n";
+        decl << "void frozenSeal() { frozen.seal(); }\n";
+        decl << "void frozenDrop() { frozen.drop(); }\n";
+    }
     decl << "struct context {\n";
     for (std::size_t i = 0; i < numIndexes; i++) {
         decl << "t_ind_" << i << "::operation_hints hints_" << i << "_lower"
@@ -470,6 +479,9 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     }
     if (dupSet) {
         decl << "souffle::dup::Probe dupProbe;\n";
+    }
+    if (frozenLookup) {
+        decl << "souffle::frozen::Probe frozenProbe;\n";
     }
     decl << "};\n";
     def << "using context = Type::context;\n";
@@ -542,6 +554,10 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     // contains methods
     decl << "bool contains(const t_tuple& t, context& h) const;\n";
     def << "bool Type::contains(const t_tuple& t, context& h) const {\n";
+    if (frozenLookup) {
+        def << "{ const int fz = frozen.lookup(t, ind_" << masterIndex << ", h.frozenProbe);\n";
+        def << "if (fz >= 0) return fz != 0; }\n";
+    }
     if (dupSet) {
         def << "return dupSet.lookup(t, ind_" << masterIndex << ", h.hints_" << masterIndex
             << "_lower, h.dupProbe);\n";
@@ -688,6 +704,9 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     }
     if (dupSet) {
         def << "dupSet.clear();\n";
+    }
+    if (frozenLookup) {
+        def << "frozen.drop();\n";
     }
     def << "}\n";
 

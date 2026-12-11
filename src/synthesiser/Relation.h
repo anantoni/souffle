@@ -76,6 +76,20 @@ public:
         return false;
     }
 
+    /**
+     * Names of the relations whose exact lookups may use a read-only membership structure
+     * (souffle/datastructure/FrozenSet.h). Filled by the Synthesiser before code generation.
+     */
+    static std::set<std::string>& frozenLookupNames() {
+        static std::set<std::string> names;
+        return names;
+    }
+
+    /** Whether the generated type has frozenSeal()/frozenDrop() and frozen lookups. */
+    virtual bool hasFrozenLookup() const {
+        return false;
+    }
+
     /** Factory method to generate a SynthesiserRelation */
     static Own<Relation> getSynthesiserRelation(
             const ram::Relation& ramRel, const ram::analysis::IndexCluster& indexSelection);
@@ -125,7 +139,7 @@ public:
     DirectRelation(const ram::Relation& ramRel, const ram::analysis::IndexCluster& indexSelection,
             bool hasAuxiliary, bool hasProvenance, bool hasErase)
             : Relation(ramRel, indexSelection), hasAuxiliary(hasAuxiliary), hasProvenance(hasProvenance),
-              hasErase(hasErase) {}
+              hasErase(hasErase), frozenLookup(computeFrozenLookup()) {}
 
     void computeIndices() override;
     std::string getTypeNamespace();
@@ -136,10 +150,28 @@ public:
         return !hasAuxiliary && !hasProvenance && !hasErase && getArity() > 0;
     }
 
+    bool hasFrozenLookup() const override {
+        return frozenLookup;
+    }
+
 private:
+    /** Plain set semantics, no float column (lookups compare bitwise), and chosen by the Synthesiser. */
+    bool computeFrozenLookup() const {
+        if (hasAuxiliary || hasProvenance || hasErase || getArity() == 0) {
+            return false;
+        }
+        for (const auto& ty : relation.getAttributeTypes()) {
+            if (!ty.empty() && ty[0] == 'f') {
+                return false;
+            }
+        }
+        return frozenLookupNames().count(relation.getName()) > 0;
+    }
+
     const bool hasAuxiliary;
     const bool hasProvenance;
     const bool hasErase;
+    const bool frozenLookup;
 };
 
 class IndirectRelation : public Relation {

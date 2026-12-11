@@ -4529,6 +4529,93 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
 
     std::map<std::string, std::string> relationTypes;
 
+    // Frozen lookups (souffle/datastructure/FrozenSet.h). A relation that is the target of an
+    // exact all-column existence check in a subroutine that does not write it is final while
+    // that subroutine runs: by stratification all its writes happen in subroutines that run
+    // before. That subroutine seals the relation at its start (exact lookups may then use a
+    // read-only membership structure); every subroutine that writes it drops the structure at
+    // its start, and so do purge() and the end of the run. Writes: Insert (and GuardedInsert),
+    // Erase, Swap and MergeExtend (both sides), IO other than output. A subroutine with a Call
+    // seals nothing; a relation written by the main program outside subroutines gets nothing.
+    // SOUFFLE_FROZEN_LOOKUP=0 (at compile time) turns this off.
+    std::map<std::string, std::set<std::string>> frozenSealIn;  // subroutine -> relations
+    std::map<std::string, std::set<std::string>> frozenDropIn;  // subroutine -> relations
+    std::set<std::string> frozenRels;
+    {
+        auto& names = Relation::frozenLookupNames();
+        names.clear();
+        const char* fe = std::getenv("SOUFFLE_FROZEN_LOOKUP");
+        const bool fzOn = !(fe != nullptr && std::string(fe) == "0") && !glb.config().has("provenance");
+        auto writesOf = [&](const Node& n, bool& hasCall) {
+            std::set<std::string> w;
+            visit(n, [&](const Insert& x) { w.insert(x.getRelation()); });
+            visit(n, [&](const Erase& x) { w.insert(x.getRelation()); });
+            visit(n, [&](const Swap& x) {
+                w.insert(x.getFirstRelation());
+                w.insert(x.getSecondRelation());
+            });
+            visit(n, [&](const MergeExtend& x) {
+                w.insert(x.getFirstRelation());
+                w.insert(x.getSecondRelation());
+            });
+            visit(n, [&](const IO& x) {
+                if (x.get("operation") != "output") {
+                    w.insert(x.getRelation());
+                }
+            });
+            visit(n, [&](const Call&) { hasCall = true; });
+            return w;
+        };
+        if (fzOn) {
+            bool mainCall = false;
+            const auto mainWrites = writesOf(prog.getMain(), mainCall);
+            std::map<std::string, std::set<std::string>> cand;
+            std::map<std::string, std::set<std::string>> writes;
+            for (auto& sub : prog.getSubroutines()) {
+                bool hasCall = false;
+                writes[sub.first] = writesOf(*sub.second, hasCall);
+                if (hasCall) {
+                    continue;
+                }
+                visit(*sub.second, [&](const ExistenceCheck& x) {
+                    if (idxAnalysis.isTotalSignature(&x) && writes[sub.first].count(x.getRelation()) == 0 &&
+                            mainWrites.count(x.getRelation()) == 0) {
+                        cand[sub.first].insert(x.getRelation());
+                        names.insert(x.getRelation());
+                    }
+                });
+            }
+            // keep the relations whose generated type supports it (plain set, no float column)
+            for (const auto& name : std::set<std::string>(names)) {
+                const ram::Relation* rel = nullptr;
+                for (auto r : prog.getRelations()) {
+                    if (r->getName() == name) {
+                        rel = r;
+                    }
+                }
+                if (rel != nullptr &&
+                        Relation::getSynthesiserRelation(*rel, idxAnalysis.getIndexSelection(name))
+                                ->hasFrozenLookup()) {
+                    frozenRels.insert(name);
+                } else {
+                    names.erase(name);
+                }
+            }
+            for (auto& sub : prog.getSubroutines()) {
+                for (const auto& r : cand[sub.first]) {
+                    if (frozenRels.count(r) > 0) {
+                        frozenSealIn[sub.first].insert(r);
+                    }
+                }
+                for (const auto& r : writes[sub.first]) {
+                    if (frozenRels.count(r) > 0) {
+                        frozenDropIn[sub.first].insert(r);
+                    }
+                }
+            }
+        }
+    }
+
     // synthesise data-structures for relations
     for (auto rel : prog.getRelations()) {
         auto relationType =
@@ -4639,6 +4726,13 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
         }
         SubroutineUsingStdRegex = false;
         SubroutineUsingSubstr = false;
+        // frozen lookups: drop for the relations this subroutine writes, seal for the final ones it reads
+        for (const auto& r : frozenDropIn[sub.first]) {
+            run.body() << getRelationName(lookup(r)) << "->frozenDrop();\n";
+        }
+        for (const auto& r : frozenSealIn[sub.first]) {
+            run.body() << getRelationName(lookup(r)) << "->frozenSeal();\n";
+        }
         // emit code for subroutine
         currentClass = &gen;
         emitCode(run.body(), *sub.second);
@@ -4961,6 +5055,10 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
     emitCode(runFunction.body(), prog.getMain());
     // join pending parallel IO (stores still being written)
     runFunction.body() << "asyncIO.waitAll();\n";
+    // frozen lookups end with the run (the interface may change the relations afterwards)
+    for (const auto& r : frozenRels) {
+        runFunction.body() << getRelationName(lookup(r)) << "->frozenDrop();\n";
+    }
 
     if (glb.config().has("profile")) {
         runFunction.body() << "}\n"
