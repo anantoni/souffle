@@ -84,15 +84,26 @@ margin to enter and none to stay (no flapping around the break-even point).
 
 ## Bounded exploration
 
-There is no blind exploration: a plan is predicted only from its own measured rounds, and the
-memfix default supplies those rounds (F at small deltas, S at large ones). F moves to larger
-deltas in steps of at most 4x its largest measured delta, unless even a pessimistic F is clearly
-cheaper.
+A plan is predicted only from its own measured rounds, and the memfix default supplies most of
+them (F at small deltas, S at large ones). F moves to larger deltas in steps of at most 4x its
+largest measured delta, unless even a pessimistic F is clearly cheaper.
 
-Every override is checked against the default's prediction made at decision time. If its actual
-cost exceeds that prediction by more than 20%, the override failed: the version runs `default`
-for 2^k rounds (k = number of failures, capped at 1024 rounds). Wrong overrides thus cost at most
-one round each, and their number grows only logarithmically with the number of rounds.
+One case needs a trial: every delta is above the limit, so F is never measured (FlowLog andersen:
+delta-first always is 16x faster, and the chooser without a trial never finds out). A site whose
+F has no data runs F once, in a round where
+
+- S has at least one measured round and is predicted to cost at least 10 us x team size, and
+- |D| <= |outer relation of S| / 8, so F starts from at most 1/8 as many tuples as S.
+
+The size ratio only decides when the single trial happens; whether F is kept is decided by the
+measured costs afterwards. On sg the outer relation of S (Arc) is far smaller than the deltas, so
+no trial happens and sg keeps S.
+
+Every override (trial or not) is checked against the default's prediction made at decision time.
+If its actual cost exceeds that prediction by more than 20%, the override failed: the version
+runs `default` for 2^k rounds (k = number of failures, capped at 1024 rounds). Wrong overrides
+thus cost at most one round each, and their number grows only logarithmically with the number of
+rounds.
 
 ## Consistency
 

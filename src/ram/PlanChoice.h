@@ -41,13 +41,18 @@ namespace souffle::ram {
  */
 class PlanChoice : public Condition {
 public:
-    PlanChoice(std::string rel, std::size_t limit, std::size_t site, std::string label)
-            : Condition(NK_PlanChoice), relation(std::move(rel)), limit(limit), site(site),
-              label(std::move(label)) {}
+    PlanChoice(std::string rel, std::string outer, std::size_t limit, std::size_t site, std::string label)
+            : Condition(NK_PlanChoice), relation(std::move(rel)), outer(std::move(outer)), limit(limit),
+              site(site), label(std::move(label)) {}
 
     /** The delta relation whose size the choice reads */
     const std::string& getRelation() const {
         return relation;
+    }
+
+    /** The relation of the static plan's outermost loop (its size bounds the static plan's probes) */
+    const std::string& getOuterRelation() const {
+        return outer;
     }
 
     /** Static rule: the delta-first plan runs when |relation| <= limit */
@@ -66,7 +71,7 @@ public:
     }
 
     PlanChoice* cloning() const override {
-        return new PlanChoice(relation, limit, site, label);
+        return new PlanChoice(relation, outer, limit, site, label);
     }
 
     static bool classof(const Node* n) {
@@ -81,10 +86,12 @@ protected:
 
     bool equal(const Node& node) const override {
         const auto& other = asAssert<PlanChoice>(node);
-        return relation == other.relation && limit == other.limit && site == other.site;
+        return relation == other.relation && outer == other.outer && limit == other.limit &&
+               site == other.site;
     }
 
     const std::string relation;
+    const std::string outer;
     const std::size_t limit;
     const std::size_t site;
     const std::string label;

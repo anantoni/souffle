@@ -78,6 +78,9 @@ public:
     bool empty() const {
         return n == 0;
     }
+    std::uint64_t count() const {
+        return n;
+    }
 
     /**
      * Predicted cost at d. Without enough spread in the d values seen, the cost is taken as
@@ -128,7 +131,7 @@ public:
      * The first call of a round folds in the costs of the previous round and decides; later
      * calls of the same round return the same answer.
      */
-    bool deltaFirst(std::uint64_t round, std::size_t d) {
+    bool deltaFirst(std::uint64_t round, std::size_t d, std::size_t outer) {
         const Mode m = mode();
         if (m == Mode::Static) return d <= limit;
         if (m == Mode::AlwaysDeltaFirst) return true;
@@ -163,6 +166,19 @@ public:
                 predDefault = pDef;
                 overrides++;
             }
+        } else if (model[1].empty() && !explored && !def && model[0].count() >= 1) {
+            // F was never measured (every delta was above the limit). Try it once, in a round
+            // where it probes at most 1/8 as many outer tuples as S and S costs enough to matter;
+            // from then on the measured costs decide (a failed trial backs off like any override).
+            const double pS = model[0].predict(lastD, true);
+            if (static_cast<double>(d) * exploreRatio <= static_cast<double>(outer) && pS >= minGainNs * team()) {
+                f = true;
+                override = true;
+                predDefault = pS;
+                explored = true;
+                overrides++;
+                trials++;
+            }
         }
         lastOverride = override;
         lastDefault = def;
@@ -172,10 +188,11 @@ public:
     }
 
     void report(std::FILE* out) const {
-        std::fprintf(out, "autoplan site %zu\t%s\tlimit %zu\trounds S %llu F %llu\toverrides %llu failed %llu\t"
+        std::fprintf(out, "autoplan site %zu\t%s\tlimit %zu\trounds S %llu F %llu\toverrides %llu (trial %llu) failed %llu\t"
                           "cost ms S %.3f F %.3f\n",
                 id, label.c_str(), limit, (unsigned long long)rounds[0], (unsigned long long)rounds[1],
-                (unsigned long long)overrides, (unsigned long long)failures, spent[0] / 1e6, spent[1] / 1e6);
+                (unsigned long long)overrides, (unsigned long long)trials, (unsigned long long)failures,
+                spent[0] / 1e6, spent[1] / 1e6);
     }
 
     std::uint64_t overrideCount() const {
@@ -193,6 +210,7 @@ private:
     static constexpr double minGainNs = 1e4;   // ... and at least 10 us per thread of the team
     static constexpr double growth = 4;        // trust F's model up to 4x its largest measured delta
     static constexpr int maxBackoffLog = 10;   // failed override: default for up to 1024 rounds
+    static constexpr double exploreRatio = 8;  // one trial of a never-measured F (after one S round): |D| <= |outer of S| / 8
 
     static double team() {
 #ifdef _OPENMP
@@ -238,6 +256,8 @@ private:
     std::uint64_t rounds[2] = {0, 0};
     std::uint64_t overrides = 0;
     std::uint64_t failures = 0;
+    std::uint64_t trials = 0;
+    bool explored = false;
     double spent[2] = {0, 0};
 };
 

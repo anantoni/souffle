@@ -396,6 +396,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     reads.insert(em->getRelation());
                 } else if (const auto* pc = as<PlanChoice>(n)) {
                     reads.insert(pc->getRelation());
+                    reads.insert(pc->getOuterRelation());
                 } else if (const auto* sz = as<RelationSize>(n)) {
                     reads.insert(sz->getRelation());
                 } else if (const auto* rs = as<RelationStatement>(n)) {
@@ -3916,8 +3917,9 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 PRINT_END_COMMENT(out);
                 return;
             }
+            const std::string outer = synthesiser.getRelationName(synthesiser.lookup(pc.getOuterRelation()));
             out << "[&]() -> bool { static auto& aps = " << planSiteCode(pc) << "; return aps.deltaFirst(" << round
-                << ", " << relSizeExpr(rel) << "); }()";
+                << ", " << relSizeExpr(rel) << ", " << relSizeExpr(outer) << "); }()";
             PRINT_END_COMMENT(out);
         }
 
@@ -4480,7 +4482,10 @@ std::set<std::string> Synthesiser::accessedRelations(Statement& stmt) {
     visit(stmt, [&](const RelationStatement& node) { accessed.insert(node.getRelation()); });
     visit(stmt, [&](const AbstractExistenceCheck& node) { accessed.insert(node.getRelation()); });
     visit(stmt, [&](const EmptinessCheck& node) { accessed.insert(node.getRelation()); });
-    visit(stmt, [&](const PlanChoice& node) { accessed.insert(node.getRelation()); });
+    visit(stmt, [&](const PlanChoice& node) {
+        accessed.insert(node.getRelation());
+        accessed.insert(node.getOuterRelation());
+    });
     visit(stmt, [&](const RelationSize& node) { accessed.insert(node.getRelation()); });
     visit(stmt, [&](const BinRelationStatement& node) {
         accessed.insert(node.getFirstRelation());

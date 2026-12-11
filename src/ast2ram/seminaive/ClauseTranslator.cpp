@@ -912,7 +912,7 @@ Own<ram::Statement> ClauseTranslator::tryDeltaFirst(const ast::Clause& clause) {
     }
     auto deltaIsSmall = [&]() -> Own<ram::Condition> {
         if (site) {
-            return mk<ram::PlanChoice>(deltaName, limit, *site, siteLabel);
+            return mk<ram::PlanChoice>(deltaName, atomNames[orderA[0]], limit, *site, siteLabel);
         }
         return mk<ram::Constraint>(BinaryConstraintOp::ULE, mk<ram::RelationSize>(deltaName),
                 mk<ram::UnsignedConstant>(limit));
