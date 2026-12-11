@@ -147,7 +147,9 @@ public:
      * parallel loading (see docs/parallel-io.md), which made evaluation faster. Doop on one
      * core, io-jobs 16 / 2 / 1: avrora 89.9 s 3.7 GB / 88.9 s 3.0 GB / 81.7 s 2.9 GB,
      * h2 1cs 945 s 46.1 GB / 940 s 45.2 GB / 1042 s 44.6 GB.
-     * SOUFFLE_IO_JOBS_CAP=0 turns the cap off (old behaviour).
+     * SOUFFLE_IO_JOBS_CAP=0 turns the cap off (old behaviour). With SOUFFLE_IO_CPUS the cap is
+     * the number of CPUs in that list (IO threads run there, see IOPool::ioCpus()), so IO
+     * may use more threads than evaluation (-j).
      */
     static std::size_t resolveJobs(std::size_t requested) {
 #ifdef IS_PARALLEL
@@ -175,6 +177,10 @@ public:
             return std::numeric_limits<std::size_t>::max();
         }
 #ifdef __linux__
+        std::size_t ioCount = 0;
+        if (IOPool::ioCpus(&ioCount) != nullptr) {
+            return ioCount;  // SOUFFLE_IO_CPUS: the IO threads' own CPUs
+        }
         cpu_set_t mask;
         CPU_ZERO(&mask);
         if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
