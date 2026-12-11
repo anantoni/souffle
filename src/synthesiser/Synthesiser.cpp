@@ -589,7 +589,98 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             std::string field;
             ram::batchskip::Match m;
             std::size_t routeArity = 0;
+            std::string fpTable;  // edge-delta version: FpTable field of the rule's full payload sets, or empty
         };
+
+        /** Fingerprint table of a rule (souffle::batchskip::FpTable, docs/batch-skip.md). */
+        struct FpTablePlan {
+            std::string field;      // FpTable member
+            std::string ruleField;  // the rule's Rule member
+            std::string label;      // rule label for the statistics
+            std::string deltaRel;   // C++ name of the payload relation's delta, empty if the loop does not change it
+            std::vector<std::size_t> route, payload;  // payload relation columns
+        };
+        std::vector<FpTablePlan> fpTablePlans;  // of the loop planned last
+
+        /**
+         * Whether an edge-delta version may read its full payload sets from a fingerprint table: the
+         * payload relation is a plain B-tree relation and the lookup binds exactly the route columns,
+         * each by one value.
+         */
+        bool fpTableLookupOk(const ram::batchskip::Match& m) const {
+            if (m.outerIsPayload || ram::batchskip::isDeltaRelation(m.payloadRel) ||
+                    ram::batchskip::isNewRelation(m.payloadRel)) {
+                return false;
+            }
+            const ram::Relation* rel = synthesiser.lookup(m.payloadRel);
+            if (rel->getRepresentation() == RelationRepresentation::SETLAYOUT || !bulkCapable(*rel)) {
+                return false;
+            }
+            const auto lo = m.inner->getRangePattern().first;
+            const auto hi = m.inner->getRangePattern().second;
+            if (lo.size() != m.payloadArity || hi.size() != m.payloadArity) {
+                return false;
+            }
+            for (std::size_t c = 0; c < m.payloadArity; c++) {
+                const bool inRoute = contains(m.payloadRoute, c);
+                const bool bl = !isUndefValue(lo[c]);
+                const bool bh = !isUndefValue(hi[c]);
+                if (bl != inRoute || bh != inRoute || (inRoute && !(*lo[c] == *hi[c]))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /**
+         * How the loop changes relation rel: 0 never, 1 only by copying @new_rel into it with a
+         * swap of @delta_rel and @new_rel (semi-naive), 2 otherwise.
+         */
+        static int loopChanges(const Loop& loop, const std::string& rel) {
+            bool written = false, other = false, swapped = false;
+            const std::string newRel = "@new_" + rel;
+            const std::string deltaRel = "@delta_" + rel;
+            visit(loop.getBody(), [&](const Query& q) {
+                bool writes = false;
+                visit(q, [&](const Insert& ins) { writes = writes || ins.getRelation() == rel; });
+                if (!writes) {
+                    return;
+                }
+                written = true;
+                // FOR t IN @new_rel INSERT (t.0, .., t.n) INTO rel, nothing else
+                const Operation* op = &q.getOperation();
+                const auto* scan = as<Scan>(op);
+                const auto* ins = scan != nullptr ? as<Insert>(&scan->getOperation()) : nullptr;
+                bool copy = scan != nullptr && (typeid(*op) == typeid(Scan) || typeid(*op) == typeid(ParallelScan)) &&
+                            scan->getRelation() == newRel && ins != nullptr && typeid(*ins) == typeid(Insert) &&
+                            ins->getRelation() == rel;
+                if (copy) {
+                    const auto values = ins->getValues();
+                    for (std::size_t i = 0; i < values.size() && copy; i++) {
+                        const auto* te = as<TupleElement>(values[i]);
+                        copy = te != nullptr && te->getTupleId() == scan->getTupleId() && te->getElement() == i;
+                    }
+                }
+                other = other || !copy;
+            });
+            visit(loop.getBody(), [&](const MergeExtend& me) {
+                other = other || me.getTargetRelation() == rel || me.getSourceRelation() == rel;
+            });
+            visit(loop.getBody(), [&](const Clear& c) { other = other || c.getRelation() == rel; });
+            visit(loop.getBody(), [&](const Swap& sw) {
+                if (sw.getFirstRelation() == rel || sw.getSecondRelation() == rel) {
+                    other = true;
+                }
+                if ((sw.getFirstRelation() == deltaRel && sw.getSecondRelation() == newRel) ||
+                        (sw.getFirstRelation() == newRel && sw.getSecondRelation() == deltaRel)) {
+                    swapped = true;
+                }
+            });
+            if (!written) {
+                return other ? 2 : 0;
+            }
+            return (other || !swapped) ? 2 : 1;
+        }
         std::map<const Query*, BatchSkipPlan> batchSkipPlans;
         std::size_t batchSkipCounter = 0;
 
@@ -638,6 +729,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
          */
         std::vector<std::pair<std::string, std::string>> planBatchSkip(const Loop& loop) {
             std::vector<std::pair<std::string, std::string>> fields;
+            fpTablePlans.clear();
             if (!bulkFeatureOn("batch-skip")) {
                 return fields;
             }
@@ -712,6 +804,46 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     }
                 }
                 const std::string field = "bs_rule_" + std::to_string(batchSkipCounter++);
+                // fingerprint table of the full payload sets: for the edge-delta versions, if all of them
+                // look up a plain B-tree relation by exactly the route, and the loop changes that relation
+                // only by semi-naive merges (or not at all)
+                std::string tableField;
+                {
+                    const ram::batchskip::Match* e = nullptr;
+                    bool ok = true;
+                    for (const auto& v : versions) {
+                        if (sig(v.second) == best && !v.second.outerIsPayload) {
+                            ok = ok && fpTableLookupOk(v.second);
+                            e = &v.second;
+                        }
+                    }
+                    const int ch = e != nullptr && ok ? loopChanges(loop, e->payloadRel) : 2;
+                    if (ok && e != nullptr && ch != 2 && std::getenv("SOUFFLE_BATCH_SKIP_NO_FP_TABLE") == nullptr) {
+                        FpTablePlan tp;
+                        tp.field = "bs_fp_" + std::to_string(batchSkipCounter - 1);
+                        tp.ruleField = field;
+                        tp.label = ruleLabel(msg);
+                        tp.deltaRel = ch == 1 ? synthesiser.getRelationName(synthesiser.lookup("@delta_" + e->payloadRel))
+                                              : std::string();
+                        tp.route = e->payloadRoute;
+                        tp.payload = e->payloadCols;
+                        synthesiser.currentClass->addField("souffle::batchskip::FpTable<" +
+                                                                   std::to_string(tp.route.size()) + "," +
+                                                                   std::to_string(tp.payload.size()) + ">",
+                                tp.field, Visibility::Private);
+                        tableField = tp.field;
+                        if (rep) {
+                            std::cerr << "batch-skip: rule " << field << " fingerprint table " << tp.field << " on "
+                                      << e->payloadRel << (ch == 1 ? " (kept by its delta)" : " (not changed by the loop)")
+                                      << "\n";
+                        }
+                        fpTablePlans.push_back(std::move(tp));
+                    } else if (rep && e != nullptr) {
+                        std::cerr << "batch-skip: rule " << field << " no fingerprint table ("
+                                  << (!ok ? "lookup or representation" : "loop changes the payload relation otherwise")
+                                  << ")\n";
+                    }
+                }
                 std::size_t W = 0;
                 for (auto& v : versions) {
                     if (sig(v.second) != best) {
@@ -722,6 +854,9 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     plan.m = v.second;
                     plan.m.keyCols.assign(keys.begin(), keys.end());
                     plan.routeArity = plan.m.payloadRoute.size();
+                    if (!plan.m.outerIsPayload) {
+                        plan.fpTable = tableField;
+                    }
                     W = plan.m.payloadCols.size();
                     batchSkipPlans[v.first] = std::move(plan);
                 }
@@ -765,6 +900,49 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             }
             ss << "}}";
             return ss.str();
+        }
+
+        /**
+         * Top of a loop iteration: bring a fingerprint table up to date with the tuples that entered
+         * its payload relation in the last iteration (the delta), or drop it while the rule does not skip.
+         */
+        void emitFpTableUpdate(const FpTablePlan& t, std::ostream& out) {
+            const std::size_t W = t.payload.size();
+            out << "if (!" << t.field << ".empty()) {\n";
+            out << "if (!" << t.ruleField << ".active()) { " << t.field << ".clear(); }\n";
+            out << "else {\n" << t.field << ".note();\n";
+            if (!t.deltaRel.empty()) {
+                out << "auto part = " << t.deltaRel << "->partition();\n";
+                out << "PARALLEL_START_IF(souffle::parallelWorthIt(part))\n";
+                out << R"cpp(
+                   #if defined _OPENMP && _OPENMP < 200805
+                           auto count = std::distance(part.begin(), part.end());
+                           auto base = part.begin();
+                           pfor(int index  = 0; index < count; index++) {
+                               auto it = base + index;
+                   #else
+                           pfor(auto it = part.begin(); it < part.end(); it++) {
+                   #endif
+                   )cpp";
+                out << "try{\n";
+                out << "for(const auto& env0 : *it) {\n";
+                out << t.field << ".add(std::array<RamDomain," << t.route.size() << ">" << tupleOf("env0", t.route)
+                    << ", souffle::batchskip::rowFp<" << W << ">(std::array<RamDomain," << W << ">"
+                    << tupleOf("env0", t.payload) << "));\n";
+                out << "}\n";
+                out << "} catch(std::exception &e) { signalHandler->error(e.what());}\n";
+                out << "}\n";
+                out << "PARALLEL_END\n";
+            }
+            out << "}\n}\n";
+        }
+
+        /** Fingerprint of a payload set: sum over the rows given by `rows` (a range-for header). */
+        void emitFpSum(const std::string& acc, const std::string& loopHead, const std::string& rowEnv,
+                const std::vector<std::size_t>& cols, std::ostream& out) {
+            out << "souffle::batchskip::FpAcc " << acc << ";\n";
+            out << loopHead << " { " << acc << ".add(souffle::batchskip::rowFp<" << cols.size()
+                << ">(std::array<RamDomain," << cols.size() << ">" << tupleOf(rowEnv, cols) << ")); }\n";
         }
 
         /**
@@ -831,25 +1009,50 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     out << "if (bsSid != 0xFFFFFFFFu) { bsRef = souffle::batchskip::SetRef{bsSid, "
                            "souffle::batchskip::SET_LAYOUT_TAG}; bsN = "
                         << synthesiser.getRelationName(bsPRel) << "->data.setSize(bsSid); bsl.st.layoutIds++; }\n";
-                    out << "else if ((bsC = bsl.cache.find(bsRoute)) != bsl.cache.end()) { bsRef = bsC->second.ref; "
+                    out << "else if (!" << F << ".audit() && (bsC = bsl.cache.find(bsRoute)) != bsl.cache.end()) { bsRef = bsC->second.ref; "
                            "bsN = bsC->second.n; bsl.st.cacheHits++; }\n";
                 } else {
-                    out << "auto bsC = bsl.cache.find(bsRoute);\n";
+                    out << "auto bsC = " << F << ".audit() ? bsl.cache.end() : bsl.cache.find(bsRoute);\n";
                     out << "if (bsC != bsl.cache.end()) { bsRef = bsC->second.ref; bsN = bsC->second.n; "
                            "bsl.st.cacheHits++; }\n";
                 }
                 out << "else {\n";
+                // set id time (profiling build): the whole id, gathering or scanning included
+                out << "BS_PROF(const uint64_t bsI0 = souffle::batchskip::nowNs();)\n";
                 out << "auto range = " << rangeExpr(*m.inner) << ";\n";
+                out << "if (" << F << ".fpMode()) {\n";
+                const std::string& T = plan.fpTable;
+                if (!T.empty()) {
+                    // full set from the fingerprint table; on a miss scan it once and make the entry
+                    out << "if (" << T << ".get(bsRoute, bsRef, bsN)) {\nbsl.st.fpTable++;\n";
+                    out << "if (" << F << ".audit()) {\n";
+                    emitFpSum("bsK", "for(const auto& env1 : range)", "env1", m.payloadCols, out);
+                    out << "if (!(souffle::batchskip::fpRef(bsK) == bsRef) || bsK.n != bsN) " << F
+                        << ".auditTableBad(bsl);\n}\n";
+                    out << "} else {\n";
+                }
+                emitFpSum("bsA", "for(const auto& env1 : range)", "env1", m.payloadCols, out);
+                out << "bsN = bsA.n;\nif (bsN > 0) { bsRef = souffle::batchskip::fpRef(bsA); }\nbsl.st.fpScan++;\n";
+                if (!T.empty()) {
+                    out << T << ".put(bsRoute, bsA);\n}\n";
+                }
+                out << "} else {\n";
                 out << "bsl.rows.clear();\n";
                 out << "for(const auto& env1 : range) { bsl.rows.push_back(std::array<RamDomain," << W << ">"
                     << tupleOf("env1", m.payloadCols) << "); }\n";
                 out << "bsN = bsl.rows.size();\n";
-                out << "BS_PROF(const uint64_t bsI0 = souffle::batchskip::nowNs();)\n";
                 out << "if (bsN > 0) { bsRef = " << F << ".intern(bsl.rows); }\n";
+                out << "}\n";
                 out << "BS_PROF(bsl.st.internNs += souffle::batchskip::nowNs() - bsI0;)\n";
                 out << "bsl.cache.emplace(bsRoute, souffle::batchskip::Local<" << W << "," << R << ">::Cached{bsRef, bsN});\n";
                 out << "}\n";
                 out << "if (bsN == 0) continue;\n";
+                out << "if (" << F << ".audit()) {\n";
+                out << "auto range = " << rangeExpr(*m.inner) << ";\n";
+                out << "bsl.rows.clear();\n";
+                out << "for(const auto& env1 : range) { bsl.rows.push_back(std::array<RamDomain," << W << ">"
+                    << tupleOf("env1", m.payloadCols) << "); }\n";
+                out << F << ".auditSet(bsl, bsl.rows, souffle::batchskip::srcOf(bsRoute, 0));\n}\n";
                 out << "BS_PROF(const uint64_t bsC0 = souffle::batchskip::nowNs();)\n";
                 out << "const bool bsClaimed = " << F << ".claim(bsl, " << keyT << tupleOf("env0", m.keyCols)
                     << ", bsRef, bsN);\n";
@@ -1033,11 +1236,22 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     out << ")) continue;\n";
                 }
                 out << "if (" << F << ".active()) {\n";
-                out << "if (!bsHave) {\nbsl.rows.clear();\n";
+                out << "if (!bsHave) {\n";
+                out << "BS_PROF(const uint64_t bsI0 = souffle::batchskip::nowNs();)\n";
+                out << "if (" << F << ".fpMode()) {\n";
+                emitFpSum("bsA", "for (std::size_t bsi = bsB; bsi < bsE; bsi++)", "bsAll[bsi]", m.payloadCols, out);
+                out << "bsRef = souffle::batchskip::fpRef(bsA);\nbsl.st.fpGroup++;\n";
+                out << "if (" << F << ".audit()) {\nbsl.rows.clear();\n";
                 out << "for (std::size_t bsi = bsB; bsi < bsE; bsi++) { bsl.rows.push_back(std::array<RamDomain,"
                     << W << ">" << tupleOf("bsAll[bsi]", m.payloadCols) << "); }\n";
-                out << "BS_PROF(const uint64_t bsI0 = souffle::batchskip::nowNs();)\n";
-                out << "bsRef = " << F << ".intern(bsl.rows);\nbsHave = true;\n";
+                out << F << ".auditSet(bsl, bsl.rows, souffle::batchskip::srcOf(std::array<RamDomain,"
+                    << m.payloadRoute.size() << ">" << tupleOf("env0", m.payloadRoute) << ", 1 + " << F
+                    << ".queryNo()));\n}\n";
+                out << "} else {\nbsl.rows.clear();\n";
+                out << "for (std::size_t bsi = bsB; bsi < bsE; bsi++) { bsl.rows.push_back(std::array<RamDomain,"
+                    << W << ">" << tupleOf("bsAll[bsi]", m.payloadCols) << "); }\n";
+                out << "bsRef = " << F << ".intern(bsl.rows);\n}\n";
+                out << "bsHave = true;\n";
                 out << "BS_PROF(bsl.st.internNs += souffle::batchskip::nowNs() - bsI0;)\n}\n";
                 out << "BS_PROF(const uint64_t bsC0 = souffle::batchskip::nowNs();)\n";
                 out << "const bool bsClaimed = " << F << ".claim(bsl, " << keyT << tupleOf("env1", m.keyCols)
@@ -2060,17 +2274,27 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 }
             }
             const auto skipRules = planBatchSkip(loop);
+            const auto fpTables = fpTablePlans;
             for (const auto& [field, msg] : skipRules) {
                 out << field << ".begin(" << raw_str(ruleLabel(msg)) << ");\n";
+            }
+            for (const auto& t : fpTables) {
+                out << t.field << ".begin(" << t.ruleField << ".fpMode() && " << t.ruleField << ".active());\n";
             }
             out << "iter = 0;\n";
             out << "for(;;) {\n";
             loopDepth++;
+            for (const auto& t : fpTables) {
+                emitFpTableUpdate(t, out);
+            }
             dispatch(loop.getBody(), out);
             loopDepth--;
             out << "iter++;\n";
             out << "}\n";
             out << "iter = 0;\n";
+            for (const auto& t : fpTables) {
+                out << t.field << ".finish(" << raw_str(t.label) << ", " << t.ruleField << ".statsOn());\n";
+            }
             for (const auto& [field, msg] : skipRules) {
                 out << field << ".finish();\n";
             }

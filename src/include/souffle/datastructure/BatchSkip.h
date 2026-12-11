@@ -14,15 +14,23 @@
  *
  * One Rule object per qualifying rule. An activation is one edge tuple with
  * one payload set (the payload columns of the payload atom for the edge's
- * route). Each set gets an id from an exact intern table: sets are kept in a
- * canonical (sorted) order, hashed with 128 bits, and on a hash match the
- * stored rows are compared, so equal ids mean equal sets. The target table
- * holds the (key, set id) pairs of activations that ran. An activation whose
- * pair is already there is skipped.
+ * route). By default (fingerprint mode) a set's id is its order-independent
+ * 128-bit fingerprint (per lane the wrapping sum of a strong mix of each row)
+ * together with its size; full payload sets of a plain B-tree relation are
+ * read from an FpTable (route -> fingerprint, size) that is kept up to date
+ * from the deltas, so they are not gathered, sorted or hashed per activation.
+ * With SOUFFLE_BATCH_SKIP_FP=0 each set gets an id from an exact intern table:
+ * sets are kept in a canonical (sorted) order, hashed with 128 bits, and on a
+ * hash match the stored rows are compared, so equal ids mean equal sets. The
+ * target table holds the (key, set id) pairs of activations that ran. An
+ * activation whose pair is already there is skipped.
  *
  * Run-time switches (environment), see Rule::endQuery for the policy:
  *   SOUFFLE_BATCH_SKIP=off               never skip
- *   SOUFFLE_BATCH_SKIP_EXACT=0           ids from the 128-bit hash only (no stored rows, no compare)
+ *   SOUFFLE_BATCH_SKIP_FP=0              exact intern table instead of fingerprints (the old behaviour)
+ *   SOUFFLE_BATCH_SKIP_FP_AUDIT=1        fingerprint mode, plus exact ids of every set to classify and check
+ *                                        every skip (slow; statistics only)
+ *   SOUFFLE_BATCH_SKIP_EXACT=0           with FP=0: ids from the 128-bit hash only (no stored rows, no compare)
  *   SOUFFLE_BATCH_SKIP_MIN_HIT=f         recent share of skipped matches below which a rule stops (0.5)
  *   SOUFFLE_BATCH_SKIP_DECAY=f           per-query decay of the recent share (0.9)
  *   SOUFFLE_BATCH_SKIP_PROBE=n           skipping queries before a rule may stop (8)
@@ -67,6 +75,17 @@ inline uint64_t mix64(uint64_t x) {
     return x ^ (x >> 31);
 }
 
+/** Second, independent 64-bit mixer (MurmurHash3 fmix64 with another offset) for the second fingerprint lane. */
+inline uint64_t mix64b(uint64_t x) {
+    x += 0x632be59bd9b4e019ULL;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    return x ^ (x >> 33);
+}
+
+
 /** Profiling build (-DSOUFFLE_BATCH_SKIP_PROFILE): per-phase timers in the generated code. */
 #ifdef SOUFFLE_BATCH_SKIP_PROFILE
 #define BS_PROF(...) __VA_ARGS__
@@ -95,6 +114,59 @@ struct SetRef {
     }
 };
 
+/** Both fingerprint lanes of one row (payload columns in a fixed column order). */
+struct RowFp {
+    uint64_t a, b;
+};
+
+/** Lanes of one row: its payload values in the rule's payload column order. */
+template <std::size_t W>
+inline RowFp rowFp(const std::array<RamDomain, W>& v) {
+    uint64_t a = 0x6a09e667f3bcc909ULL;
+    uint64_t b = 0xbb67ae8584caa73bULL;
+    for (std::size_t i = 0; i < W; i++) {
+        const uint64_t x = word(v[i]);
+        a = mix64(a ^ x);
+        b = mix64b(b ^ (x * 0x9e3779b97f4a7c15ULL));
+    }
+    return RowFp{a, b};
+}
+
+/**
+ * Order-independent fingerprint of a set of rows: per lane the wrapping sum of the rows' lane
+ * values, and the number of rows. Rows of a relation are distinct, so a set's fingerprint can be
+ * kept incrementally as tuples are added (FpTable).
+ */
+struct FpAcc {
+    uint64_t a = 0, b = 0;
+    std::size_t n = 0;
+    void add(const RowFp& r) {
+        a += r.a;
+        b += r.b;
+        n++;
+    }
+};
+
+
+/**
+ * Set id from a fingerprint (fingerprint mode, SOUFFLE_BATCH_SKIP_FP): both lanes, with the size
+ * folded into the first. Equal sets always get equal ids; unequal sets get equal ids only on a
+ * 128-bit fingerprint collision (docs/batch-skip.md).
+ */
+inline SetRef fpRef(const FpAcc& f) {
+    return SetRef{f.a ^ mix64(static_cast<uint64_t>(f.n) ^ 0x3c6ef372fe94f82bULL), f.b};
+}
+
+/** Audit mode: source of a payload set (its route, and 0 for a full set or 1 + query number for a delta group). */
+template <std::size_t R>
+inline uint64_t srcOf(const std::array<RamDomain, R>& route, uint64_t tag) {
+    uint64_t h = mix64(tag ^ 0x7f4a7c159e3779b9ULL);
+    for (std::size_t i = 0; i < R; i++) {
+        h = mix64(h ^ word(route[i]));
+    }
+    return h;
+}
+
 /** Counters kept per thread and merged after each parallel loop. */
 struct LocalStats {
     uint64_t acts = 0;
@@ -103,6 +175,16 @@ struct LocalStats {
     uint64_t performedElems = 0;
     uint64_t cacheHits = 0;
     uint64_t layoutIds = 0;  // payload sets identified by a set-layout frozen set id
+    // fingerprint mode: how each payload set got its id
+    uint64_t fpTable = 0;  // full set read from the fingerprint table (no scan of the set)
+    uint64_t fpScan = 0;   // full set scanned (route not in the table, or no table)
+    uint64_t fpGroup = 0;  // payload-delta route group summed
+    // audit (SOUFFLE_BATCH_SKIP_FP_AUDIT=1): what decided each skip, checked against exact set ids
+    uint64_t auSame = 0;    // skip: the claim was made with the same source (same route, same size)
+    uint64_t auCross = 0;   // skip: the claim came from another source, matched by fingerprint
+    uint64_t auFalse = 0;   // skip with an equal fingerprint but an unequal set (would be wrong)
+    uint64_t auUnres = 0;   // skip whose claim record was not found
+    uint64_t auTableBad = 0;  // fingerprint table entry differs from a fresh scan of the set
     uint64_t pendActs = 0;  // not yet published to the rule's in-query counters
     uint64_t pendHits = 0;
     uint64_t pendElems = 0;
@@ -144,6 +226,9 @@ struct Local {
     std::vector<std::array<RamDomain, W>> rows;
     std::unordered_map<std::array<RamDomain, R>, Cached, RouteHash> cache;
     LocalStats st;
+    // audit mode: exact set id and source of the set about to be claimed
+    uint64_t auExact = 0;
+    uint64_t auSrc = 0;
 };
 
 /** Small spin lock for short critical sections. */
@@ -250,6 +335,10 @@ public:
         on.store(!(off != nullptr && (std::strcmp(off, "off") == 0 || std::strcmp(off, "0") == 0)));
         const char* ex = std::getenv("SOUFFLE_BATCH_SKIP_EXACT");
         exact = !(ex != nullptr && std::strcmp(ex, "0") == 0);
+        const char* fe = std::getenv("SOUFFLE_BATCH_SKIP_FP");
+        fp = !(fe != nullptr && std::strcmp(fe, "0") == 0);
+        const char* fa = std::getenv("SOUFFLE_BATCH_SKIP_FP_AUDIT");
+        auditOn = fp && fa != nullptr && std::strcmp(fa, "0") != 0;
         const char* ma = std::getenv("SOUFFLE_BATCH_SKIP_MIN_ACTS");
         minActs = ma != nullptr ? std::strtoull(ma, nullptr, 10) : 20000;
         const char* mq = std::getenv("SOUFFLE_BATCH_SKIP_MIN_QUERIES");
@@ -286,10 +375,51 @@ public:
             // the running-query claim table (64 KB): only while the loop of the rule runs
             table = std::make_unique<TShard[]>(TSHARDS);
         }
+        if (auditOn && !auditMap) {
+            auditMap = std::make_unique<AuditShard[]>(TSHARDS);
+        }
+    }
+
+    /**
+     * Fingerprint mode (default; SOUFFLE_BATCH_SKIP_FP=0 = the exact intern table): a payload set's id
+     * is its 128-bit order-independent fingerprint and size (fpRef). No rows are stored or sorted.
+     */
+    bool fpMode() const {
+        return fp;
+    }
+
+    /** Audit mode (SOUFFLE_BATCH_SKIP_FP_AUDIT=1, fingerprint mode only): check every skip against exact ids. */
+    bool audit() const {
+        return auditOn;
+    }
+
+    /** Queries of the rule so far (a payload-delta set's source includes it: deltas of one route differ). */
+    uint64_t queryNo() const {
+        return queries;
+    }
+
+    /** Audit mode: exact id of the set in rows (reordered) and its source, for the next claims of loc. */
+    template <std::size_t R>
+    void auditSet(Local<W, R>& loc, std::vector<std::array<RamDomain, W>>& rows, uint64_t src) {
+        std::sort(rows.begin(), rows.end());
+        const SetRef e = internExact(rows);
+        loc.auExact = e.a;
+        loc.auSrc = src;
+    }
+
+    /** Audit mode: a fingerprint table entry disagreed with a fresh scan. */
+    template <std::size_t R>
+    void auditTableBad(Local<W, R>& loc) {
+        loc.st.auTableBad++;
     }
 
     bool active() const {
         return on.load(std::memory_order_relaxed);
+    }
+
+    /** SOUFFLE_BATCH_SKIP_STATS is set. */
+    bool statsOn() const {
+        return printStats;
     }
 
     /**
@@ -323,6 +453,24 @@ public:
         if (!exact) {
             return SetRef{a, b};
         }
+        return internExactHashed(rows, a, b);
+    }
+
+    /** Exact id of the set in rows (rows must be sorted). */
+    SetRef internExact(const std::vector<std::array<RamDomain, W>>& rows) {
+        uint64_t a = 0x243f6a8885a308d3ULL ^ rows.size();
+        uint64_t b = 0x13198a2e03707344ULL + rows.size() * 0x9e3779b97f4a7c15ULL;
+        for (const auto& r : rows) {
+            for (std::size_t i = 0; i < W; i++) {
+                const uint64_t v = word(r[i]);
+                a = mix64(a ^ v);
+                b = mix64(b + (v ^ 0xa4093822299f31d0ULL));
+            }
+        }
+        return internExactHashed(rows, a, b);
+    }
+
+    SetRef internExactHashed(const std::vector<std::array<RamDomain, W>>& rows, uint64_t a, uint64_t b) {
         Shard& sh = sets[a >> (64 - SHARD_BITS)];
         std::lock_guard<std::mutex> lock(sh.m);
         sh.lookups++;
@@ -357,10 +505,13 @@ public:
         Key k{key, s};
         const uint64_t h = KeyHash{}(k) | 1;
         bool inserted;
+        const std::size_t t = static_cast<std::size_t>(h >> (64 - TSHARD_BITS));
         if (frozen.contains(k, h)) {
             inserted = false;
+            if (auditOn) {
+                auditCheck(t, k, loc, n);
+            }
         } else {
-            const std::size_t t = static_cast<std::size_t>(h >> (64 - TSHARD_BITS));
             TShard& sh = table[t];
             BS_PROF(const uint64_t t0 = nowNs();)
             sh.lk.lock();
@@ -369,6 +520,15 @@ public:
             if (inserted && sh.n == 1) {
                 // first claim of this shard in the query: endQuery visits only listed shards
                 touched[touchedCount.fetch_add(1, std::memory_order_relaxed)] = static_cast<uint16_t>(t);
+            }
+            if (auditOn) {
+                // under the shard lock, so a later hit on this claim always finds its record
+                if (inserted) {
+                    std::lock_guard<std::mutex> g(auditMap[t].m);
+                    auditMap[t].recs.emplace(k, AuditRec{loc.auExact, loc.auSrc, n});
+                } else {
+                    auditCheck(t, k, loc, n);
+                }
             }
             sh.lk.unlock();
         }
@@ -432,6 +592,14 @@ public:
         st.performedElems += loc.st.performedElems;
         st.cacheHits += loc.st.cacheHits;
         st.layoutIds += loc.st.layoutIds;
+        st.fpTable += loc.st.fpTable;
+        st.fpScan += loc.st.fpScan;
+        st.fpGroup += loc.st.fpGroup;
+        st.auSame += loc.st.auSame;
+        st.auCross += loc.st.auCross;
+        st.auFalse += loc.st.auFalse;
+        st.auUnres += loc.st.auUnres;
+        st.auTableBad += loc.st.auTableBad;
         prof.curSum += loc.st.busyNs;
         prof.curMax = std::max(prof.curMax, loc.st.busyNs);
         prof.curCnt++;
@@ -757,6 +925,32 @@ private:
     };
     Frozen frozen;
 
+    /** Audit mode: per claim, the exact set id and source it was made with. */
+    struct AuditRec {
+        uint64_t exact, src;
+        std::size_t n;
+    };
+    struct AuditShard {
+        std::mutex m;
+        std::unordered_map<Key, AuditRec, KeyHash> recs;
+    };
+    std::unique_ptr<AuditShard[]> auditMap;
+
+    template <std::size_t R>
+    void auditCheck(std::size_t t, const Key& k, Local<W, R>& loc, std::size_t n) {
+        std::lock_guard<std::mutex> g(auditMap[t].m);
+        auto it = auditMap[t].recs.find(k);
+        if (it == auditMap[t].recs.end()) {
+            loc.st.auUnres++;
+        } else if (it->second.exact != loc.auExact) {
+            loc.st.auFalse++;
+        } else if (it->second.src == loc.auSrc && it->second.n == n) {
+            loc.st.auSame++;
+        } else {
+            loc.st.auCross++;
+        }
+    }
+
     void freeTables() {
         for (auto& sh : sets) {
             std::unordered_multimap<uint64_t, uint64_t>().swap(sh.byHash);
@@ -768,6 +962,9 @@ private:
         }
         touchedCount.store(0, std::memory_order_relaxed);
         frozen.reset();
+        for (std::size_t t = 0; auditMap && t < TSHARDS; t++) {
+            std::unordered_map<Key, AuditRec, KeyHash>().swap(auditMap[t].recs);
+        }
     }
 
     void clear() {
@@ -823,6 +1020,14 @@ private:
                 (unsigned long long)lookups, (unsigned long long)found, (unsigned long long)collisions,
                 (unsigned long long)nsets, (unsigned long long)nrows,
                 nrows * sizeof(std::array<RamDomain, W>) / 1e6, (unsigned long long)nkeys);
+        std::fprintf(stderr, "  fp: mode=%d table=%llu scan=%llu group=%llu\n", fp ? 1 : 0,
+                (unsigned long long)st.fpTable, (unsigned long long)st.fpScan, (unsigned long long)st.fpGroup);
+        if (auditOn) {
+            std::fprintf(stderr,
+                    "  audit: skips same_source=%llu cross_source=%llu false=%llu unresolved=%llu table_bad=%llu\n",
+                    (unsigned long long)st.auSame, (unsigned long long)st.auCross, (unsigned long long)st.auFalse,
+                    (unsigned long long)st.auUnres, (unsigned long long)st.auTableBad);
+        }
         std::fprintf(stderr,
                 "  policy: skipping_queries=%llu plain_queries=%llu switched_off=%llu reprobes=%llu "
                 "never_fires_stops=%llu\n",
@@ -851,6 +1056,8 @@ private:
     std::string name;
     std::atomic<bool> on{true};
     bool exact = true;
+    bool fp = true;         // SOUFFLE_BATCH_SKIP_FP (default on): fingerprint set ids
+    bool auditOn = false;   // SOUFFLE_BATCH_SKIP_FP_AUDIT
     std::atomic<int> decided{0};  // 0 undecided, 1 keep skipping, 2 off
     std::atomic<uint64_t> gActs{0};
     std::atomic<uint64_t> gHits{0};
@@ -887,6 +1094,226 @@ private:
     double minHit = 0.50;
     uint64_t queries = 0;
     uint64_t disabledAt = 0;
+};
+
+/**
+ * Fingerprint table of one rule (fingerprint mode, docs/batch-skip.md): route -> (fingerprint, size)
+ * of the route's payload set in the full payload relation. Used when the payload relation is a plain
+ * B-tree relation and the lookup binds exactly the route columns.
+ *
+ * An entry is made on the first cache miss of its route, from one scan of the set, and from then on
+ * kept equal to the set: within one fixpoint the full relation only grows, and every tuple that
+ * enters it is in the delta of the next iteration, which the generated code passes to add() at the
+ * top of the iteration (before any query reads the relation). Tuples of a delta are new to the
+ * relation (the semi-naive head check), so add() counts each tuple once. A relation that the loop
+ * does not change needs no updates. Equal (route, size) therefore means an equal set.
+ */
+template <std::size_t R, std::size_t W>
+class FpTable {
+public:
+    using RouteT = std::array<RamDomain, R>;
+
+    FpTable() = default;
+    FpTable(const FpTable&) = delete;
+    FpTable& operator=(const FpTable&) = delete;
+
+    /** Before the loop: on only in fingerprint mode. */
+    void begin(bool enable) {
+        clear();
+        peakEntries = peakBytes = 0;
+        on = enable;
+        if (on && !sh) {
+            sh = std::make_unique<Shard[]>(SHARDS);
+        }
+    }
+
+    bool enabled() const {
+        return on;
+    }
+
+    bool empty() const {
+        return count.load(std::memory_order_relaxed) == 0;
+    }
+
+    /** The route's set id and size, if the route has an entry. */
+    bool get(const RouteT& r, SetRef& ref, std::size_t& n) {
+        const uint64_t h = hashOf(r);
+        Shard& s = sh[h >> (64 - BITS)];
+        s.lk.lock();
+        const Slot* x = s.find(r, h);
+        if (x != nullptr) {
+            n = x->n;
+            ref = fpRef(FpAcc{x->a, x->b, x->n});
+        }
+        s.lk.unlock();
+        return x != nullptr;
+    }
+
+    /** A new entry from a scan of the whole set (another thread may have made it meanwhile). */
+    void put(const RouteT& r, const FpAcc& f) {
+        if (f.n == 0 || f.n >= UINT32_MAX) {
+            return;
+        }
+        const uint64_t h = hashOf(r);
+        Shard& s = sh[h >> (64 - BITS)];
+        s.lk.lock();
+        if (s.find(r, h) == nullptr) {
+            Slot& x = s.slotFor(r, h);
+            x.k = r;
+            x.a = f.a;
+            x.b = f.b;
+            x.n = static_cast<uint32_t>(f.n);
+            s.used++;
+            count.fetch_add(1, std::memory_order_relaxed);
+        }
+        s.lk.unlock();
+    }
+
+    /** A tuple entered the relation: update its route's entry, if any. */
+    void add(const RouteT& r, const RowFp& v) {
+        const uint64_t h = hashOf(r);
+        Shard& s = sh[h >> (64 - BITS)];
+        s.lk.lock();
+        Slot* x = s.find(r, h);
+        if (x != nullptr) {
+            x->a += v.a;
+            x->b += v.b;
+            if (++x->n == UINT32_MAX) {
+                s.erase(x);
+                count.fetch_sub(1, std::memory_order_relaxed);
+            }
+        }
+        s.lk.unlock();
+    }
+
+    /** Top of a loop iteration (serial): record the size for the statistics. */
+    void note() {
+        const std::size_t e = count.load(std::memory_order_relaxed);
+        if (e <= peakEntries) {
+            return;
+        }
+        peakEntries = e;
+        std::size_t bytes = 0;
+        for (std::size_t i = 0; sh && i < SHARDS; i++) {
+            bytes += sh[i].slots.capacity() * sizeof(Slot);
+        }
+        peakBytes = std::max(peakBytes, bytes);
+    }
+
+    /** Drop all entries (the rule stopped skipping: entries would not be kept up to date). */
+    void clear() {
+        if (empty()) {
+            return;
+        }
+        note();
+        for (std::size_t i = 0; sh && i < SHARDS; i++) {
+            std::vector<Slot>().swap(sh[i].slots);
+            sh[i].used = 0;
+        }
+        count.store(0, std::memory_order_relaxed);
+    }
+
+    void finish(const char* name, bool print) {
+        note();
+        if (print && on) {
+            std::fprintf(stderr, "batch-skip-fp-table [%s] peak_entries=%llu peak_MB=%.1f slot_B=%zu\n", name,
+                    (unsigned long long)peakEntries, peakBytes / 1e6, sizeof(Slot));
+        }
+        clear();
+        sh.reset();
+    }
+
+private:
+    static constexpr std::size_t BITS = 10;
+    static constexpr std::size_t SHARDS = std::size_t(1) << BITS;
+
+    struct Slot {
+        uint64_t a, b;
+        RouteT k;
+        uint32_t n;  // 0: empty slot
+    };
+
+    struct alignas(64) Shard {
+        SpinLock lk;
+        std::vector<Slot> slots;
+        std::size_t used = 0;
+
+        Slot* find(const RouteT& r, uint64_t h) {
+            if (slots.empty()) {
+                return nullptr;
+            }
+            const std::size_t mask = slots.size() - 1;
+            for (std::size_t i = static_cast<std::size_t>(h) & mask;; i = (i + 1) & mask) {
+                Slot& x = slots[i];
+                if (x.n == 0) {
+                    return nullptr;
+                }
+                if (x.k == r) {
+                    return &x;
+                }
+            }
+        }
+
+        /** An empty slot for r (r is absent); grows at 3/4 load. */
+        Slot& slotFor(const RouteT& r, uint64_t h) {
+            if (4 * (used + 1) > 3 * slots.size()) {
+                grow();
+            }
+            const std::size_t mask = slots.size() - 1;
+            std::size_t i = static_cast<std::size_t>(h) & mask;
+            while (slots[i].n != 0) {
+                i = (i + 1) & mask;
+            }
+            (void)r;
+            return slots[i];
+        }
+
+        void grow() {
+            std::vector<Slot> old;
+            old.swap(slots);
+            slots.assign(old.empty() ? 16 : 2 * old.size(), Slot{0, 0, RouteT{}, 0});
+            const std::size_t mask = slots.size() - 1;
+            for (const Slot& x : old) {
+                if (x.n != 0) {
+                    std::size_t i = static_cast<std::size_t>(hashOf(x.k)) & mask;
+                    while (slots[i].n != 0) {
+                        i = (i + 1) & mask;
+                    }
+                    slots[i] = x;
+                }
+            }
+        }
+
+        /** Remove x (linear probing: re-place the rest of its cluster). */
+        void erase(Slot* x) {
+            const std::size_t mask = slots.size() - 1;
+            std::size_t i = static_cast<std::size_t>(x - slots.data());
+            slots[i].n = 0;
+            used--;
+            for (std::size_t j = (i + 1) & mask; slots[j].n != 0; j = (j + 1) & mask) {
+                Slot y = slots[j];
+                slots[j].n = 0;
+                std::size_t k = static_cast<std::size_t>(hashOf(y.k)) & mask;
+                while (slots[k].n != 0) {
+                    k = (k + 1) & mask;
+                }
+                slots[k] = y;
+            }
+        }
+    };
+
+    static uint64_t hashOf(const RouteT& r) {
+        uint64_t h = 0x2545f4914f6cdd1dULL;
+        for (std::size_t i = 0; i < R; i++) {
+            h = mix64(h ^ word(r[i]));
+        }
+        return h;
+    }
+
+    std::unique_ptr<Shard[]> sh;
+    std::atomic<std::size_t> count{0};
+    std::size_t peakEntries = 0, peakBytes = 0;
+    bool on = false;
 };
 
 }  // namespace souffle::batchskip

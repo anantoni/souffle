@@ -105,7 +105,90 @@ k). Its last fact arrives at J' >= i'.
 
 So `head(d)` is in the result in every case, and the fixpoint is the same.
 
-## Exactness of "equal set"
+## Set ids
+
+A skip needs "the same set was already pushed into this key". Sets get ids,
+and claims are (key, set id) pairs. There are two ways to get ids.
+
+### Fingerprint mode (default)
+
+- A row's two lanes: two independent 64-bit mixers (splitmix64 and
+  MurmurHash3's fmix64), each chained over the row's payload values.
+- A set's fingerprint: per lane the wrapping sum of its rows' lane values,
+  plus the number of rows. The id is (lane 1 xor a mix of the size, lane 2),
+  128 bits. Sums do not depend on order, so nothing is sorted, and nothing
+  is stored per set.
+- Full payload sets (edge-delta versions) of a plain B-tree payload relation,
+  looked up by exactly the route columns: a fingerprint table
+  (`souffle::batchskip::FpTable`) maps route -> (fingerprint, size). An entry
+  is made on the first miss of its route, by one scan of the set, and is
+  then kept up to date: at the top of each loop iteration, before any query
+  reads the relation, every tuple of the payload relation's delta is added
+  to its route's entry (if the route has one). The activation reads the
+  entry instead of scanning, sorting and hashing the set. Payload-delta
+  groups are summed from the sorted delta. Sets of set-layout relations keep
+  their frozen set ids (see below).
+- The generator uses a table only when the loop changes the payload
+  relation by the semi-naive merge of `@new` (with the swap of `@delta` and
+  `@new`) or not at all. Otherwise, or with another representation, or when
+  the lookup binds other columns, sets are summed by a scan on each route
+  cache miss.
+- While a rule does not skip, its table is dropped at the top of the next
+  iteration (it would not be kept up to date); it refills on the next probe.
+
+Exactness:
+
+1. Same source. Within one fixpoint the full payload relation only grows,
+   so for one route, a set of a given size is one set: (route, size)
+   identifies it exactly. The table entry equals the set: it starts as a
+   scan of the set while the relation does not change (queries insert into
+   `@new`), and each later tuple of the relation passes once through a delta
+   (a delta holds only tuples that were not in the relation: the head check
+   of semi-naive evaluation), and is added once. Two activations of one
+   route with equal size therefore get equal ids, with no hashing of rows
+   involved. A payload-delta group is the delta of one route in one query;
+   it is computed once per group.
+2. Cross source (different routes, or a delta group and a full set). Equal
+   sets always get equal ids. Unequal sets get equal ids only on a
+   fingerprint collision, and then a skip can be wrong: the skipped push
+   would have derived tuples that the earlier push did not.
+
+Collision bound (a probability statement, not a proof). Model the two lanes
+of distinct rows as independent uniform 64-bit values. For two unequal sets
+S and T, some row is in exactly one of them; its lane value enters the
+difference of the two sums with coefficient +1 or -1, independent of all
+other terms, so each lane sum matches with probability 2^-64, and both
+together (with the size, which equal ids also need when the sizes are
+equal) with probability 2^-128. A wrong skip needs a skipped activation
+whose id equals the id of an unequal set claimed under the same key, so over
+a run with A activations and C claims the chance of any wrong skip is at
+most A x C x 2^-128. For 10^10 activations and 10^10 claims (above the
+largest Doop runs measured: eclipse-1cs has 6.5 x 10^8 activations in its
+largest rule) that is below 3 x 10^-19. A fingerprint id meets a set-layout
+id only if lane 2 equals the fixed tag: 2^-64 per set, and then lane 1 must
+also equal a 32-bit set id.
+
+Limits of the model: the mixers are fixed, public functions, not random
+ones. Inputs crafted to collide (for example with a generalized birthday
+search on the 64-bit lane sums) can break the bound. For programs whose
+input facts come from someone who may want a wrong result, use
+`SOUFFLE_BATCH_SKIP_FP=0`.
+
+Checking: `SOUFFLE_BATCH_SKIP_FP_AUDIT=1` also computes the exact id of
+every set (the intern table below) and keeps, per claim, its exact id and
+its source (route, kind, size). With `SOUFFLE_BATCH_SKIP_STATS=1` it prints
+per rule how many skips were decided by the same source and how many across
+sources, how many had equal fingerprints but unequal sets (`false`, must be
+0) and how many table entries differed from a fresh scan (`table_bad`, must
+be 0). Audit runs bypass the route cache and are slow.
+
+Relation to `SOUFFLE_BATCH_SKIP_EXACT=0` (old hash-only mode): both trust a
+128-bit hash across sources with the same kind of bound. EXACT=0 still
+gathered and sorted each set and hashed it in order; the fingerprint mode
+does not gather or sort, gets full sets from the table, and needs no hashing
+at all to identify a same-source repeat.
+
+### Exact intern table (`SOUFFLE_BATCH_SKIP_FP=0`, the old behaviour)
 
 Sets are compared exactly:
 
@@ -115,13 +198,14 @@ Sets are compared exactly:
   rows are compared; a mismatch is counted as a collision and does not match.
 - Equal set ids therefore mean equal sets.
 
-Cost: one pass over the set to hash it, one compare on a hit, and the rows of
-each distinct set. With every rule skipping, stored sets take 101 MB on Doop
-sunflow 1-obj and 110 MB on spring, with no collisions.
+Cost: a gather and a sort per set (per route cache miss), one pass over the
+set to hash it, one compare on a hit, and the rows of each distinct set.
+With every rule skipping, stored sets take 101 MB on Doop sunflow 1-obj and
+110 MB on spring, with no collisions.
 
-`SOUFFLE_BATCH_SKIP_EXACT=0` uses the 128-bit hash alone (no rows kept, no
-compare). The exact mode counts collisions, so it doubles as the check of the
-hash-only mode.
+`SOUFFLE_BATCH_SKIP_FP=0 SOUFFLE_BATCH_SKIP_EXACT=0` uses the 128-bit hash
+alone (no rows kept, no compare). The exact mode counts collisions, so it
+doubles as the check of the hash-only mode.
 
 ## Run-time behaviour (`souffle/datastructure/BatchSkip.h`)
 
@@ -254,7 +338,9 @@ Compile the generated program with `-DSOUFFLE_BATCH_SKIP_PROFILE` and run it
 with `SOUFFLE_BATCH_SKIP_STATS=1`. Per rule it prints the wall time of its
 skipping and plain queries, the grouping time, per shape the parallel region
 time and its imbalance (slowest thread minus mean), and per-thread sums of
-claim time, lock wait and intern time.
+claim time, lock wait and intern time (the time to get set ids: gathering or
+scanning the set, the table lookup, sorting and the intern table; before the
+fingerprint mode it covered only the sort, hash and intern lookup).
 
 ## Switches
 
@@ -262,7 +348,10 @@ claim time, lock wait and intern time.
 |---|---|
 | `--no-batch-skip` (souffle, when compiling) | no batch-skip code |
 | `SOUFFLE_BATCH_SKIP=off` (run time) | plain code for every rule |
-| `SOUFFLE_BATCH_SKIP_EXACT=0` (run time) | hash-only set ids |
+| `SOUFFLE_BATCH_SKIP_FP=0` (run time) | exact intern table instead of fingerprints (old behaviour) |
+| `SOUFFLE_BATCH_SKIP_FP_AUDIT=1` (run time) | fingerprint mode, plus exact ids to classify and check every skip (slow) |
+| `SOUFFLE_BATCH_SKIP_EXACT=0` (run time, with `FP=0`) | hash-only set ids |
+| `SOUFFLE_BATCH_SKIP_NO_FP_TABLE=1` (souffle, when compiling) | no fingerprint tables (full sets are summed by a scan on each route cache miss) |
 | `SOUFFLE_BATCH_SKIP_MIN_HIT`, `_DECAY`, `_PROBE`, `_REPROBE`, `_MIN_ACTS`, `_MIN_QUERIES`, `_EXIT_HIT`, `_FIRST_MAX_ROWS` (run time) | adaptive policy, see above |
 | `SOUFFLE_BATCH_SKIP_EXIT=final` (run time) | old never-fires exit: off for good, tables freed |
 | `SOUFFLE_BATCH_SKIP_ZERO_ACTS` (run time, default 1000, 0 = off) | zero-hit stop: a probe window with this many activations and no skipped match stops at once (back-off), without waiting for `_MIN_ACTS` |
