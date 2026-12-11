@@ -188,6 +188,19 @@ gathered and sorted each set and hashed it in order; the fingerprint mode
 does not gather or sort, gets full sets from the table, and needs no hashing
 at all to identify a same-source repeat.
 
+Measured (Doop, 16 threads, ursa, Dec 2026; full table in the fpskip work
+notes): skip decisions are identical to the exact mode (same activations,
+hits and skipped matches per rule). Audit runs on avrora, pmd, sunflow,
+spring-2objH, h2-1cs and eclipse-1cs: 2.71 x 10^9 skips, of which 18,232
+were same-source and the rest cross-source; 0 false matches, 0 bad table
+entries. So nearly every skip rests on the fingerprint, not on the exact
+same-source identity. Set-id time (thread sums, profiling build) falls by
+about three quarters (avrora 3.64 -> 0.93 s, pmd 4.78 -> 1.36 s, h2-1cs
+12.72 -> 3.09 s), but claim time is 5-40 times larger (17-123 s) and is
+unchanged, so wall time moves within noise (within +-1% median of 6 reps).
+Stored sets (28-269 MB) are replaced by tables of 9-26 MB; peak RSS falls
+0.4-2.8%, because the claim tables dominate batch-skip memory.
+
 ### Exact intern table (`SOUFFLE_BATCH_SKIP_FP=0`, the old behaviour)
 
 Sets are compared exactly:
