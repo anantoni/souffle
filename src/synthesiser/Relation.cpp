@@ -14,11 +14,13 @@
 #include "souffle/utility/StreamUtil.h"
 #include "synthesiser/Utils.h"
 #include <algorithm>
+#include <cstdlib>
 #include <cassert>
 #include <functional>
 #include <map>
 #include <set>
 #include <sstream>
+#include <string>
 #include <vector>
 
 namespace souffle::synthesiser {
@@ -122,6 +124,36 @@ void NullaryRelation::generateTypeStruct(GenDb& db) {
 
 // -------- Direct Indexed B-Tree Relation --------
 
+namespace {
+/**
+ * Whether non-covering indexes get a total order (SOUFFLE_FULL_ORDERS, default on; 0 = off).
+ *
+ * A relation is a set, so its tuples are distinct on all columns. An index whose order does
+ * not cover all columns was a btree_multiset ordered by that prefix only. Appending the missing
+ * columns (in ascending column order, as the interpreter does) makes it a btree_set with the
+ * same prefix searches: lower/upper bounds already carry MIN/MAX in the unbound columns.
+ * Why: a multiset with many tuples per prefix value fills its nodes badly. Inner nodes descend
+ * with lower_bound and leaves insert at upper_bound, so every insert of a frequent prefix lands
+ * in the first leaf of its run; that leaf splits at 3/4 and leaves a right sibling with
+ * maxKeys/4 keys that is never filled again (about 3.2 of 14 keys per node, 3.3x the bytes of
+ * a set over the same tuples).
+ */
+bool fullOrdersOn() {
+    const char* v = std::getenv("SOUFFLE_FULL_ORDERS");
+    return v == nullptr || std::string(v) != "0";
+}
+
+/** Append the columns missing from ind (ascending) so that it orders all arity columns. */
+void expandToTotal(LexOrder& ind, std::size_t arity) {
+    std::set<std::size_t> have(ind.begin(), ind.end());
+    for (std::size_t i = 0; i < arity; i++) {
+        if (have.find(i) == have.end()) {
+            ind.push_back(i);
+        }
+    }
+}
+}  // namespace
+
 /** Generate index set for a direct indexed relation */
 void DirectRelation::computeIndices() {
     // Generate and set indices
@@ -168,6 +200,12 @@ void DirectRelation::computeIndices() {
         index_nr++;
     }
     assert(masterIndex < inds.size() && "no full index in relation");
+    // the master index stays the one chosen above; the others become total orders
+    if (!hasAuxiliary && !hasErase && fullOrdersOn()) {
+        for (auto& ind : inds) {
+            expandToTotal(ind, getArity());
+        }
+    }
     computedIndices = inds;
 }
 
@@ -710,6 +748,11 @@ void IndirectRelation::computeIndices() {
         }
     }
     assert(masterIndex < inds.size() && "no full index in relation");
+    if (fullOrdersOn()) {
+        for (auto& ind : inds) {
+            expandToTotal(ind, getArity());
+        }
+    }
     computedIndices = inds;
 }
 
