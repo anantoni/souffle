@@ -676,6 +676,9 @@ std::vector<MainOption> getMainOptions() {
       {"no-insert-buffers", nextOptChar++, "", "", false,
           "Compiled programs: rules insert new tuples directly into the shared B-trees instead of "
           "per-thread buffers."},
+      {"no-query-buffers", nextOptChar++, "", "", false,
+          "Compiled programs: single-scan rules outside of loops insert directly into the shared "
+          "B-trees instead of per-thread buffers flushed by one bulk insert."},
       {"no-head-check", nextOptChar++, "", "", false,
           "Compiled programs: emit head checks of recursive rules as plain contains() calls instead of "
           "the insert buffer's checks (finger search, run-time switch SOUFFLE_HCK)."},
