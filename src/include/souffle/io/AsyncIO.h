@@ -71,7 +71,9 @@ namespace souffle {
  */
 class SymbolCollector : public SymbolTable {
 public:
-    static constexpr std::size_t SHARDS = 256;
+    // many shards: fewer threads wait on one shard mutex (256: 0.57 s, 4096: 0.37 s to collect
+    // the 2.75 M symbols of a 1.7 GB input on 16 threads)
+    static constexpr std::size_t SHARDS = 4096;
 
     RamDomain encode(const std::string& symbol) override {
         auto& shard = shards[std::hash<std::string>()(symbol) % SHARDS];
@@ -625,9 +627,20 @@ private:
         }
         const auto tCollected = Clock::now();
         // sample sort: split the symbols into buckets by splitters, sort the buckets in parallel
-        const std::size_t shardCount = SymbolCollector::SHARDS;
+        // the collector has many small shards (less lock contention); sort in 256 groups of them
+        const std::size_t shardCount = std::min<std::size_t>(256, SymbolCollector::SHARDS);
         std::vector<std::vector<std::string>> source(shardCount);
-        runTasks(shardCount, [&](std::size_t s) { source[s] = collector->take(s); });
+        runTasks(shardCount, [&](std::size_t s) {
+            for (std::size_t j = s; j < SymbolCollector::SHARDS; j += shardCount) {
+                auto part = collector->take(j);
+                if (source[s].empty()) {
+                    source[s] = std::move(part);
+                } else {
+                    source[s].insert(source[s].end(), std::make_move_iterator(part.begin()),
+                            std::make_move_iterator(part.end()));
+                }
+            }
+        });
         collector.reset();
         const std::size_t bucketCount = 8 * pool->size();
         std::vector<std::string> splitters;
