@@ -184,6 +184,67 @@ protected:
     }
 
     /**
+     * Insert converted blocks (`parts`) into the empty relation: the threads of the insert copy
+     * the parts into their lanes in parallel (each part freed once copied), so no thread copies
+     * the whole relation alone; then one partitioned bulk insert (BulkInsert.h).
+     */
+    template <typename T, typename Tuple>
+    static void bulkInsertParts(T& relation, std::vector<std::vector<Tuple>>& parts, std::size_t budget) {
+        std::size_t n = 0;
+        for (const auto& part : parts) {
+            n += part.size();
+        }
+        if (n == 0) {
+            return;
+        }
+        if (n < bulk::minParallelTuples()) {
+            auto ctx = relation.createContext();
+            for (auto& part : parts) {
+                for (const Tuple& x : part) {
+                    relation.insert(x, ctx);
+                }
+            }
+            return;
+        }
+        auto& inUse = bulkThreadsInUse();
+        const std::size_t want = std::min<std::size_t>(budget, std::max<std::size_t>(n / 4096, 1));
+        std::size_t k = 1;
+        std::size_t cur = inUse.load();
+        while (true) {
+            const std::size_t freeThreads = cur < budget ? budget - cur : 0;
+            k = std::max<std::size_t>(1, std::min(want, freeThreads));
+            if (inUse.compare_exchange_weak(cur, cur + k)) {
+                break;
+            }
+        }
+        bulk::Lanes<Tuple> lanes(k);
+        try {
+            // lane i gets parts i, i+k, ...: copied by its own thread, each part freed when copied
+            const std::size_t np = parts.size();
+#pragma omp parallel for num_threads(static_cast<int>(k)) schedule(static, 1)
+            for (std::size_t i = 0; i < k; i++) {
+                auto& v = lanes[i].v;
+                std::size_t total = 0;
+                for (std::size_t j = i; j < np; j += k) {
+                    total += parts[j].size();
+                }
+                v.reserve(total);
+                for (std::size_t j = i; j < np; j += k) {
+                    v.insert(v.end(), parts[j].begin(), parts[j].end());
+                    std::vector<Tuple>().swap(parts[j]);
+                }
+            }
+            bulk::detail::partitionedInsert(
+                    relation, lanes, static_cast<const std::vector<std::vector<Tuple>>*>(nullptr));
+        } catch (...) {
+            inUse -= k;
+            throw;
+        }
+        inUse -= k;
+        std::vector<std::vector<Tuple>>().swap(parts);
+    }
+
+    /**
      * Bulk load without IO threads for formats with blocks: blocks are read and parsed on this
      * thread in input order (same symbol and record ids as reading tuple by tuple; the block
      * parser of a format may be faster than its tuple reader), then inserted in bulk.
@@ -247,12 +308,12 @@ protected:
         const std::size_t width = typeAttributes.size();
         const std::size_t maxInFlight = 2 * pool.size() + 2;
         const std::size_t L = bulkInputThreads(&pool);
-        bulk::Lanes<Tuple> lanes(L);
         struct Conv {
             std::vector<Tuple> rows;
         };
+        // converted blocks in input order; the bulk insert copies them into its lanes in parallel
+        std::vector<std::vector<Tuple>> parts;
         std::deque<std::tuple<std::shared_ptr<Block>, std::shared_ptr<Conv>, IOPool::TaskPtr>> inFlight;
-        std::size_t next = 0;
         auto appendFront = [&]() {
             auto [block, conv, task] = std::move(inFlight.front());
             inFlight.pop_front();
@@ -260,8 +321,9 @@ protected:
             if (task->error()) {
                 std::rethrow_exception(task->error());
             }
-            auto& dst = lanes[next++ % L].v;
-            dst.insert(dst.end(), conv->rows.begin(), conv->rows.end());
+            if (!conv->rows.empty()) {
+                parts.push_back(std::move(conv->rows));
+            }
         };
         try {
             while (true) {
@@ -296,7 +358,7 @@ protected:
             }
             throw;
         }
-        bulkInsertLanes(relation, lanes, L);
+        bulkInsertParts(relation, parts, L);
     }
 
     /** SOUFFLE_IO_INSERT=parallel: block tasks insert their own tuples (see readAllBlocks()). */
