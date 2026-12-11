@@ -39,6 +39,16 @@
 
 namespace souffle {
 
+/**
+ * True when the process ends right after the program has run (set by the main() of a compiled
+ * program, whose program object is never destroyed): purges of relations that would only free
+ * memory just before the exit are then skipped.
+ */
+inline bool& exitAfterRun() {
+    static bool exitAfterRun = false;
+    return exitAfterRun;
+}
+
 class tuple;
 
 /**

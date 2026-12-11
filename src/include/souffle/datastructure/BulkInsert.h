@@ -1142,7 +1142,9 @@ public:
             return;
         }
 #ifdef _OPENMP
-#pragma omp parallel num_threads(std::min<int>(T, static_cast<int>(ops.size())))
+        // the whole team: a big tree frees its subtrees as tasks (freeInner), so a team of only
+        // ops.size() threads left one big relation to one or two threads (cross-thread frees)
+#pragma omp parallel num_threads(wideTeam() ? T : std::min<int>(T, static_cast<int>(ops.size())))
 #pragma omp single
         {
             for (std::size_t i = 0; i < ops.size(); i++) {
@@ -1151,6 +1153,15 @@ public:
             }
         }
 #endif
+    }
+
+    /** SOUFFLE_CLEAR_WIDE=0: a team of one thread per clear, as before. */
+    static bool wideTeam() {
+        static const bool on = [] {
+            const char* e = std::getenv("SOUFFLE_CLEAR_WIDE");
+            return e == nullptr || std::string(e) != "0";
+        }();
+        return on;
     }
 
     static bool enabled() {

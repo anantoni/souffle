@@ -1382,7 +1382,9 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     !contains(synthesiser.storeRelations, Relation->getName()) && !Relation->isTemp();
 
             if (isIntermediate) {
-                out << "if (pruneImdtRels) ";
+                // exit purge: only frees memory right before the process ends
+                out << (contains(synthesiser.exitClears, &clear) ? "if (pruneImdtRels && !souffle::exitAfterRun()) "
+                                                                 : "if (pruneImdtRels) ");
             }
             if (Relation->isTemp() || isIntermediate) {
                 out << synthesiser.getRelationName(Relation) << "->purge();\n";
@@ -4350,6 +4352,62 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
 
     withSharedLibrary = false;
 
+    // exit purges: the clears that end the program (after its last other statement), at the end
+    // of the main program or of the last subroutine it calls
+    exitClears.clear();
+    if (!glb.config().has("no-skip-exit-purge") && !glb.config().has("profile") &&
+            !glb.config().has("provenance")) {
+        auto flatten = [](const ram::Statement& stmt, std::vector<const ram::Statement*>& out, auto& self) -> void {
+            if (const auto* seq = as<ram::Sequence>(stmt)) {
+                for (const auto* cur : seq->getStatements()) {
+                    self(*cur, out, self);
+                }
+            } else {
+                out.push_back(&stmt);
+            }
+        };
+        std::vector<const ram::Statement*> mainBody;
+        flatten(prog.getMain(), mainBody, flatten);
+        std::size_t i = mainBody.size();
+        while (i > 0 && (isA<ram::Clear>(mainBody[i - 1]) ||
+                                (isA<ram::IO>(mainBody[i - 1]) &&
+                                        as<ram::IO>(mainBody[i - 1])->get("operation") != "input"))) {
+            if (const auto* clear = as<ram::Clear>(mainBody[i - 1])) {
+                exitClears.insert(clear);
+            }
+            --i;
+        }
+        if (i > 0) {
+            if (const auto* call = as<ram::Call>(mainBody[i - 1])) {
+                const auto subs = prog.getSubroutines();
+                std::string subName = call->getName();
+                if (subName.rfind("stratum_", 0) == 0) {
+                    subName = subName.substr(8);
+                }
+                auto it = subs.find(subName);
+                std::size_t calls = 0;
+                visit(prog.getMain(), [&](const ram::Call& c) { calls += c.getName() == call->getName() ? 1 : 0; });
+                if (it != subs.end() && calls == 1) {
+                    std::vector<const ram::Statement*> subBody;
+                    flatten(*it->second, subBody, flatten);
+                    // the trailing clears and stores (a store needs no clear of another relation)
+                    for (std::size_t k = subBody.size(); k > 0; --k) {
+                        const auto* st = subBody[k - 1];
+                        if (const auto* clear = as<ram::Clear>(st)) {
+                            exitClears.insert(clear);
+                        } else if (const auto* io = as<ram::IO>(st)) {
+                            if (io->get("operation") == "input") {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     std::string classname = "Sf_" + id;
 
     // generate C++ program
@@ -5181,6 +5239,7 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
             "static_cast<std::size_t>(omp_get_max_threads()));\n";
     hook << "\n#endif\n";
     hook << "obj.setNumIOJobs(opt.getNumIOJobs());\n";
+    hook << "souffle::exitAfterRun() = true;\n";
 
     if (glb.config().has("profile")) {
         hook << R"_(souffle::ProfileEventSingleton::instance().makeConfigRecord("", opt.getSourceFileName());)_"

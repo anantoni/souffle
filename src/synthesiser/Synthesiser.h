@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "ram/Clear.h"
 #include "ram/Operation.h"
 #include "ram/Relation.h"
 #include "ram/Statement.h"
@@ -93,6 +94,9 @@ private:
 
     /** Output relations */
     std::set<std::string> storeRelations;
+
+    /** Clears of intermediate relations that are the last statements of the program (exit purges) */
+    std::set<const ram::Clear*> exitClears;
 
     /** Ids of load statements, for parallel IO (prefetched loads) */
     std::map<const ram::IO*, std::size_t> loadIds;
