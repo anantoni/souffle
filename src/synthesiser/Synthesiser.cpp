@@ -33,6 +33,7 @@
 #include "ram/Constraint.h"
 #include "ram/DebugInfo.h"
 #include "ram/EmptinessCheck.h"
+#include "ram/PlanChoice.h"
 #include "ram/Erase.h"
 #include "ram/GuardedInsert.h"
 #include "ram/ExistenceCheck.h"
@@ -289,6 +290,40 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
 
         // set while emitting the per-thread body of a rule of a RuleGroup: the name of its loop
         std::string groupLoopName;
+        /** --autoplan: code of the cost sink of the query being emitted ("" if none) */
+        std::string planSinkCode;
+        /** --autoplan: round counters of the enclosing loops (innermost last) */
+        std::vector<std::string> planRoundVars;
+
+        /** The chooser site of a PlanChoice, as a reference cached in a function-local static */
+        std::string planSiteCode(const PlanChoice& pc) {
+            synthesiser.currentClass->addInclude("\"souffle/utility/AutoPlan.h\"");
+            std::stringstream ss;
+            ss << "souffle::autoplan::site(" << pc.getSite() << ", " << raw_str(pc.getLabel()) << ", "
+               << pc.getLimit() << "ULL)";
+            return ss.str();
+        }
+
+        /**
+         * The cost sink of a query guarded by a PlanChoice: plan F (delta-first) if the choice is
+         * positive, plan S if it is negated; "" if the query has no PlanChoice.
+         */
+        std::string planSinkFor(const Query& query) {
+            std::set<const PlanChoice*> negated;
+            visit(query, [&](const Negation& neg) {
+                if (const auto* pc = as<PlanChoice>(neg.getOperand())) {
+                    negated.insert(pc);
+                }
+            });
+            std::string code;
+            visit(query, [&](const PlanChoice& pc) {
+                if (code.empty()) {
+                    code = "[&]() { static auto& aps = " + planSiteCode(pc) + "; return aps.sink(" +
+                           (negated.count(&pc) > 0 ? "false" : "true") + "); }()";
+                }
+            });
+            return code;
+        }
 
         // Per-thread insert buffers (souffle/datastructure/BulkInsert.h), decided per loop:
         // the inserts that push into a buffer, and the buffers to flush before each loop exit.
@@ -359,6 +394,8 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     reads.insert(ex->getRelation());
                 } else if (const auto* em = as<EmptinessCheck>(n)) {
                     reads.insert(em->getRelation());
+                } else if (const auto* pc = as<PlanChoice>(n)) {
+                    reads.insert(pc->getRelation());
                 } else if (const auto* sz = as<RelationSize>(n)) {
                     reads.insert(sz->getRelation());
                 } else if (const auto* rs = as<RelationStatement>(n)) {
@@ -1472,6 +1509,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
 
         void visit_(type_identity<Query>, const Query& query, std::ostream& out) override {
             PRINT_BEGIN_COMMENT(out);
+            planSinkCode = planSinkFor(query);
 
             // copy of a whole relation into a set-layout relation: merge and close the round
             if (auto merge = matchSetLayoutMerge(query)) {
@@ -2065,6 +2103,9 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             if (bs != nullptr && !skipInGroup) {
                 out << "rg_loop_" << id << ".setAlone(rg_bsqs_" << id << ");\n";
             }
+            if (const std::string sink = planSinkFor(query); !sink.empty()) {
+                out << "rg_loop_" << id << ".setCostSink(" << sink << ");\n";
+            }
             out << "auto rg_task_" << id << " = [&](int mode) {\n";
             if (bs != nullptr && !skipInGroup) {
                 // mode 3: the skipping form on its own, with its own parallel region
@@ -2307,8 +2348,21 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             for (const auto& t : fpTables) {
                 out << t.field << ".begin(" << t.ruleField << ".fpMode() && " << t.ruleField << ".active());\n";
             }
+            // --autoplan: a round counter that tells the chooser sites of this loop when a new
+            // round starts (the delta relations keep their addresses across rounds)
+            bool roundCounter = false;
+            if (glb.config().has("autoplan")) {
+                visit(loop.getBody(), [&](const PlanChoice&) { roundCounter = true; });
+            }
+            if (roundCounter) {
+                planRoundVars.push_back("autoplanRound" + std::to_string(planRoundVars.size()));
+                out << "{\nstd::uint64_t " << planRoundVars.back() << " = 0;\n";
+            }
             out << "iter = 0;\n";
             out << "for(;;) {\n";
+            if (roundCounter) {
+                out << "++" << planRoundVars.back() << ";\n";
+            }
             loopDepth++;
             for (const auto& t : fpTables) {
                 emitFpTableUpdate(t, out);
@@ -2320,6 +2374,10 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             out << "iter = 0;\n";
             for (const auto& t : fpTables) {
                 out << t.field << ".finish(" << raw_str(t.label) << ", " << t.ruleField << ".statsOn());\n";
+            }
+            if (roundCounter) {
+                out << "}\n";
+                planRoundVars.pop_back();
             }
             for (const auto& [field, msg] : skipRules) {
                 out << field << ".finish();\n";
@@ -2497,6 +2555,9 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 return;
             }
             out << "souffle::SplittingLoop<std::decay_t<decltype(part)>::value_type> loop(part);\n";
+            if (!planSinkCode.empty()) {
+                out << "loop.setCostSink(" << planSinkCode << ");\n";
+            }
             out << "PARALLEL_START_IF(souffle::parallelWorthIt(part))\n";
             out << preamble.str();
             out << "loop.run([&](auto& blk) {\n";
@@ -3845,6 +3906,21 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             PRINT_END_COMMENT(out);
         }
 
+        void visit_(type_identity<PlanChoice>, const PlanChoice& pc, std::ostream& out) override {
+            PRINT_BEGIN_COMMENT(out);
+            const std::string rel = synthesiser.getRelationName(synthesiser.lookup(pc.getRelation()));
+            const std::string round = planRoundVars.empty() ? "0" : planRoundVars.back();
+            if (glb.config().get("autoplan") == "flip") {
+                // test mode: the two plans take turns, round by round
+                out << "(" << round << " % 2 == 1)";
+                PRINT_END_COMMENT(out);
+                return;
+            }
+            out << "[&]() -> bool { static auto& aps = " << planSiteCode(pc) << "; return aps.deltaFirst(" << round
+                << ", " << relSizeExpr(rel) << "); }()";
+            PRINT_END_COMMENT(out);
+        }
+
         void visit_(type_identity<RelationSize>, const RelationSize& size, std::ostream& out) override {
             PRINT_BEGIN_COMMENT(out);
             out << "(RamDomain)" << relSizeExpr(synthesiser.getRelationName(synthesiser.lookup(size.getRelation())));
@@ -4404,6 +4480,7 @@ std::set<std::string> Synthesiser::accessedRelations(Statement& stmt) {
     visit(stmt, [&](const RelationStatement& node) { accessed.insert(node.getRelation()); });
     visit(stmt, [&](const AbstractExistenceCheck& node) { accessed.insert(node.getRelation()); });
     visit(stmt, [&](const EmptinessCheck& node) { accessed.insert(node.getRelation()); });
+    visit(stmt, [&](const PlanChoice& node) { accessed.insert(node.getRelation()); });
     visit(stmt, [&](const RelationSize& node) { accessed.insert(node.getRelation()); });
     visit(stmt, [&](const BinRelationStatement& node) {
         accessed.insert(node.getFirstRelation());

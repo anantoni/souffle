@@ -90,6 +90,7 @@ public:
             NK_EmptinessCheck,
             NK_False,
             NK_Negation,
+            NK_PlanChoice,
             NK_True,
         NK_LastCondition,
 

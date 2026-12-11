@@ -165,6 +165,11 @@ public:
         return deltaFirstRelations;
     }
 
+    /** --autoplan: a fresh chooser site number (one per rule version with two plans) */
+    std::size_t newPlanSite() const {
+        return planSites++;
+    }
+
     /** Translation strategy */
     Own<ram::Statement> translateNonRecursiveClause(
             const ast::Clause& clause, TranslationMode mode = DEFAULT) const;
@@ -192,6 +197,7 @@ private:
     Own<ast::SipsMetric> sipsMetric;
     Own<ast::SipsMetric> deltaFirstSipsMetric;
     mutable std::vector<std::string> deltaFirstRelations;
+    mutable std::size_t planSites = 0;
     Own<TranslationStrategy> translationStrategy;
     std::map<const ast::Relation*, const ast::Relation*> deltaRel;
     ast::UnorderedQualifiedNameMap<const ast::Lattice*> lattices;

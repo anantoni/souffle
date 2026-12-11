@@ -33,6 +33,7 @@
 #include "ram/Constraint.h"
 #include "ram/DebugInfo.h"
 #include "ram/EmptinessCheck.h"
+#include "ram/PlanChoice.h"
 #include "ram/Erase.h"
 #include "ram/EstimateJoinSize.h"
 #include "ram/ExistenceCheck.h"
@@ -139,6 +140,7 @@ struct Visitor : souffle::detail::VisitorBase<R, NodeType, Params...> {
         SOUFFLE_VISITOR_FORWARD(True);
         SOUFFLE_VISITOR_FORWARD(False);
         SOUFFLE_VISITOR_FORWARD(EmptinessCheck);
+        SOUFFLE_VISITOR_FORWARD(PlanChoice);
         SOUFFLE_VISITOR_FORWARD(ProvenanceExistenceCheck);
         SOUFFLE_VISITOR_FORWARD(ExistenceCheck);
         SOUFFLE_VISITOR_FORWARD(Conjunction);
@@ -258,6 +260,7 @@ protected:
     SOUFFLE_VISITOR_LINK(ProvenanceExistenceCheck, AbstractExistenceCheck);
     SOUFFLE_VISITOR_LINK(ExistenceCheck, AbstractExistenceCheck);
     SOUFFLE_VISITOR_LINK(EmptinessCheck, Condition);
+    SOUFFLE_VISITOR_LINK(PlanChoice, Condition);
     SOUFFLE_VISITOR_LINK(AbstractExistenceCheck, Condition);
 
     SOUFFLE_VISITOR_LINK(Condition, Node);

@@ -1,0 +1,78 @@
+// Souffle - A Datalog Compiler
+// Copyright (c) 2026, The Souffle Developers. All rights reserved
+// Licensed under the Universal Permissive License v 1.0 as shown at:
+// - https://opensource.org/licenses/UPL
+// - <souffle root>/licenses/SOUFFLE-UPL.txt
+
+// Automatic plan choice (--autoplan, docs/autoplan.md) on the program of delta_first: per rule
+// version and round, the chooser picks the static or the delta-first plan from measured costs,
+// starting from the size rule |delta| <= 2 (small, so both plans run in some rounds). The
+// expected outputs are those of delta_first (made with --delta-first=0).
+
+.pragma "delta-first" "2"
+.pragma "autoplan" ""
+
+.decl Step(x:number, y:number)
+Step(i, i + 1) :- i = range(0, 300).
+
+.decl Base(inv:number, var:number)
+Base(i, i) :- i = range(0, 3000).
+
+.decl Resolve(t:number, inv:number, m:number)
+Resolve(t, i, t + i) :- t = range(0, 7), i = range(0, 3000, 2).
+
+// Val grows by one value per iteration; Ty and Pts follow it in the same SCC as Req.
+// The .plan starts both versions with Base; the delta-first plans start with Pts / Ty.
+.decl Val(v:number)
+.decl Ty(v:number, t:number)
+.decl Pts(v:number, var:number)
+.decl Req(inv:number, v:number, t:number, m:number)
+Val(0).
+Val(y) :- Val(x), Step(x, y).
+Val(v + 500) :- Req(_, v, _, _), v < 50.
+Ty(v, v % 7) :- Val(v).
+Pts(v, 3 * v) :- Val(v), v % 2 = 0, v < 900.
+Req(inv, v, t, m) :- Base(inv, var), Pts(v, var), Ty(v, t), Resolve(t, inv, m).
+ .plan 0:(1,2,3,4), 1:(1,2,3,4)
+
+.decl Both(v:number)
+.output Both
+Both(v) :- Ty(v, 3), Pts(v, _).
+
+// the Decl-delta plan searches Req by a column no other rule binds alone (a new index)
+.decl Resp(inv:number, v:number, k:number)
+.decl Decl(v:number, k:number)
+Decl(v, v + 1) :- Val(v).
+Resp(inv, v, k) :- Req(inv, v, _, _), Decl(v, k).
+ .plan 1:(1,2)
+Val(v + 700) :- Resp(_, v, _), v < 20.
+
+// records, constants, negation and a constraint around the delta atom
+.type Pair = [a:number, b:number]
+.decl Rec(r:Pair, v:number)
+Rec([v, v + 1], v) :- Val(v), v % 3 = 0.
+.decl Blocked(v:number)
+Blocked(i) :- i = range(0, 400, 11).
+.decl Hit(v:number, w:number)
+Hit(v, w) :- Rec([v, w], 0), Val(v).
+Hit(v, w) :- Rec([v, w], v), Val(v), !Blocked(v), w != 100.
+ .plan 1:(1,2)
+Val(v + 900) :- Hit(v, _), v < 10.
+
+.decl Count(name:symbol, n:number, s:number)
+.output Count
+Count("Val", n, s) :- n = count : Val(_), s = sum x : Val(x).
+Count("Ty", n, s) :- n = count : Ty(_, _), s = sum x : Ty(_, x).
+Count("Pts", n, s) :- n = count : Pts(_, _), s = sum x : Pts(_, x).
+Count("Req", n, s) :- n = count : Req(_, _, _, _), s = sum m : Req(_, _, _, m).
+Count("Resp", n, s) :- n = count : Resp(_, _, _), s = sum k : Resp(_, _, k).
+Count("Hit", n, s) :- n = count : Hit(_, _), s = sum w : Hit(_, w).
+
+// a delta-first plan would be a cross product (Far shares no variable with the delta):
+// no variant is made and the version keeps its order
+.decl Far(k:number)
+Far(k) :- k = range(0, 50).
+.decl Pairs(v:number, k:number)
+.output Pairs
+Pairs(v, k) :- Far(k), Hit(v, _), k < 3.
+Val(v + 1100) :- Pairs(v, 2), v < 5.

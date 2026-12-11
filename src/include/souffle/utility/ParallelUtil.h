@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <chrono>
 #include <condition_variable>
@@ -313,6 +314,25 @@ struct SplitState {
  * threads take its chunks, leave as soon as none is left (no waiting for the others), and come
  * back later to take ranges that are offered in it.
  */
+/**
+ * Work done in a parallel loop, for the run-time plan choice (AutoPlan.h): thread time spent in
+ * the loop body, number of ranges, and the longest single range. Filled by a SplittingLoop with a
+ * cost sink; read and reset by the chooser between rounds.
+ */
+struct LoopCost {
+    std::atomic<std::uint64_t> ns{0};
+    std::atomic<std::uint64_t> ranges{0};
+    std::atomic<std::uint64_t> maxRangeNs{0};
+
+    void add(std::uint64_t t) {
+        ns.fetch_add(t, std::memory_order_relaxed);
+        ranges.fetch_add(1, std::memory_order_relaxed);
+        std::uint64_t m = maxRangeNs.load(std::memory_order_relaxed);
+        while (t > m && !maxRangeNs.compare_exchange_weak(m, t, std::memory_order_relaxed)) {
+        }
+    }
+};
+
 template <class Chunk>
 class SplittingLoop {
     /** A sub-range of a chunk; chunk types need not be constructible from two iterators. */
@@ -326,6 +346,11 @@ public:
     /** A loop of a RuleGroup: idle and working threads are counted over the whole group. */
     SplittingLoop(const std::vector<Chunk>& part, SplitState& shared, std::size_t block = parallelSplitBlock())
             : part(part), block(block), st(&shared) {}
+
+    /** Adds the thread time of every range to *c (plan choice, AutoPlan.h); nullptr: no timing. */
+    void setCostSink(LoopCost* c) {
+        costSink = c;
+    }
 
     /** Number of times a range was split (for tests). */
     std::size_t splits() const {
@@ -443,12 +468,19 @@ private:
 
     template <class Body>
     void process(const Sub& chunk, Body& body) {
+        using clock = std::chrono::steady_clock;
         if (block == 0) {
             Sub all(chunk.begin(), chunk.end());
+            if (costSink == nullptr) {
+                body(all);
+                return;
+            }
+            const auto c0 = clock::now();
             body(all);
+            costSink->add(static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - c0).count()));
             return;
         }
-        using clock = std::chrono::steady_clock;
         const auto t0 = clock::now();
         std::size_t done = 0;    // tuples processed in this range
         std::size_t left = 0;    // tuples left in [cur, end), once counted (0: not counted)
@@ -495,6 +527,10 @@ private:
             end = mid;
             left -= left / 2;
         }
+        if (costSink != nullptr) {
+            costSink->add(static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - t0).count()));
+        }
     }
 
     /** Puts a range into the pool and wakes a sleeping idle thread. */
@@ -518,6 +554,7 @@ private:
     const std::vector<Chunk>& part;
     const std::size_t block;
     bool alone = false;
+    LoopCost* costSink = nullptr;
     SplitState own;
     SplitState* const st;
     alignas(hardware_destructive_interference_size) std::atomic<std::size_t> next{0};
