@@ -124,6 +124,16 @@ protected:
         return std::max<std::size_t>(k, 1);
     }
 
+    /** Tuples per thread of a bulk input insert (SOUFFLE_IO_BULK_GRAIN, default 262144). */
+    static std::size_t bulkInputGrain() {
+        static const std::size_t grain = []() {
+            const char* v = std::getenv("SOUFFLE_IO_BULK_GRAIN");
+            const std::size_t g = v != nullptr ? static_cast<std::size_t>(std::strtoull(v, nullptr, 10)) : 0;
+            return g > 0 ? g : std::size_t(1) << 18;
+        }();
+        return grain;
+    }
+
     /**
      * Threads of the bulk inserts of all loads together: at most bulkInputThreads(), so that
      * concurrent loads do not each start a full team of threads.
@@ -153,9 +163,12 @@ protected:
             }
             return;
         }
-        // take up to lanes.size() threads from the shared budget (at least one: this thread)
+        // take up to lanes.size() threads from the shared budget (at least one: this thread),
+        // one per bulkInputGrain() tuples. More threads start an OpenMP team on this IO thread;
+        // for small relations that team cost more than it saved: borrow (16 threads) took
+        // 15.8 s against 14.9 s with one insert thread, at 4096 tuples per thread.
         auto& inUse = bulkThreadsInUse();
-        std::size_t want = std::min<std::size_t>(lanes.size(), std::max<std::size_t>(n / 4096, 1));
+        std::size_t want = std::min<std::size_t>(lanes.size(), std::max<std::size_t>(n / bulkInputGrain(), 1));
         std::size_t k = 1;
         std::size_t cur = inUse.load();
         while (true) {
