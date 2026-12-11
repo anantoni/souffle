@@ -606,10 +606,17 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
         def << "if (cmp > 0) {\n";
         def << "    return make_range(ind_" << indNum << ".end(), ind_" << indNum << ".end());\n";
         def << "}\n";
-        // otherwise use the general method
-        def << "return make_range(ind_" << indNum << ".lower_bound(lower, h.hints_" << indNum << "_lower"
-            << "), ind_" << indNum << ".upper_bound(upper, h.hints_" << indNum << "_upper"
-            << "));\n";
+        // otherwise use the general method; a B-tree (not btree_delete) looks for the upper bound
+        // in the leaf of the lower bound first
+        if (!hasErase && !hasAuxiliary) {
+            def << "{\nauto lo = ind_" << indNum << ".lower_bound(lower, h.hints_" << indNum << "_lower);\n";
+            def << "return make_range(lo, ind_" << indNum << ".upper_bound_from(lo, upper, h.hints_" << indNum
+                << "_upper));\n}\n";
+        } else {
+            def << "return make_range(ind_" << indNum << ".lower_bound(lower, h.hints_" << indNum << "_lower"
+                << "), ind_" << indNum << ".upper_bound(upper, h.hints_" << indNum << "_upper"
+                << "));\n";
+        }
 
         def << "}\n";
 

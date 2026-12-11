@@ -909,6 +909,8 @@ public:
      * The iterator type to be utilized for scanning through btree instances.
      */
     class iterator {
+        friend class btree;
+
         // a pointer to the node currently referred to
         node const* cur;
 
@@ -1877,6 +1879,23 @@ public:
      * the first element that the given key is less than the referenced value. If
      * there is no such element, an end-iterator will be returned.
      */
+    /**
+     * upper_bound(k) for a range whose lower bound lo is already known (lo <= k): searched in
+     * the leaf of lo first, so a short range costs no second descent from the root.
+     */
+    iterator upper_bound_from(const iterator& lo, const Key& k, operation_hints& hints) const {
+        const node* n = lo.cur;
+        if (n != nullptr && !n->inner) {
+            auto a = &(n->keys[lo.pos]);
+            auto b = &(n->keys[n->numElements]);
+            auto pos = search.upper_bound(k, a, b, comp);
+            if (pos != b) {
+                return iterator(n, static_cast<field_index_type>(pos - &(n->keys[0])));
+            }
+        }
+        return upper_bound(k, hints);
+    }
+
     iterator upper_bound(const Key& k, operation_hints& hints) const {
         if (empty()) {
             return end();
