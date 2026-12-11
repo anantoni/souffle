@@ -32,6 +32,8 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -60,6 +62,7 @@ public:
             int size = static_cast<int>(inputMap.size());
             inputMap[size] = size;
         }
+        initNumericFastPath();
     }
 
 protected:
@@ -216,6 +219,32 @@ protected:
         std::size_t pos = 0;
         std::size_t lineNo = block.firstLine;
         std::string line;
+        if (!numericKinds.empty()) {
+            // all columns numbers: parse in place, without strings (parseLine() on any doubt)
+            const std::size_t lines = static_cast<std::size_t>(std::count(text.begin(), text.end(), '\n'));
+            block.data.resize((lines + 1) * width);
+            const char* base = text.data();
+            while (pos < text.size()) {
+                const void* nl = std::memchr(base + pos, '\n', text.size() - pos);
+                const std::size_t end =
+                        nl != nullptr ? static_cast<std::size_t>(static_cast<const char*>(nl) - base) : text.size();
+                std::size_t stop = end;
+                if (stop > pos && base[stop - 1] == '\r') {
+                    --stop;
+                }
+                RamDomain* row = block.data.data() + block.rows * width;
+                if (!parseNumericLine(base + pos, base + stop, row)) {
+                    line.assign(text, pos, stop - pos);
+                    self->parseLine(line, row, lineNo);
+                }
+                pos = end + 1;
+                ++block.rows;
+                ++lineNo;
+            }
+            block.data.resize(block.rows * width);
+            std::string().swap(block.text);
+            return;
+        }
         while (pos < text.size()) {
             std::size_t end = text.find('\n', pos);
             if (end == std::string::npos) {
@@ -336,6 +365,84 @@ protected:
         start = end + delimiter.size();
         return element;
     }
+
+    /**
+     * Fast path of parseLinesBlock() for relations whose columns are all numbers ('i' or 'u'),
+     * read in order from the first columns of the file with a one-character delimiter that is
+     * not a digit or '-'. numericKinds[c] is the type letter of column c; empty: no fast path.
+     */
+    void initNumericFastPath() {
+        numericKinds.clear();
+        if (rfc4180 || delimiter.size() != 1 || arity == 0 || delimiter[0] == '-' ||
+                (delimiter[0] >= '0' && delimiter[0] <= '9')) {
+            return;
+        }
+        std::vector<char> kinds;
+        for (std::size_t c = 0; c < arity; c++) {
+            auto it = inputMap.find(static_cast<int>(c));
+            if (it == inputMap.end() || it->second != static_cast<int>(c) || c >= typeAttributes.size()) {
+                return;
+            }
+            const std::string& ty = typeAttributes[c];
+            if (ty.empty() || (ty[0] != 'i' && ty[0] != 'u')) {
+                return;
+            }
+            kinds.push_back(ty[0]);
+        }
+        numericKinds = std::move(kinds);
+    }
+
+    /**
+     * Parse one line [p, e) of plain decimal numbers into `tuple`. Takes only input that
+     * parseLine() reads to the same values: per column an optional '-' (signed columns only)
+     * and 1..18 digits, columns separated by the delimiter, and after the last column either
+     * the end of the line or the delimiter (the rest is ignored, as in parseLine()). Returns
+     * false for anything else; parseLine() then gives the value or the error message.
+     */
+    bool parseNumericLine(const char* p, const char* e, RamDomain* tuple) const {
+        const char d = delimiter[0];
+        const std::size_t n = numericKinds.size();
+        for (std::size_t c = 0; c < n; c++) {
+            if (c > 0) {
+                if (p == e || *p != d) {
+                    return false;
+                }
+                ++p;
+            }
+            const bool isSigned = numericKinds[c] == 'i';
+            bool neg = false;
+            if (isSigned && p != e && *p == '-') {
+                neg = true;
+                ++p;
+            }
+            const char* s = p;
+            std::uint64_t v = 0;
+            while (p != e && static_cast<unsigned>(*p - '0') < 10u && p - s < 19) {
+                v = v * 10 + static_cast<unsigned>(*p - '0');
+                ++p;
+            }
+            if (p == s || p - s > 18) {
+                return false;
+            }
+            if (isSigned) {
+                const std::int64_t sv = neg ? -static_cast<std::int64_t>(v) : static_cast<std::int64_t>(v);
+                if (sv < static_cast<std::int64_t>(std::numeric_limits<RamSigned>::min()) ||
+                        sv > static_cast<std::int64_t>(std::numeric_limits<RamSigned>::max())) {
+                    return false;
+                }
+                tuple[c] = static_cast<RamDomain>(sv);
+            } else {
+                if (v > static_cast<std::uint64_t>(std::numeric_limits<RamUnsigned>::max())) {
+                    return false;
+                }
+                tuple[c] = ramBitCast(static_cast<RamUnsigned>(v));
+            }
+        }
+        return p == e || *p == d;
+    }
+
+    /** See initNumericFastPath(). */
+    std::vector<char> numericKinds;
 
     /** Input not yet returned by nextLinesBlock() (an incomplete last line). */
     std::string carry;

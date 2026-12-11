@@ -70,6 +70,7 @@
 #include "ram/utility/Utils.h"
 #include "souffle/TypeAttribute.h"
 #include "souffle/utility/StringUtil.h"
+#include <cstdlib>
 #include <map>
 #include <set>
 #include <sstream>
@@ -892,9 +893,25 @@ Own<ram::Statement> ClauseTranslator::tryDeltaFirst(const ast::Clause& clause) {
     }
 
     const std::string& deltaName = atomNames[delta];
+    // The delta-first plan also runs when D is smaller than the relation that the other plan
+    // scans in full (its outermost atom): starting with the smaller relation is then the better
+    // order whatever N is. A large D against a small outer relation keeps the other plan, whose
+    // scan of D is ordered by the join key. SOUFFLE_DELTA_FIRST_RELATIVE=0 (when generating):
+    // the absolute test |D| <= N only.
+    const std::string& outerName = atomNames[orderA[0]];
+    const char* relEnv = std::getenv("SOUFFLE_DELTA_FIRST_RELATIVE");
+    const bool relative = (relEnv == nullptr || std::string(relEnv) != "0") && outerName != deltaName;
     auto deltaIsSmall = [&]() -> Own<ram::Condition> {
-        return mk<ram::Constraint>(BinaryConstraintOp::ULE, mk<ram::RelationSize>(deltaName),
+        auto absolute = mk<ram::Constraint>(BinaryConstraintOp::ULE, mk<ram::RelationSize>(deltaName),
                 mk<ram::UnsignedConstant>(limit));
+        if (!relative) {
+            return absolute;
+        }
+        // |D| <= N or |D| < |outer|, as not(not(..) and not(..))
+        auto smaller = mk<ram::Constraint>(BinaryConstraintOp::LT, mk<ram::RelationSize>(deltaName),
+                mk<ram::RelationSize>(outerName));
+        return mk<ram::Negation>(mk<ram::Conjunction>(
+                mk<ram::Negation>(std::move(absolute)), mk<ram::Negation>(std::move(smaller))));
     };
 
     ClauseTranslator alt(context, mode);

@@ -50,11 +50,14 @@ public:
     template <typename T>
     void readAll(T& relation) {
         IOPool* pool = IOPool::current();
-        const bool blocks = pool != nullptr && IOPool::blocksEnabled() && supportsBlocks();
+        const bool canBlocks = IOPool::blocksEnabled() && supportsBlocks();
+        const bool blocks = pool != nullptr && canBlocks;
         if constexpr (HasBulkInsert<T>::value) {
             if (bulkInput() && relation.empty() && typeAttributes.size() == typename T::t_tuple{}.size()) {
                 if (blocks) {
                     readAllBlocksBulk(relation, *pool);
+                } else if (canBlocks) {
+                    readAllBlocksSerialBulk(relation);
                 } else {
                     readAllTuplesBulk(relation, pool);
                 }
@@ -178,6 +181,35 @@ protected:
             throw;
         }
         inUse -= k;
+    }
+
+    /**
+     * Bulk load without IO threads for formats with blocks: blocks are read and parsed on this
+     * thread in input order (same symbol and record ids as reading tuple by tuple; the block
+     * parser of a format may be faster than its tuple reader), then inserted in bulk.
+     */
+    template <typename T>
+    void readAllBlocksSerialBulk(T& relation) {
+        using Tuple = typename T::t_tuple;
+        const std::size_t width = typeAttributes.size();
+        const std::size_t L = bulkInputThreads(nullptr);
+        bulk::Lanes<Tuple> lanes(L);
+        std::size_t next = 0;
+        while (true) {
+            Block block;
+            if (!nextBlock(block)) {
+                break;
+            }
+            parseBlock(block);
+            auto& dst = lanes[next++ % L].v;
+            const std::size_t base = dst.size();
+            dst.resize(base + block.rows);
+            for (std::size_t i = 0; i < block.rows; ++i) {
+                const RamDomain* src = block.data.data() + i * width;
+                std::copy_n(src, dst[base + i].size(), dst[base + i].begin());
+            }
+        }
+        bulkInsertLanes(relation, lanes, L);
     }
 
     /**
