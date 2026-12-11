@@ -522,6 +522,15 @@ void radixSort(std::vector<Tuple>& run, std::vector<Tuple>& tmp) {
     }
 }
 
+/** Build empty secondary indexes bottom-up too, not tuple by tuple (env SOUFFLE_BULK_SECONDARY=0: off). */
+inline bool secondaryLoadOn() {
+    static const bool on = [] {
+        const char* e = std::getenv("SOUFFLE_BULK_SECONDARY");
+        return e == nullptr || std::string(e) != "0";
+    }();
+    return on;
+}
+
 /** Radix sort for keyed comparators (env SOUFFLE_BULK_RADIX=0: off). */
 inline bool radixOn() {
     static const bool v = [] {
@@ -568,15 +577,30 @@ void sortUniqueRun(Rel& rel, std::vector<Tuple>& run) {
     });
 }
 
-/** Build the (empty) master index from the sorted, distinct, ordered ranges. */
+/** True if index k can be bulk loaded: bulk loading is on, the index is empty and a set. */
+template <class Rel>
+bool canBulkLoadIndex(Rel& rel, std::size_t k) {
+    bool ok = false;
+    if (bulkLoadOn() && secondaryLoadOn()) {
+        rel.bulkWithIndex(k, [&](auto& ind, const auto& /* cmp */) {
+            using Ind = std::remove_reference_t<decltype(ind)>;
+            if constexpr (Ind::bulk_loadable) {
+                ok = ind.empty();
+            }
+        });
+    }
+    return ok;
+}
+
+/** Build the (empty) index k from the sorted, distinct, ordered ranges. */
 template <class Rel, class Tuple>
-void loadRuns(Rel& rel, const Lanes<Tuple>& runs, unsigned fillPercent) {
+void loadRuns(Rel& rel, const Lanes<Tuple>& runs, unsigned fillPercent, std::size_t k = Rel::BulkMasterIndex) {
     std::vector<std::size_t> start(runs.size() + 1, 0);
     for (std::size_t p = 0; p < runs.size(); p++) {
         start[p + 1] = start[p] + runs[p].v.size();
     }
     const std::size_t n = start.back();
-    rel.bulkWithIndex(Rel::BulkMasterIndex, [&](auto& ind, const auto& /* cmp */) {
+    rel.bulkWithIndex(k, [&](auto& ind, const auto& /* cmp */) {
         using Ind = std::remove_reference_t<decltype(ind)>;
         if constexpr (Ind::bulk_loadable) {
             ind.bulkLoad(n, [&](std::size_t g) -> const Tuple& {
@@ -625,6 +649,19 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
     std::vector<std::vector<Tuple>> split(K);
     std::vector<std::vector<std::vector<std::vector<Tuple>>>> sbuckets(K);
     const bool load = canBulkLoad(rel);
+    // secondary indexes that are empty and bulk loadable get the same bottom-up build
+    std::vector<char> sload(K, 0);
+    if (load) {
+        for (std::size_t k = 0; k < K; k++) {
+            sload[k] = k != M && canBulkLoadIndex(rel, k) ? 1 : 0;
+        }
+    }
+    std::vector<Lanes<Tuple>> sruns(K);
+    for (std::size_t k = 0; k < K; k++) {
+        if (sload[k] != 0) {
+            sruns[k] = Lanes<Tuple>(P);
+        }
+    }
 
 #pragma omp parallel num_threads(static_cast<int>(T))
     {
@@ -716,11 +753,18 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
                 }
             }
             // sort and insert each (index, range) pair
-#pragma omp for schedule(dynamic, 1) nowait
+#pragma omp for schedule(dynamic, 1)
             for (std::size_t kq = 0; kq < K * P; kq++) {
                 const std::size_t k = kq / P;
                 const std::size_t q = kq % P;
                 if (k == M) {
+                    continue;
+                }
+                if (sload[k] != 0) {
+                    // empty secondary index: sort the range (distinct: the master dropped repeats)
+                    auto& run = sruns[k][q].v;
+                    gather(run, sbuckets[k], q);
+                    rel.bulkWithIndex(k, [&](auto& /* ind */, const auto& cmp) { sortRun(run, cmp); });
                     continue;
                 }
                 std::vector<Tuple> run;
@@ -733,6 +777,13 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
                         ind.insert(x, hints);
                     }
                 });
+            }
+            // build the empty secondary indexes (leaves filled by tasks of this team)
+#pragma omp single
+            for (std::size_t k = 0; k < K; k++) {
+                if (sload[k] != 0) {
+                    loadRuns(rel, sruns[k], 100u, k);
+                }
             }
         }
     }
@@ -828,6 +879,19 @@ void partitionedInsertTasked(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
     std::vector<std::vector<Tuple>> split(K);
     std::vector<std::vector<std::vector<std::vector<Tuple>>>> sbuckets(K);
     const bool load = canBulkLoad(rel);
+    // secondary indexes that are empty and bulk loadable get the same bottom-up build
+    std::vector<char> sload(K, 0);
+    if (load) {
+        for (std::size_t k = 0; k < K; k++) {
+            sload[k] = k != M && canBulkLoadIndex(rel, k) ? 1 : 0;
+        }
+    }
+    std::vector<Lanes<Tuple>> sruns(K);
+    for (std::size_t k = 0; k < K; k++) {
+        if (sload[k] != 0) {
+            sruns[k] = Lanes<Tuple>(P);
+        }
+    }
 
     if (part != nullptr) {
         // copy the chunks into the lane of the thread that runs the task

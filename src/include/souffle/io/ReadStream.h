@@ -26,6 +26,8 @@
 #include "souffle/utility/json11.h"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <thread>
 #include <cctype>
 #include <cstddef>
 #include <cstdlib>
@@ -169,10 +171,18 @@ protected:
         // 15.8 s against 14.9 s with one insert thread, at 4096 tuples per thread.
         auto& inUse = bulkThreadsInUse();
         std::size_t want = std::min<std::size_t>(lanes.size(), std::max<std::size_t>(n / bulkInputGrain(), 1));
+        // Wait until at least half of `want` threads are free: other loads hold them for tens of
+        // ms, while one thread alone took 674 ms for a 10.5 M tuple relation with two indexes.
+        const std::size_t need = std::min(std::max<std::size_t>(1, want / 2), budget);
         std::size_t k = 1;
         std::size_t cur = inUse.load();
         while (true) {
             const std::size_t freeThreads = cur < budget ? budget - cur : 0;
+            if (freeThreads < need && cur > 0 && bulkWaitOn()) {
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+                cur = inUse.load();
+                continue;
+            }
             k = std::max<std::size_t>(1, std::min(want, freeThreads));
             if (inUse.compare_exchange_weak(cur, cur + k)) {
                 break;
@@ -186,6 +196,7 @@ protected:
             }
             lanes.resize(k);
         }
+        const auto t0 = std::chrono::steady_clock::now();
         try {
             bulk::detail::partitionedInsert(
                     relation, lanes, static_cast<const std::vector<std::vector<Tuple>>*>(nullptr));
@@ -194,6 +205,28 @@ protected:
             throw;
         }
         inUse -= k;
+        if (bulkStatsOn()) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr, "io-bulk: tuples=%zu want=%zu threads=%zu insert-ms=%.1f\n", n, want, k, ms);
+        }
+    }
+
+    /** Wait for free insert threads (SOUFFLE_IO_BULK_WAIT=0: take what is free at once). */
+    static bool bulkWaitOn() {
+        static const bool on = []() {
+            const char* v = std::getenv("SOUFFLE_IO_BULK_WAIT");
+            return v == nullptr || std::string(v) != "0";
+        }();
+        return on;
+    }
+
+    /** SOUFFLE_IO_STATS >= 2: one line per bulk input insert. */
+    static bool bulkStatsOn() {
+        static const bool on = []() {
+            const char* v = std::getenv("SOUFFLE_IO_STATS");
+            return v != nullptr && std::atoi(v) >= 2;
+        }();
+        return on;
     }
 
     /**
