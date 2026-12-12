@@ -710,6 +710,11 @@ std::vector<MainOption> getMainOptions() {
           "For a semi-naive rule version whose delta is not the outermost loop, also compile a plan "
           "that starts with the delta, and run it instead when the delta holds at most N tuples "
           "(absolute count). The other plan (SIPS or .plan) runs otherwise. 0 turns it off."},
+      {"autoplan", nextOptChar++, "", "", false,
+          "Compiled programs: choose between the two plans of --delta-first per rule version and "
+          "round from measured costs, starting from the --delta-first size rule (docs/autoplan.md). "
+          "Uses only the plans and indexes that --delta-first already compiles. "
+          "(.pragma \"autoplan\" \"flip\": the plans take turns, for tests.)"},
       {"adaptive-join", nextOptChar++, "", "", false,
           "Compile two join orders for semi-naive rule versions and pick one per iteration by relation sizes."},
       {"RamSIPS", nextOptChar++, "NAME", "", false,

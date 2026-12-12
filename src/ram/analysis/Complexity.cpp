@@ -18,6 +18,7 @@
 #include "ram/Condition.h"
 #include "ram/Conjunction.h"
 #include "ram/EmptinessCheck.h"
+#include "ram/PlanChoice.h"
 #include "ram/ExistenceCheck.h"
 #include "ram/Expression.h"
 #include "ram/Negation.h"
@@ -81,6 +82,11 @@ int ComplexityAnalysis::getComplexity(const Node* node) const {
         int visit_(type_identity<EmptinessCheck>, const EmptinessCheck& emptiness) override {
             // emptiness check for nullary relations is for free; others have weight one
             return (ra->lookup(emptiness.getRelation()).getArity() > 0) ? 1 : 0;
+        }
+
+        // plan choice: a relation size and a few arithmetic operations
+        int visit_(type_identity<PlanChoice>, const PlanChoice&) override {
+            return 1;
         }
 
         int visit_(type_identity<AbstractOperator>, const AbstractOperator& op) override {

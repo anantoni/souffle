@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <chrono>
 #include <condition_variable>
@@ -328,7 +329,38 @@ struct SplitState {
  * threads take its chunks, leave as soon as none is left (no waiting for the others), and come
  * back later to take ranges that are offered in it.
  */
-template <class Chunk>
+/**
+ * Work done in a parallel loop, for the run-time plan choice (AutoPlan.h): thread time spent in
+ * the loop body, number of ranges, and the longest single range. A SplittingLoop with a cost sink
+ * times every range but sums in locals and publishes once per thread visit of the loop, so the
+ * shared counters are touched a few times per loop; read and reset by the chooser between rounds.
+ */
+struct LoopCost {
+    std::atomic<std::uint64_t> ns{0};
+    std::atomic<std::uint64_t> ranges{0};
+    std::atomic<std::uint64_t> maxRangeNs{0};
+
+    __attribute__((noinline)) void add(std::uint64_t sum, std::uint64_t count, std::uint64_t longest) {
+        ns.fetch_add(sum, std::memory_order_relaxed);
+        ranges.fetch_add(count, std::memory_order_relaxed);
+        std::uint64_t m = maxRangeNs.load(std::memory_order_relaxed);
+        while (longest > m && !maxRangeNs.compare_exchange_weak(m, longest, std::memory_order_relaxed)) {
+        }
+    }
+};
+
+/** Monotonic clock in ns for LoopCost; out of line, so a timed loop adds only a call per range read. */
+__attribute__((noinline)) inline std::uint64_t loopClockNs() {
+    return static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+}
+
+/**
+ * Timed = true: the loop can time its ranges into a LoopCost (setCostSink). Only loops of rules
+ * with a run-time plan choice are timed; every other loop compiles with no timing code at all.
+ */
+template <class Chunk, bool Timed = false>
 class SplittingLoop {
     /** A sub-range of a chunk; chunk types need not be constructible from two iterators. */
     using Iter = std::decay_t<decltype(std::declval<const Chunk&>().begin())>;
@@ -342,6 +374,12 @@ public:
     SplittingLoop(const std::vector<Chunk>& part, SplitState& shared, std::size_t block = parallelSplitBlock())
             : part(part), block(block), st(&shared) {}
 
+    /** Adds the thread time of every range to *c, published once per thread visit (AutoPlan.h); nullptr: no timing. */
+    void setCostSink(LoopCost* c) {
+        static_assert(Timed, "setCostSink needs SplittingLoop<Chunk, true>");
+        costSink = c;
+    }
+
     /** Number of times a range was split (for tests). */
     std::size_t splits() const {
         return pool_pushes;
@@ -349,12 +387,14 @@ public:
 
     template <class Body>
     void run(Body&& body) {
+        Tally tally(Timed ? costSink : nullptr);
         st->working.fetch_add(1);
         for (std::size_t i = next.fetch_add(1); i < part.size(); i = next.fetch_add(1)) {
-            process(Sub(part[i].begin(), part[i].end()), body);
+            timed(Sub(part[i].begin(), part[i].end()), body, tally);
         }
         st->stopWorking();
         if (block == 0) {
+            tally.publish();
             return;
         }
         st->idle.fetch_add(1);
@@ -363,7 +403,7 @@ public:
             if (st->offered.load() > 0) {
                 if (auto c = popOffer()) {
                     st->idle.fetch_sub(1);
-                    process(*c, body);
+                    timed(*c, body, tally);
                     st->idle.fetch_add(1);
                     st->stopWorking();
                     spins = 0;
@@ -383,6 +423,7 @@ public:
             st->sleepUntil([&] { return !pool.empty() || st->working.load() == 0; });
         }
         st->idle.fetch_sub(1);
+        tally.publish();
     }
 
     /**
@@ -392,18 +433,20 @@ public:
      */
     template <class Body>
     void step(int mode, Body&& body) {
+        Tally tally(Timed && mode != 2 ? costSink : nullptr);    // mode 2: run() keeps its own tally
         if (mode == 0) {
             for (std::size_t i = next.fetch_add(1); i < part.size(); i = next.fetch_add(1)) {
-                process(Sub(part[i].begin(), part[i].end()), body);
+                timed(Sub(part[i].begin(), part[i].end()), body, tally);
             }
         } else if (mode == 1) {
             while (auto c = popOffer()) {
-                process(*c, body);
+                timed(*c, body, tally);
                 st->stopWorking();
             }
         } else {
             run(body);
         }
+        tally.publish();
     }
 
     /** Whether a range of this loop is on offer (RuleGroup helpers look here). */
@@ -434,6 +477,16 @@ public:
     template <class Fn>
     void runAlone(Fn& fn) {
         if (alone) {
+            if constexpr (Timed) {
+                if (costSink != nullptr) {
+                    // a parallel region of its own: its wall time, counted for the whole team
+                    const std::uint64_t t0 = loopClockNs();
+                    fn(3);
+                    const std::uint64_t t = loopClockNs() - t0;
+                    costSink->add(t, 1, t);
+                    return;
+                }
+            }
             fn(3);
             return;
         }
@@ -454,6 +507,45 @@ private:
         pending.fetch_sub(1);
         st->offered.fetch_sub(1);
         return c;
+    }
+
+    /**
+     * Range times of one thread's visit of the loop, published to the sink once at the end.
+     * Trivially destructible on purpose (no clean-up code in every loop); an exception skips publish().
+     */
+    struct Tally {
+        explicit Tally(LoopCost* sink) : sink(sink) {}
+        Tally(const Tally&) = delete;
+        Tally& operator=(const Tally&) = delete;
+        void publish() {
+            if (sink != nullptr && count > 0) {
+                sink->add(sum, count, longest);
+            }
+        }
+        void add(std::uint64_t t) {
+            sum += t;
+            ++count;
+            longest = std::max(longest, t);
+        }
+        LoopCost* const sink;
+        std::uint64_t sum = 0;
+        std::uint64_t count = 0;
+        std::uint64_t longest = 0;
+    };
+
+    /** process(), with the range timed when the loop is Timed and has a sink. */
+    template <class Body>
+    __attribute__((always_inline)) inline void timed(const Sub& chunk, Body& body, Tally& tally) {
+        if constexpr (!Timed) {
+            process(chunk, body);
+        } else {
+            const bool on = tally.sink != nullptr;
+            const std::uint64_t t0 = on ? loopClockNs() : 0;
+            process(chunk, body);
+            if (on) {
+                tally.add(loopClockNs() - t0);
+            }
+        }
     }
 
     template <class Body>
@@ -533,6 +625,7 @@ private:
     const std::vector<Chunk>& part;
     const std::size_t block;
     bool alone = false;
+    LoopCost* costSink = nullptr;
     SplitState own;
     SplitState* const st;
     alignas(hardware_destructive_interference_size) std::atomic<std::size_t> next{0};

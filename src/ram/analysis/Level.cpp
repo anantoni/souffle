@@ -22,6 +22,7 @@
 #include "ram/Conjunction.h"
 #include "ram/Constraint.h"
 #include "ram/EmptinessCheck.h"
+#include "ram/PlanChoice.h"
 #include "ram/RelationSize.h"
 #include "ram/ExistenceCheck.h"
 #include "ram/Expression.h"
@@ -285,6 +286,11 @@ std::optional<std::size_t> LevelAnalysis::getLevel(const Node* node) const {
 
         maybe_level visit_(type_identity<EmptinessCheck>, const EmptinessCheck&) override {
             return std::nullopt;  // can be in the top level
+        }
+
+        // plan choice: reads only a relation size
+        maybe_level visit_(type_identity<PlanChoice>, const PlanChoice&) override {
+            return std::nullopt;
         }
 
         // default rule

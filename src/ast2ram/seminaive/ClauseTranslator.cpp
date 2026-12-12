@@ -41,6 +41,7 @@
 #include "ast2ram/utility/ValueIndex.h"
 #include "ram/Aggregate.h"
 #include "ram/LogSize.h"
+#include "ram/PlanChoice.h"
 #include "ram/Clear.h"
 #include "ram/Break.h"
 #include "ram/Conjunction.h"
@@ -71,6 +72,7 @@
 #include "souffle/TypeAttribute.h"
 #include "souffle/utility/StringUtil.h"
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <unordered_set>
@@ -892,7 +894,26 @@ Own<ram::Statement> ClauseTranslator::tryDeltaFirst(const ast::Clause& clause) {
     }
 
     const std::string& deltaName = atomNames[delta];
+    // --autoplan (compiled programs): the plan is chosen per round from measured costs, starting
+    // from the size rule below (docs/autoplan.md); the interpreter keeps the size rule
+    const bool compiled = config.has("generate") || config.has("compile") || config.has("dl-program") ||
+                          config.has("generate-many") || config.has("compile-many");
+    std::optional<std::size_t> site;
+    std::string siteLabel;
+    if (config.has("autoplan") && compiled) {
+        site = context.newPlanSite();
+        std::stringstream lbl;
+        lbl << getConcreteRelationName(clause.getHead()->getQualifiedName()) << " v" << version << " "
+            << deltaName << " " << clause.getSrcLoc();
+        siteLabel = lbl.str();
+        for (auto& ch : siteLabel) {
+            if (ch == '\n' || ch == '\t') ch = ' ';
+        }
+    }
     auto deltaIsSmall = [&]() -> Own<ram::Condition> {
+        if (site) {
+            return mk<ram::PlanChoice>(deltaName, atomNames[orderA[0]], limit, *site, siteLabel);
+        }
         return mk<ram::Constraint>(BinaryConstraintOp::ULE, mk<ram::RelationSize>(deltaName),
                 mk<ram::UnsignedConstant>(limit));
     };

@@ -1,0 +1,152 @@
+# Automatic join plans (`--autoplan`)
+
+Branch `autoplan`, off `memfix` c0b1a1c25. Compiled programs only. Off by default; when off the
+generated code is the same as before (byte for byte, checked).
+
+## Problem
+
+A semi-naive rule version reads one delta relation D. Its join order is fixed when the program
+is compiled. With `--delta-first=N` (default 64) a version whose delta is not the outermost loop
+gets a second, delta-first plan; at run time the delta-first plan runs when |D| <= N and the
+static plan otherwise. One threshold does not fit all programs:
+
+| case | delta-first at <= 64 tuples | delta-first always |
+|---|---|---|
+| FlowLog bipartite roadNet-CA (compute) | 9.0 s | 1.0 s |
+| FlowLog sg G10K (compute) | 43 s | 59 s |
+
+Earlier, size-ratio rules (`--adaptive-plan`, 6 Dec) lost 30% on spring at 16 threads. A size
+ratio is not a cost: the same delta size costs very different time in different plans.
+
+## What is chosen
+
+Per semi-naive rule version that has a delta-first variant, per round: plan **S** (the static
+plan: SIPS or user `.plan` order) or plan **F** (delta-first: D outermost, rest by max-bound
+SIPS).
+
+Candidates use existing indexes only. The candidate set is exactly the pair memfix already
+compiles: memfix builds the F plan for every such version, so index selection already has F's
+searches. `--autoplan` changes only the run-time test that picks between the two plans; the
+index set is identical to memfix (checked: same relation types in the generated code). No new
+index is ever created, so there is no per-insert cost to weigh.
+
+Other orders (a third atom first, other inner orders) are not candidates: each would need its
+own searches and could add or widen indexes. They need the separate gain-vs-index-cost test and
+are left out.
+
+## Cost measure
+
+The cost of a plan in a round is the thread time spent in the body of its parallel outer loop
+(souffle::SplittingLoop), summed over all threads. Each loop range already reads the clock to
+decide on splitting; the chooser adds two clock reads per range (not per tuple). Range times
+are summed in locals and published to the shared counters once per thread visit of the loop, so
+there are no shared writes per range. (A first version did two atomic adds and a CAS per range;
+timing every visit as one block instead was tried and dropped: its noise made good overrides
+fail on FlowLog roadNet, 1.05 s -> 5 s.) Idle and spinning time is not counted, so a rule's cost
+is not inflated by other rules of the same rule group.
+
+Because thread time ignores parallelism, a plan whose work sits in one range (say a one-tuple
+delta whose join fans out) would look cheap while it holds up the round. So the cost of a round is
+
+    cost = max(thread time, longest single range x team size)
+
+That is the team time the rule occupies.
+
+Batch-skip forms run their own parallel regions, not a SplittingLoop. Their wall time is recorded
+and counted for the whole team (cost = wall x team), both inside rule groups (the "alone" path)
+and outside. Without this, the delta-first plan of Doop's heaviest site was never measured.
+Plans whose outer loop is not parallel at all record nothing. A plan without data is never chosen
+over the static rule (below), so such versions keep the memfix behaviour.
+
+Only the loops of rules with a chooser site are timed: they are emitted as
+`SplittingLoop<Chunk, true>`; every other loop is `SplittingLoop<Chunk>` and compiles with no
+timing code at all (the timing branch is `if constexpr`). The clock is read through one
+out-of-line function, and the per-range wrapper is forced inline, so a timed loop's body is
+inlined exactly as an untimed one. (Before this, every loop of the program carried the timing
+code; on Doop that was +1.4 MB of text and about +1% run time even with timing switched off.)
+In `SOUFFLE_AUTOPLAN=0` and `=alt` nothing is timed.
+
+A variant that skipped timing on "settled" sites (re-checked every 2^k rounds, ap7) was dropped:
+an untimed plan's model is frozen, so a site that settled on S early (F predicted from a few
+tiny-delta rounds, pessimistic) never saw S grow, and FlowLog roadNet locked onto S on 2 of 4
+sites in some runs (1.1 s -> 3-6 s). Timing costs too little to be worth that risk.
+
+## Model
+
+For each plan p of each version, a linear model of cost in the delta size d = |D|:
+
+    cost_p(d) = a_p + b_p * d
+
+fitted by least squares with exponential forgetting (weight 0.8 per new sample), so drift (a
+growing full relation in the outer loop of S) is followed within a few rounds. With one distinct
+d value only: S is taken as constant (a = mean cost; the outer scan dominates S), F as
+proportional (b = cost/d). Negative a or b falls back to those two forms. These fallbacks lean
+towards the memfix choice: they underestimate S and overestimate F at larger d.
+
+The size test is O(1) (B-tree element counter), unlike the old `sizeAtMost(D, N)` walk.
+
+## Decision per round
+
+    default = (d <= N) ? F : S          (the memfix rule; N = --delta-first)
+    other   = the other plan
+
+1. No data for both plans, or in a cool-down: run `default`.
+   Also run `default` when it is predicted to cost under 1 ms x team size (min stakes): such a
+   round cannot gain enough to pay for one wrong round, and the cost measured on such short
+   loops is mostly noise. On Doop h2-1cs this cut the sites with overrides from ~60 to ~10.
+2. Predict both. F's model is trusted only up to G = 4 x the largest d at which F was measured;
+   above that, F is predicted pessimistically as 2 x (largest cost/d ever seen for F) x d.
+3. Hysteresis. If the last round ran `default`, switch to `other` only if
+   `pred_other * 1.2 < pred_default` and the saving is at least 10 us x team size.
+   If the last round ran `other`, stay on it while `pred_other <= pred_default`.
+
+So the chooser starts from the memfix choice and leaves it only on measured evidence, with a
+margin to enter and none to stay (no flapping around the break-even point).
+
+## Bounded exploration
+
+A plan is predicted only from its own measured rounds, and the memfix default supplies most of
+them (F at small deltas, S at large ones). F moves to larger deltas in steps of at most 4x its
+largest measured delta, unless even a pessimistic F is clearly cheaper.
+
+One case needs a trial: every delta is above the limit, so F is never measured (FlowLog andersen:
+delta-first always is 16x faster, and the chooser without a trial never finds out). A site whose
+F has no data runs F once, in a round where
+
+- S has at least one measured round and is predicted to cost at least 1 ms x team size, and
+- |D| <= |outer relation of S| / 8, so F starts from at most 1/8 as many tuples as S.
+
+The size ratio only decides when the single trial happens; whether F is kept is decided by the
+measured costs afterwards. On sg the outer relation of S (Arc) is far smaller than the deltas, so
+no trial happens and sg keeps S.
+
+Every override (trial or not) is checked against the default's prediction made at decision time.
+If its actual cost exceeds that prediction by more than 20%, the override failed: the version
+runs `default` for 2^k rounds (k = number of failures, capped at 1024 rounds). Wrong overrides
+thus cost at most one round each, and their number grows only logarithmically with the number of
+rounds.
+
+## Consistency
+
+The two plans are two queries with complementary conditions (`choose == F` and `choose != F`).
+Both conditions call the same site object with the round number of the enclosing loop (a
+counter the synthesiser adds to loops that contain chooser sites; the delta relation objects
+keep their addresses across rounds, so they cannot tell rounds apart). The first call of a round
+folds in the measured cost of the previous round and decides; any later call in the same round
+returns the same answer. So the two conditions of one round always agree, also when one of them
+is skipped (short-circuit on an empty relation) or when the two plans land in different rule
+groups and one has already run (its cost is folded only in the next round). Decisions are made
+on the thread that sets up the round, under a per-site mutex.
+
+## Switches
+
+- `--autoplan` (souffle option): emit chooser sites. Needs `--delta-first` > 0 (default 64).
+  Ignored by the interpreter (it keeps the static size test).
+- `SOUFFLE_AUTOPLAN` (run time): unset or `1` = choose; `0` = the memfix rule (d <= N);
+  `alt` = delta-first always (for measurements).
+- `SOUFFLE_AUTOPLAN_REPORT=3`: as 2, plus one stderr line per decision (`aptrace`) and per measured
+  round (`apfold`), for diagnosis.
+- `SOUFFLE_AUTOPLAN_REPORT=1`: at exit, per site with any override: rounds per plan, overrides,
+  failed overrides, cost per plan, to stderr (`2`: every site).
+- `.pragma "autoplan" "flip"`: test mode, the two plans take turns round by round
+  (tests/evaluation/autoplan_flip).
