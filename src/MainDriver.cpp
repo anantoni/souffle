@@ -679,12 +679,15 @@ std::vector<MainOption> getMainOptions() {
       {"no-skip-exit-purge", nextOptChar++, "", "", false,
           "Compiled programs: purge intermediate relations at the end of the program even when the "
           "process exits right after (standalone executables skip these purges)."},
+      {"no-probe-memo", nextOptChar++, "", "", false,
+          "Compiled programs: every range lookup searches the index, also when its bounds equal "
+          "those of the previous lookup in the same rule and thread."},
       {"no-query-buffers", nextOptChar++, "", "", false,
           "Compiled programs: single-scan rules outside of loops insert directly into the shared "
           "B-trees instead of per-thread buffers flushed by one bulk insert."},
       {"no-head-check", nextOptChar++, "", "", false,
           "Compiled programs: emit head checks of recursive rules as plain contains() calls instead of "
-          "the insert buffer's checks (finger search, run-time switch SOUFFLE_HCK)."},
+          "the insert buffer's checks (at the push or deferred in sorted blocks, whichever measures cheaper; run-time switch SOUFFLE_HCK)."},
       {"no-batch-skip", nextOptChar++, "", "", false,
           "Compiled programs: never skip a push of a payload set into a target that already received "
           "the same set (see docs/batch-skip.md)."},
