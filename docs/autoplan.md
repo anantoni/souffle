@@ -80,8 +80,14 @@ For each plan p of each version, a linear model of cost in the delta size d = |D
 fitted by least squares with exponential forgetting (weight 0.8 per new sample), so drift (a
 growing full relation in the outer loop of S) is followed within a few rounds. With one distinct
 d value only: S is taken as constant (a = mean cost; the outer scan dominates S), F as
-proportional (b = cost/d). Negative a or b falls back to those two forms. These fallbacks lean
-towards the memfix choice: they underestimate S and overestimate F at larger d.
+proportional (b = cost/d). A negative a falls back to proportional; a negative b (cost not
+growing with d, i.e. noise) falls back to the plan's form: constant for S, proportional for F.
+For S these fallbacks lean towards the memfix choice at larger d (they underestimate S).
+
+F must not fall back to a constant: F's cost goes to zero with its delta. (main9 did that: on
+FlowLog z3 three costly F rounds at 270k-440k tuples gave a flat F model of 0.2 s thread time,
+so at d <= 64 the chooser predicted F at 0.2 s and overrode the default F with S in 614 rounds;
+each such S round scans the outer relation. z3 10.2 s -> 6.4-8.0 s with the fix, bs4 8.6 s.)
 
 The size test is O(1) (B-tree element counter), unlike the old `sizeAtMost(D, N)` walk.
 
@@ -114,9 +120,17 @@ delta-first always is 16x faster, and the chooser without a trial never finds ou
 F has no data runs F once, in a round where
 
 - S has at least one measured round and is predicted to cost at least 1 ms x team size, and
-- |D| <= |outer relation of S| / 8, so F starts from at most 1/8 as many tuples as S.
+- |D| <= |outer relation of S| / 8, so F starts from at most 1/8 as many tuples as S, and
+- |D| <= 1/4 of the largest delta S was measured at (the delta is past its peak).
 
-The size ratio only decides when the single trial happens; whether F is kept is decided by the
+The last condition bounds what a bad trial costs: F's cost follows its delta, so a trial on a
+small delta is cheap even when F is the worse plan. Without it, FlowLog cvc5 tried F at 423k
+tuples (round 3, deltas 688k, 721k, 423k, 231k, 303, ...), where F costs 2x S per round; and as
+S's two earlier rounds had the same d, S was modelled as constant (15.4 s thread time) while it
+really cost 6.5 s at 423k, so the trial looked good and F also ran round 4: cvc5 3.3 s -> 4.3 s.
+Sites whose deltas fall fast still get the trial early (andersen: 4M -> 819k in round 2).
+
+The size ratios only decide when the single trial happens; whether F is kept is decided by the
 measured costs afterwards. On sg the outer relation of S (Arc) is far smaller than the deltas, so
 no trial happens and sg keeps S.
 
@@ -125,6 +139,21 @@ If its actual cost exceeds that prediction by more than 20%, the override failed
 runs `default` for 2^k rounds (k = number of failures, capped at 1024 rounds). Wrong overrides
 thus cost at most one round each, and their number grows only logarithmically with the number of
 rounds.
+
+## User plans
+
+A rule version with a user `.plan` runs exactly the user's order under `--autoplan`, as stock
+Souffle would: no delta-first variant, no chooser site, no size rule. `--autoplan-userplans`
+lets the chooser handle such versions like all others (the size rule and the chooser apply to
+their two plans).
+
+Without `--autoplan`, `--delta-first` (the memfix size rule, default 64) applies to every
+version, user plans included: a planned version whose plan does not start with its delta runs
+the delta-first plan when |D| <= 64. That is unchanged.
+
+On the Doop programs used here (souffle-plan.dl, 19 `.plan` directives) only one rule has a
+planned version that does not start with its delta (MethodHandleCallGraphEdge_Candidate, versions
+0 and 1): 110 chooser sites instead of 112 on A-2objH.
 
 ## Consistency
 
@@ -142,6 +171,8 @@ on the thread that sets up the round, under a per-site mutex.
 
 - `--autoplan` (souffle option): emit chooser sites. Needs `--delta-first` > 0 (default 64).
   Ignored by the interpreter (it keeps the static size test).
+- `--autoplan-userplans` (souffle option, with `--autoplan`): also choose for versions with a user
+  `.plan` (see User plans).
 - `SOUFFLE_AUTOPLAN` (run time): unset or `1` = choose; `0` = the memfix rule (d <= N);
   `alt` = delta-first always (for measurements).
 - `SOUFFLE_AUTOPLAN_REPORT=3`: as 2, plus one stderr line per decision (`aptrace`) and per measured

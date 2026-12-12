@@ -104,9 +104,12 @@ public:
         if (var > 0.01 * md * md && var > 0) {
             const double b = (t1 / s0 - md * mt) / var;
             const double a = mt - b * md;
-            if (b < 0) return mt;
-            if (a < 0) return proportional();
-            return a + b * d;
+            if (b >= 0) {
+                return a < 0 ? proportional() : a + b * d;
+            }
+            // a negative slope is noise around a cost that does not grow with d: fall back to the
+            // shape of the plan (constant for S; proportional for F, whose cost goes to zero with
+            // its delta, so a few costly large-delta rounds do not make F look costly at d = 10)
         }
         return constantShape ? mt : proportional();
     }
@@ -185,8 +188,15 @@ public:
             // F was never measured (every delta was above the limit). Try it once, in a round
             // where it probes at most 1/8 as many outer tuples as S and S costs enough to matter;
             // from then on the measured costs decide (a failed trial backs off like any override).
+            // The trial also waits until the delta has fallen to 1/trialShrink of the largest delta
+            // S was measured at. F's cost follows its delta, so a trial on a delta past its peak is
+            // cheap when F is bad (FlowLog cvc5: F costs 2x S per round at 423k tuples; the trial
+            // now runs, if at all, at a few hundred), while a site whose deltas fall fast still
+            // gets its trial early (andersen: 4M -> 819k in round 2).
             const double pS = model[0].predict(lastD, true);
-            if (static_cast<double>(d) * exploreRatio <= static_cast<double>(outer) && pS >= minStakesNs * team()) {
+            const double dd = static_cast<double>(d);
+            if (dd * exploreRatio <= static_cast<double>(outer) && dd * trialShrink <= model[0].maxD() &&
+                    pS >= minStakesNs * team()) {
                 f = true;
                 override = true;
                 predDefault = pS;
@@ -200,8 +210,8 @@ public:
         lastF = f;
         rounds[f ? 1 : 0]++;
         if (trace()) {
-            std::fprintf(stderr, "aptrace %zu r%llu d%zu def%d f%d ov%d pS %.0f pF %.0f nS %llu nF %llu maxDF %.0f cd %llu\n",
-                    id, (unsigned long long)round, d, (int)def, (int)f, (int)override, predS, predF,
+            std::fprintf(stderr, "aptrace %zu r%llu d%zu o%zu def%d f%d ov%d pS %.0f pF %.0f nS %llu nF %llu maxDF %.0f cd %llu\n",
+                    id, (unsigned long long)round, d, outer, (int)def, (int)f, (int)override, predS, predF,
                     (unsigned long long)model[0].count(), (unsigned long long)model[1].count(), model[1].maxD(),
                     (unsigned long long)cooldown);
         }
@@ -233,6 +243,7 @@ private:
     static constexpr double growth = 4;        // trust F's model up to 4x its largest measured delta
     static constexpr int maxBackoffLog = 10;   // failed override: default for up to 1024 rounds
     static constexpr double exploreRatio = 8;  // one trial of a never-measured F (after one S round): |D| <= |outer of S| / 8
+    static constexpr double trialShrink = 4;   // ... and |D| <= 1/4 of the largest delta S was measured at
 
     static double team() {
 #ifdef _OPENMP

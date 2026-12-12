@@ -715,6 +715,9 @@ std::vector<MainOption> getMainOptions() {
           "round from measured costs, starting from the --delta-first size rule (docs/autoplan.md). "
           "Uses only the plans and indexes that --delta-first already compiles. "
           "(.pragma \"autoplan\" \"flip\": the plans take turns, for tests.)"},
+      {"autoplan-userplans", nextOptChar++, "", "", false,
+          "With --autoplan: also choose for rule versions that have a user .plan (by default such "
+          "versions run exactly the user's order, with no delta-first variant)."},
       {"adaptive-join", nextOptChar++, "", "", false,
           "Compile two join orders for semi-naive rule versions and pick one per iteration by relation sizes."},
       {"RamSIPS", nextOptChar++, "NAME", "", false,
