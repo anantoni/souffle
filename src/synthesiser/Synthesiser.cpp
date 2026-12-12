@@ -2109,12 +2109,14 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             }
             out << "return mk();\n";
             out << "}();\n";
-            out << "souffle::SplittingLoop<std::decay_t<decltype(rg_part_" << id << ")>::value_type> rg_loop_"
-                << id << "(rg_part_" << id << ", ruleGroup.state());\n";
+            const std::string sink = planSinkFor(query);
+            out << "souffle::SplittingLoop<std::decay_t<decltype(rg_part_" << id << ")>::value_type"
+                << (sink.empty() ? "" : ", true") << "> rg_loop_" << id << "(rg_part_" << id
+                << ", ruleGroup.state());\n";
             if (bs != nullptr && !skipInGroup) {
                 out << "rg_loop_" << id << ".setAlone(rg_bsqs_" << id << ");\n";
             }
-            if (const std::string sink = planSinkFor(query); !sink.empty()) {
+            if (!sink.empty()) {
                 out << "rg_loop_" << id << ".setCostSink(" << sink << ");\n";
             }
             out << "auto rg_task_" << id << " = [&](int mode) {\n";
@@ -2565,7 +2567,8 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 out << "});\n";
                 return;
             }
-            out << "souffle::SplittingLoop<std::decay_t<decltype(part)>::value_type> loop(part);\n";
+            out << "souffle::SplittingLoop<std::decay_t<decltype(part)>::value_type"
+                << (planSinkCode.empty() ? "" : ", true") << "> loop(part);\n";
             if (!planSinkCode.empty()) {
                 out << "loop.setCostSink(" << planSinkCode << ");\n";
             }

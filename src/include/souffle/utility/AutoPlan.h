@@ -48,6 +48,15 @@ namespace souffle::autoplan {
 
 enum class Mode { Choose, Static, AlwaysDeltaFirst };
 
+/** SOUFFLE_AUTOPLAN_REPORT=3: also one line per decision and per measured round (diagnosis) */
+inline bool trace() {
+    static const bool t = [] {
+        const char* e = std::getenv("SOUFFLE_AUTOPLAN_REPORT");
+        return e != nullptr && e[0] == '3';
+    }();
+    return t;
+}
+
 inline Mode mode() {
     static const Mode m = [] {
         const char* e = std::getenv("SOUFFLE_AUTOPLAN");
@@ -121,12 +130,9 @@ class Site {
 public:
     Site(std::size_t id, const char* label, std::size_t limit) : id(id), label(label), limit(limit) {}
 
-    /**
-     * Where the outer loop of plan F (true) or S (false) adds its cost; nullptr (no timing at all)
-     * in rounds where the site is settled (see `settle`) and outside the choosing mode.
-     */
+    /** Where the outer loop of plan F (true) or S (false) adds its cost */
     LoopCost* sink(bool deltaFirstPlan) {
-        return timeThis ? &cost[deltaFirstPlan ? 1 : 0] : nullptr;
+        return mode() == Mode::Choose ? &cost[deltaFirstPlan ? 1 : 0] : nullptr;
     }
 
     /**
@@ -136,14 +142,8 @@ public:
      */
     bool deltaFirst(std::uint64_t round, std::size_t d, std::size_t outer) {
         const Mode m = mode();
-        if (m == Mode::Static) {
-            timeThis = false;
-            return d <= limit;
-        }
-        if (m == Mode::AlwaysDeltaFirst) {
-            timeThis = false;
-            return true;
-        }
+        if (m == Mode::Static) return d <= limit;
+        if (m == Mode::AlwaysDeltaFirst) return true;
         std::lock_guard<std::mutex> lock(mutex);
         if (decided && round == lastRound) {
             return lastF;
@@ -155,8 +155,7 @@ public:
         const bool def = d <= limit;
         bool f = def;
         override = false;
-        stayRound = false;
-        predS = predF = 0;
+        double predS = 0, predF = 0;    // for the trace only
         if (cooldown > 0) {
             cooldown--;
         } else if (!model[0].empty() && !model[1].empty()) {
@@ -179,7 +178,6 @@ public:
             if (take) {
                 f = !def;
                 override = true;
-                stayRound = stay;
                 predDefault = pDef;
                 overrides++;
             }
@@ -201,61 +199,21 @@ public:
         lastDefault = def;
         lastF = f;
         rounds[f ? 1 : 0]++;
-        settle(def, f);
+        if (trace()) {
+            std::fprintf(stderr, "aptrace %zu r%llu d%zu def%d f%d ov%d pS %.0f pF %.0f nS %llu nF %llu maxDF %.0f cd %llu\n",
+                    id, (unsigned long long)round, d, (int)def, (int)f, (int)override, predS, predF,
+                    (unsigned long long)model[0].count(), (unsigned long long)model[1].count(), model[1].maxD(),
+                    (unsigned long long)cooldown);
+        }
         return f;
     }
 
-    /**
-     * Whether this round's plan is timed. A round needs no new measurement when its outcome is
-     * clear: the other plan has no data and no trial was taken (nothing to compare with), or both
-     * plans are modelled, the plan that runs is predicted at least `apart` times cheaper, and its
-     * model covers this delta size (no extrapolation). A site that stays clear is re-measured every
-     * 2^k rounds (k grows by one per clear re-check, up to maxQuietLog); any unclear round resets k.
-     * Trials, new overrides and rounds outside a model's range are always timed.
-     */
-    void settle(bool def, bool f) {
-        const CostModel& run = model[f ? 1 : 0];
-        const CostModel& other = model[f ? 0 : 1];
-        bool clear = false;
-        if (run.count() >= 2 && !(override && !stayRound)) {
-            if (other.empty()) {
-                clear = !override;
-            } else if (lastD <= run.maxD()) {
-                const double pRun = f ? predF : predS;
-                const double pOther = f ? predS : predF;
-                clear = pRun > 0 && pOther >= apart * pRun;
-            }
-        }
-        (void)def;
-        if (!clear) {
-            quietLog = 0;
-            untilCheck = 0;
-            timeThis = true;
-        } else if (untilCheck == 0) {
-            timeThis = true;
-            untilCheck = std::uint64_t(1) << quietLog;
-            quietLog = std::min<std::uint64_t>(quietLog + 1, maxQuietLog);
-        } else {
-            untilCheck--;
-            timeThis = false;
-            quietRounds++;
-        }
-    }
-
     void report(std::FILE* out) const {
-        std::fprintf(out, "autoplan site %zu\t%s\tlimit %zu\trounds S %llu F %llu\toverrides %llu (trial %llu) failed %llu untimed %llu\t"
+        std::fprintf(out, "autoplan site %zu\t%s\tlimit %zu\trounds S %llu F %llu\toverrides %llu (trial %llu) failed %llu\t"
                           "cost ms S %.3f F %.3f\n",
                 id, label.c_str(), limit, (unsigned long long)rounds[0], (unsigned long long)rounds[1],
                 (unsigned long long)overrides, (unsigned long long)trials, (unsigned long long)failures,
-                (unsigned long long)quietRounds,
                 spent[0] / 1e6, spent[1] / 1e6);
-    }
-
-    std::uint64_t untimedRounds() const {
-        return quietRounds;
-    }
-    std::uint64_t roundCount() const {
-        return rounds[0] + rounds[1];
     }
 
     std::uint64_t overrideCount() const {
@@ -272,8 +230,6 @@ private:
     static constexpr double margin = 0.2;      // enter an override only if 20% cheaper
     static constexpr double minGainNs = 1e4;   // ... and at least 10 us per thread of the team
     static constexpr double minStakesNs = 1e6; // no override where the default costs < 1 ms per thread
-    static constexpr double apart = 2.0;       // plans this far apart need no re-measuring each round
-    static constexpr std::uint64_t maxQuietLog = 10;
     static constexpr double growth = 4;        // trust F's model up to 4x its largest measured delta
     static constexpr int maxBackoffLog = 10;   // failed override: default for up to 1024 rounds
     static constexpr double exploreRatio = 8;  // one trial of a never-measured F (after one S round): |D| <= |outer of S| / 8
@@ -297,6 +253,9 @@ private:
             const double c = std::max(static_cast<double>(ns), static_cast<double>(mx) * team());
             model[p].add(lastD, c);
             spent[p] += c;
+            if (trace()) {
+                std::fprintf(stderr, "apfold %zu p%d d%.0f cost %.0f ranges %llu\n", id, p, lastD, c, (unsigned long long)r);
+            }
             if (lastOverride && p == (lastF ? 1 : 0) && c > predDefault * (1 + margin)) {
                 failures++;
                 cooldown = std::uint64_t(1) << std::min<std::uint64_t>(failures, maxBackoffLog);
@@ -317,10 +276,6 @@ private:
     bool lastDefault = false;
     bool lastOverride = false;
     bool override = false;
-    bool stayRound = false;     // this round continues an override of the last round
-    bool timeThis = true;       // this round's plan is timed (sink() non-null)
-    double predS = 0, predF = 0;
-    std::uint64_t quietLog = 0, untilCheck = 0, quietRounds = 0;
     double predDefault = 0;
     std::uint64_t cooldown = 0;
     std::uint64_t rounds[2] = {0, 0};
@@ -344,7 +299,7 @@ inline void report() {
     auto& reg = registry();
     std::lock_guard<std::mutex> lock(reg.mutex);
     std::vector<const Site*> used;
-    std::uint64_t ov = 0, fl = 0, qr = 0, rr = 0;
+    std::uint64_t ov = 0, fl = 0;
     std::size_t live = 0;
     const char* e = std::getenv("SOUFFLE_AUTOPLAN_REPORT");
     const bool all = e != nullptr && e[0] == '2';
@@ -353,14 +308,11 @@ inline void report() {
         live++;
         ov += s->overrideCount();
         fl += s->failureCount();
-        qr += s->untimedRounds();
-        rr += s->roundCount();
         if (s->overrideCount() > 0 || all) used.push_back(s.get());
     }
     std::sort(used.begin(), used.end(), [](const Site* a, const Site* b) { return a->spentNs() > b->spentNs(); });
-    std::fprintf(stderr, "autoplan: %zu sites, %zu with overrides, %llu overrides, %llu failed, %llu of %llu site-rounds untimed\n",
-            live, used.size(), (unsigned long long)ov, (unsigned long long)fl, (unsigned long long)qr,
-            (unsigned long long)rr);
+    std::fprintf(stderr, "autoplan: %zu sites, %zu with overrides, %llu overrides, %llu failed\n",
+            live, used.size(), (unsigned long long)ov, (unsigned long long)fl);
     for (const Site* s : used) {
         s->report(stderr);
     }
@@ -373,7 +325,7 @@ inline Site& site(std::size_t id, const char* label, std::size_t limit) {
     std::lock_guard<std::mutex> lock(reg.mutex);
     if (reg.sites.empty()) {
         const char* e = std::getenv("SOUFFLE_AUTOPLAN_REPORT");
-        if (e != nullptr && (e[0] == '1' || e[0] == '2')) {
+        if (e != nullptr && (e[0] == '1' || e[0] == '2' || e[0] == '3')) {
             std::atexit(detail::report);
         }
     }

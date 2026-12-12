@@ -38,7 +38,7 @@ are left out.
 
 The cost of a plan in a round is the thread time spent in the body of its parallel outer loop
 (souffle::SplittingLoop), summed over all threads. Each loop range already reads the clock to
-decide on splitting; the chooser adds one more clock read per range (not per tuple). Range times
+decide on splitting; the chooser adds two clock reads per range (not per tuple). Range times
 are summed in locals and published to the shared counters once per thread visit of the loop, so
 there are no shared writes per range. (A first version did two atomic adds and a CAS per range;
 timing every visit as one block instead was tried and dropped: its noise made good overrides
@@ -57,6 +57,19 @@ and counted for the whole team (cost = wall x team), both inside rule groups (th
 and outside. Without this, the delta-first plan of Doop's heaviest site was never measured.
 Plans whose outer loop is not parallel at all record nothing. A plan without data is never chosen
 over the static rule (below), so such versions keep the memfix behaviour.
+
+Only the loops of rules with a chooser site are timed: they are emitted as
+`SplittingLoop<Chunk, true>`; every other loop is `SplittingLoop<Chunk>` and compiles with no
+timing code at all (the timing branch is `if constexpr`). The clock is read through one
+out-of-line function, and the per-range wrapper is forced inline, so a timed loop's body is
+inlined exactly as an untimed one. (Before this, every loop of the program carried the timing
+code; on Doop that was +1.4 MB of text and about +1% run time even with timing switched off.)
+In `SOUFFLE_AUTOPLAN=0` and `=alt` nothing is timed.
+
+A variant that skipped timing on "settled" sites (re-checked every 2^k rounds, ap7) was dropped:
+an untimed plan's model is frozen, so a site that settled on S early (F predicted from a few
+tiny-delta rounds, pessimistic) never saw S grow, and FlowLog roadNet locked onto S on 2 of 4
+sites in some runs (1.1 s -> 3-6 s). Timing costs too little to be worth that risk.
 
 ## Model
 
@@ -131,6 +144,8 @@ on the thread that sets up the round, under a per-site mutex.
   Ignored by the interpreter (it keeps the static size test).
 - `SOUFFLE_AUTOPLAN` (run time): unset or `1` = choose; `0` = the memfix rule (d <= N);
   `alt` = delta-first always (for measurements).
+- `SOUFFLE_AUTOPLAN_REPORT=3`: as 2, plus one stderr line per decision (`aptrace`) and per measured
+  round (`apfold`), for diagnosis.
 - `SOUFFLE_AUTOPLAN_REPORT=1`: at exit, per site with any override: rounds per plan, overrides,
   failed overrides, cost per plan, to stderr (`2`: every site).
 - `.pragma "autoplan" "flip"`: test mode, the two plans take turns round by round

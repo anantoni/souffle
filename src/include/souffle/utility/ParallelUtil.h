@@ -325,7 +325,7 @@ struct LoopCost {
     std::atomic<std::uint64_t> ranges{0};
     std::atomic<std::uint64_t> maxRangeNs{0};
 
-    void add(std::uint64_t sum, std::uint64_t count, std::uint64_t longest) {
+    __attribute__((noinline)) void add(std::uint64_t sum, std::uint64_t count, std::uint64_t longest) {
         ns.fetch_add(sum, std::memory_order_relaxed);
         ranges.fetch_add(count, std::memory_order_relaxed);
         std::uint64_t m = maxRangeNs.load(std::memory_order_relaxed);
@@ -334,7 +334,18 @@ struct LoopCost {
     }
 };
 
-template <class Chunk>
+/** Monotonic clock in ns for LoopCost; out of line, so a timed loop adds only a call per range read. */
+__attribute__((noinline)) inline std::uint64_t loopClockNs() {
+    return static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+}
+
+/**
+ * Timed = true: the loop can time its ranges into a LoopCost (setCostSink). Only loops of rules
+ * with a run-time plan choice are timed; every other loop compiles with no timing code at all.
+ */
+template <class Chunk, bool Timed = false>
 class SplittingLoop {
     /** A sub-range of a chunk; chunk types need not be constructible from two iterators. */
     using Iter = std::decay_t<decltype(std::declval<const Chunk&>().begin())>;
@@ -350,6 +361,7 @@ public:
 
     /** Adds the thread time of every range to *c, published once per thread visit (AutoPlan.h); nullptr: no timing. */
     void setCostSink(LoopCost* c) {
+        static_assert(Timed, "setCostSink needs SplittingLoop<Chunk, true>");
         costSink = c;
     }
 
@@ -360,13 +372,14 @@ public:
 
     template <class Body>
     void run(Body&& body) {
-        Tally tally(costSink);
+        Tally tally(Timed ? costSink : nullptr);
         st->working.fetch_add(1);
         for (std::size_t i = next.fetch_add(1); i < part.size(); i = next.fetch_add(1)) {
-            process(Sub(part[i].begin(), part[i].end()), body, tally);
+            timed(Sub(part[i].begin(), part[i].end()), body, tally);
         }
         st->stopWorking();
         if (block == 0) {
+            tally.publish();
             return;
         }
         st->idle.fetch_add(1);
@@ -375,7 +388,7 @@ public:
             if (st->offered.load() > 0) {
                 if (auto c = popOffer()) {
                     st->idle.fetch_sub(1);
-                    process(*c, body, tally);
+                    timed(*c, body, tally);
                     st->idle.fetch_add(1);
                     st->stopWorking();
                     spins = 0;
@@ -395,6 +408,7 @@ public:
             st->sleepUntil([&] { return !pool.empty() || st->working.load() == 0; });
         }
         st->idle.fetch_sub(1);
+        tally.publish();
     }
 
     /**
@@ -404,19 +418,20 @@ public:
      */
     template <class Body>
     void step(int mode, Body&& body) {
-        Tally tally(mode == 2 ? nullptr : costSink);    // mode 2: run() keeps its own tally
+        Tally tally(Timed && mode != 2 ? costSink : nullptr);    // mode 2: run() keeps its own tally
         if (mode == 0) {
             for (std::size_t i = next.fetch_add(1); i < part.size(); i = next.fetch_add(1)) {
-                process(Sub(part[i].begin(), part[i].end()), body, tally);
+                timed(Sub(part[i].begin(), part[i].end()), body, tally);
             }
         } else if (mode == 1) {
             while (auto c = popOffer()) {
-                process(*c, body, tally);
+                timed(*c, body, tally);
                 st->stopWorking();
             }
         } else {
             run(body);
         }
+        tally.publish();
     }
 
     /** Whether a range of this loop is on offer (RuleGroup helpers look here). */
@@ -447,15 +462,17 @@ public:
     template <class Fn>
     void runAlone(Fn& fn) {
         if (alone) {
-            if (costSink == nullptr) {
-                fn(3);
-                return;
+            if constexpr (Timed) {
+                if (costSink != nullptr) {
+                    // a parallel region of its own: its wall time, counted for the whole team
+                    const std::uint64_t t0 = loopClockNs();
+                    fn(3);
+                    const std::uint64_t t = loopClockNs() - t0;
+                    costSink->add(t, 1, t);
+                    return;
+                }
             }
-            // a parallel region of its own: its wall time, counted for the whole team
-            const auto t0 = std::chrono::steady_clock::now();
             fn(3);
-            const std::uint64_t t = nsSince(t0);
-            costSink->add(t, 1, t);
             return;
         }
 #pragma omp parallel if (worthForking())
@@ -477,12 +494,15 @@ private:
         return c;
     }
 
-    /** Range times of one thread's visit of the loop, published to the sink once at the end. */
+    /**
+     * Range times of one thread's visit of the loop, published to the sink once at the end.
+     * Trivially destructible on purpose (no clean-up code in every loop); an exception skips publish().
+     */
     struct Tally {
         explicit Tally(LoopCost* sink) : sink(sink) {}
         Tally(const Tally&) = delete;
         Tally& operator=(const Tally&) = delete;
-        ~Tally() {
+        void publish() {
             if (sink != nullptr && count > 0) {
                 sink->add(sum, count, longest);
             }
@@ -498,26 +518,29 @@ private:
         std::uint64_t longest = 0;
     };
 
-    static std::uint64_t nsSince(std::chrono::steady_clock::time_point t) {
-        return static_cast<std::uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t)
-                        .count());
+    /** process(), with the range timed when the loop is Timed and has a sink. */
+    template <class Body>
+    __attribute__((always_inline)) inline void timed(const Sub& chunk, Body& body, Tally& tally) {
+        if constexpr (!Timed) {
+            process(chunk, body);
+        } else {
+            const bool on = tally.sink != nullptr;
+            const std::uint64_t t0 = on ? loopClockNs() : 0;
+            process(chunk, body);
+            if (on) {
+                tally.add(loopClockNs() - t0);
+            }
+        }
     }
 
     template <class Body>
-    void process(const Sub& chunk, Body& body, Tally& tally) {
-        using clock = std::chrono::steady_clock;
+    void process(const Sub& chunk, Body& body) {
         if (block == 0) {
             Sub all(chunk.begin(), chunk.end());
-            if (tally.sink == nullptr) {
-                body(all);
-                return;
-            }
-            const auto c0 = clock::now();
             body(all);
-            tally.add(nsSince(c0));
             return;
         }
+        using clock = std::chrono::steady_clock;
         const auto t0 = clock::now();
         std::size_t done = 0;    // tuples processed in this range
         std::size_t left = 0;    // tuples left in [cur, end), once counted (0: not counted)
@@ -564,11 +587,7 @@ private:
             end = mid;
             left -= left / 2;
         }
-        if (tally.sink != nullptr) {
-            tally.add(nsSince(t0));
-        }
     }
-
 
     /** Puts a range into the pool and wakes a sleeping idle thread. */
     void offer(Sub&& c) {
