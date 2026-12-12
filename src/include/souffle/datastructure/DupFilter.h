@@ -191,9 +191,12 @@ inline bool statsOn() {
     return v;
 }
 
-/** Hash of a tuple of 32-bit (or 64-bit) values. */
+/**
+ * Hash of a tuple of 32-bit (or 64-bit) values. Always inlined: in a big generated stratum the
+ * compiler stopped inlining it (cvc5: 6-value tuple hash outlined, +6.6% instructions, +2-3% time).
+ */
 template <class Tuple>
-inline std::uint64_t hashTuple(const Tuple& t) {
+__attribute__((always_inline)) inline std::uint64_t hashTuple(const Tuple& t) {
     constexpr std::size_t N = std::tuple_size<Tuple>::value;
     std::uint64_t h = 0x9E3779B97F4A7C15ULL ^ N;
     std::size_t i = 0;
