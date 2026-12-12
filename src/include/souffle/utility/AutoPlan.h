@@ -158,8 +158,11 @@ public:
             const double pDef = def ? pF : pS;
             const double pOther = def ? pS : pF;
             const bool stay = lastOverride && lastDefault == def;
-            const bool take = stay ? pOther <= pDef
-                                   : pOther * (1 + margin) < pDef && pDef - pOther >= minGainNs * team();
+            // rounds whose default costs under minStakes per thread are left alone: their gain is
+            // too small to pay for one wrong round, and their measured cost is mostly noise
+            const bool stakes = pDef >= minStakesNs * team();
+            const bool take = stakes && (stay ? pOther <= pDef
+                                              : pOther * (1 + margin) < pDef && pDef - pOther >= minGainNs * team());
             if (take) {
                 f = !def;
                 override = true;
@@ -171,7 +174,7 @@ public:
             // where it probes at most 1/8 as many outer tuples as S and S costs enough to matter;
             // from then on the measured costs decide (a failed trial backs off like any override).
             const double pS = model[0].predict(lastD, true);
-            if (static_cast<double>(d) * exploreRatio <= static_cast<double>(outer) && pS >= minGainNs * team()) {
+            if (static_cast<double>(d) * exploreRatio <= static_cast<double>(outer) && pS >= minStakesNs * team()) {
                 f = true;
                 override = true;
                 predDefault = pS;
@@ -208,6 +211,7 @@ public:
 private:
     static constexpr double margin = 0.2;      // enter an override only if 20% cheaper
     static constexpr double minGainNs = 1e4;   // ... and at least 10 us per thread of the team
+    static constexpr double minStakesNs = 1e6; // no override where the default costs < 1 ms per thread
     static constexpr double growth = 4;        // trust F's model up to 4x its largest measured delta
     static constexpr int maxBackoffLog = 10;   // failed override: default for up to 1024 rounds
     static constexpr double exploreRatio = 8;  // one trial of a never-measured F (after one S round): |D| <= |outer of S| / 8

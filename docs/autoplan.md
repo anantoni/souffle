@@ -38,9 +38,12 @@ are left out.
 
 The cost of a plan in a round is the thread time spent in the body of its parallel outer loop
 (souffle::SplittingLoop), summed over all threads. Each loop range already reads the clock to
-decide on splitting; the chooser adds one more clock read and two relaxed atomic adds per range
-(not per tuple). Idle and spinning time is not counted, so a rule's cost is not inflated by other
-rules of the same rule group.
+decide on splitting; the chooser adds one more clock read per range (not per tuple). Range times
+are summed in locals and published to the shared counters once per thread visit of the loop, so
+there are no shared writes per range. (A first version did two atomic adds and a CAS per range;
+timing every visit as one block instead was tried and dropped: its noise made good overrides
+fail on FlowLog roadNet, 1.05 s -> 5 s.) Idle and spinning time is not counted, so a rule's cost
+is not inflated by other rules of the same rule group.
 
 Because thread time ignores parallelism, a plan whose work sits in one range (say a one-tuple
 delta whose join fans out) would look cheap while it holds up the round. So the cost of a round is
@@ -49,9 +52,11 @@ delta whose join fans out) would look cheap while it holds up the round. So the 
 
 That is the team time the rule occupies.
 
-Plans whose outer loop is not a SplittingLoop (unsplittable loops, batch-skip forms) record
-nothing. A plan without data is never chosen over the static rule (below), so such versions keep
-the memfix behaviour.
+Batch-skip forms run their own parallel regions, not a SplittingLoop. Their wall time is recorded
+and counted for the whole team (cost = wall x team), both inside rule groups (the "alone" path)
+and outside. Without this, the delta-first plan of Doop's heaviest site was never measured.
+Plans whose outer loop is not parallel at all record nothing. A plan without data is never chosen
+over the static rule (below), so such versions keep the memfix behaviour.
 
 ## Model
 
@@ -73,6 +78,9 @@ The size test is O(1) (B-tree element counter), unlike the old `sizeAtMost(D, N)
     other   = the other plan
 
 1. No data for both plans, or in a cool-down: run `default`.
+   Also run `default` when it is predicted to cost under 1 ms x team size (min stakes): such a
+   round cannot gain enough to pay for one wrong round, and the cost measured on such short
+   loops is mostly noise. On Doop h2-1cs this cut the sites with overrides from ~60 to ~10.
 2. Predict both. F's model is trusted only up to G = 4 x the largest d at which F was measured;
    above that, F is predicted pessimistically as 2 x (largest cost/d ever seen for F) x d.
 3. Hysteresis. If the last round ran `default`, switch to `other` only if
@@ -92,7 +100,7 @@ One case needs a trial: every delta is above the limit, so F is never measured (
 delta-first always is 16x faster, and the chooser without a trial never finds out). A site whose
 F has no data runs F once, in a round where
 
-- S has at least one measured round and is predicted to cost at least 10 us x team size, and
+- S has at least one measured round and is predicted to cost at least 1 ms x team size, and
 - |D| <= |outer relation of S| / 8, so F starts from at most 1/8 as many tuples as S.
 
 The size ratio only decides when the single trial happens; whether F is kept is decided by the

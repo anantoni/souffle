@@ -1537,7 +1537,17 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 out << "const bool bsQS = " << bsF << ".useSkip(" << (bs->second.m.outerIsPayload ? "true" : "false")
                     << ", " << relSizeExpr(bsOuter) << ");\n";
                 out << "if (bsQS) {\n";
+                // the skipping form runs its own parallel regions (no SplittingLoop): plan choice
+                // takes its wall time, counted for the whole team
+                if (!planSinkCode.empty()) {
+                    out << "const auto apT0 = std::chrono::steady_clock::now();\n";
+                }
                 emitBatchSkipQuery(query, bs->second, out);
+                if (!planSinkCode.empty()) {
+                    out << "{ const auto apT = static_cast<std::uint64_t>(std::chrono::duration_cast<"
+                           "std::chrono::nanoseconds>(std::chrono::steady_clock::now() - apT0).count()); "
+                        << planSinkCode << "->add(apT, 1, apT); }\n";
+                }
                 out << "} else {\n";
                 emitPlainQuery(query, out);
                 out << "}\n";
