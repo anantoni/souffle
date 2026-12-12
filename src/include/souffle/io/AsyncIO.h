@@ -40,7 +40,9 @@
 #include "souffle/io/IOSystem.h"
 #include "souffle/utility/json11.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -76,9 +78,30 @@ public:
     static constexpr std::size_t SHARDS = 4096;
 
     RamDomain encode(const std::string& symbol) override {
-        auto& shard = shards[std::hash<std::string>()(symbol) % SHARDS];
-        std::lock_guard<std::mutex> lock(shard.mutex);
-        shard.symbols.insert(symbol);
+        const std::size_t h = std::hash<std::string>()(symbol);
+        // per-thread cache of symbols this thread already put into this collector: repeated
+        // symbols (the same few names on many lines) skip the shard mutex. Faster parsing made
+        // the threads queue on the mutexes of hot shards (futex time).
+        Recent& recent = recentOfThread();
+        if (recent.owner != id) {
+            recent.owner = id;
+            for (auto& s : recent.slots) {
+                s.clear();
+                s.shrink_to_fit();
+            }
+            recent.used.assign(Recent::SLOTS, 0);
+        }
+        const std::size_t slot = (h / SHARDS) % Recent::SLOTS;
+        if (recent.used[slot] != 0 && recent.slots[slot] == symbol) {
+            return 0;
+        }
+        {
+            auto& shard = shards[h % SHARDS];
+            std::lock_guard<std::mutex> lock(shard.mutex);
+            shard.symbols.insert(symbol);
+        }
+        recent.slots[slot] = symbol;
+        recent.used[slot] = 1;
         return 0;
     }
     RamDomain unsafeEncode(const std::string& symbol) override {
@@ -119,6 +142,21 @@ private:
         std::mutex mutex;
         std::unordered_set<std::string> symbols;
     };
+    struct Recent {
+        static constexpr std::size_t SLOTS = 4096;
+        std::uint64_t owner = 0;  // id of the collector the slots belong to (0: none)
+        std::vector<std::string> slots = std::vector<std::string>(SLOTS);
+        std::vector<char> used = std::vector<char>(SLOTS, 0);
+    };
+    static Recent& recentOfThread() {
+        static thread_local Recent recent;
+        return recent;
+    }
+    static std::uint64_t nextId() {
+        static std::atomic<std::uint64_t> next{1};
+        return next++;
+    }
+    const std::uint64_t id = nextId();
     Shard shards[SHARDS];
 };
 

@@ -213,6 +213,52 @@ struct alignas(64) Lane {
 template <class Tuple>
 using Lanes = std::vector<Lane<Tuple>>;
 
+/** Allocator that leaves trivially constructible values uninitialised on resize(). */
+template <class T>
+struct NoInitAlloc : std::allocator<T> {
+    template <class U>
+    struct rebind {
+        using other = NoInitAlloc<U>;
+    };
+    NoInitAlloc() = default;
+    template <class U>
+    NoInitAlloc(const NoInitAlloc<U>&) noexcept {}
+    template <class U>
+    void construct(U* p) noexcept(std::is_nothrow_default_constructible<U>::value) {
+        ::new (static_cast<void*>(p)) U;
+    }
+    template <class U, class... A>
+    void construct(U* p, A&&... a) {
+        ::new (static_cast<void*>(p)) U(std::forward<A>(a)...);
+    }
+};
+
+/** Tuples of one input block, written in place by the parser (no zero fill). */
+template <class Tuple>
+using LoadChunk = std::vector<Tuple, NoInitAlloc<Tuple>>;
+
+/**
+ * The tuples of a bulk input load, one chunk per input block. Passed as `part` to
+ * partitionedInsert(), the chunks are bucketed directly (no copy into the lanes); each chunk
+ * is freed once bucketed.
+ */
+template <class Tuple>
+struct ChunkList {
+    mutable std::vector<LoadChunk<Tuple>> v;
+    std::size_t size() const {
+        std::size_t n = 0;
+        for (const auto& c : v) {
+            n += c.size();
+        }
+        return n;
+    }
+};
+
+template <class Part>
+struct IsChunkList : std::false_type {};
+template <class Tuple>
+struct IsChunkList<ChunkList<Tuple>> : std::true_type {};
+
 /** Per-thread insert buffer of one relation. */
 template <class Tuple>
 class InsertBuffer {
@@ -587,6 +633,27 @@ void sampleSplitters(std::vector<Tuple>& split, const Lanes<Tuple>& src, std::si
     }
 }
 
+/** P-1 splitters in comparator order, sampled from the chunks of a bulk input load. */
+template <class Tuple, class Cmp>
+void sampleSplitters(std::vector<Tuple>& split, const ChunkList<Tuple>& src, std::size_t P, const Cmp& cmp) {
+    const std::size_t n = src.size();
+    std::vector<Tuple> sample;
+    const std::size_t stride = std::max<std::size_t>(1, n / (64 * P));
+    for (const auto& v : src.v) {
+        for (std::size_t i = 0; i < v.size(); i += stride) {
+            sample.push_back(v[i]);
+        }
+    }
+    std::sort(sample.begin(), sample.end(), [&](const Tuple& a, const Tuple& b) { return cmp.less(a, b); });
+    split.clear();
+    if (sample.empty()) {
+        return;
+    }
+    for (std::size_t p = 1; p < P; p++) {
+        split.push_back(sample[(sample.size() * p) / P]);
+    }
+}
+
 template <class Tuple, class Cmp>
 std::size_t bucketOf(const std::vector<Tuple>& split, const Tuple& x, const Cmp& cmp) {
     return static_cast<std::size_t>(
@@ -908,9 +975,12 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
         }                       \
     }
 
+    constexpr bool chunks = IsChunkList<Part>::value;
 #pragma omp parallel num_threads(static_cast<int>(T))
     {
-        if (part != nullptr) {
+        if constexpr (chunks) {
+            // bulk input load: the chunks are bucketed directly in phase 2
+        } else if (part != nullptr) {
             auto& mine = lanes[static_cast<std::size_t>(threadIndex())].v;
 #pragma omp for schedule(dynamic)
             for (std::size_t c = 0; c < part->size(); c++) {
@@ -929,10 +999,17 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
                 for (const auto& l : lanes) {
                     n += l.v.size();
                 }
+                if constexpr (chunks) {
+                    n += part->size();
+                }
                 clock.setTuples(n);
             }
             rel.bulkWithIndex(M, [&](auto& /* ind */, const auto& cmp) {
-                sampleSplitters(masterSplit, lanes, P, cmp);
+                if constexpr (chunks) {
+                    sampleSplitters(masterSplit, *part, P, cmp);
+                } else {
+                    sampleSplitters(masterSplit, lanes, P, cmp);
+                }
             });
             for (std::size_t k = 0; k < K; k++) {
                 if (k != M) {
@@ -942,6 +1019,21 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
         }
         SOUFFLE_BULK_MARK(1)
         // bucket each lane by master key range
+        if constexpr (chunks) {
+            // bulk input load: bucket each chunk into this thread's buckets, then free it
+#pragma omp for schedule(dynamic, 1)
+            for (std::size_t c = 0; c < part->v.size(); c++) {
+                PhaseBusy pb(clock, 2);
+                auto& src = part->v[c];
+                auto& mine = buckets[static_cast<std::size_t>(threadIndex())];
+                rel.bulkWithIndex(M, [&](auto& /* ind */, const auto& cmp) {
+                    for (const Tuple& x : src) {
+                        mine[bucketOf(masterSplit, x, cmp)].push_back(x);
+                    }
+                });
+                LoadChunk<Tuple>().swap(src);
+            }
+        } else
 #pragma omp for schedule(dynamic, 1)
         for (std::size_t l = 0; l < T; l++) {
             PhaseBusy pb(clock, 2);
@@ -970,7 +1062,7 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
 #pragma omp single
             {
                 PhaseBusy pb(clock, 4);
-                loadRuns(rel, runs, part != nullptr ? mergeLoadFill() : 100u);
+                loadRuns(rel, runs, part != nullptr && !chunks ? mergeLoadFill() : 100u);
             }
         } else
 #pragma omp for schedule(dynamic, 1)

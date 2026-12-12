@@ -32,6 +32,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <ostream>
@@ -85,7 +86,26 @@ protected:
         std::size_t rows = 0;
         std::shared_ptr<void> payload;  // raw input (other formats)
         std::size_t budgetBytes = 0;    // bytes charged to IOBlockBudget (readAllBlocks)
+        // raw input bytes [raw, raw + rawSize) (text formats that read into a buffer of their
+        // own instead of `text`; valid only during parseBlock())
+        const char* raw = nullptr;
+        std::size_t rawSize = 0;
+        // Optional destination of the parsed rows (bulk loads). A format that supports it
+        // calls rowStorage(n) with an upper bound n of the rows, writes the rows there
+        // (row-major, width values each) instead of into `data`, and sets `direct`.
+        std::function<RamDomain*(std::size_t)> rowStorage;
+        bool direct = false;
     };
+
+    /** Storage for up to n rows of `width` values: rowStorage if set, else `data`. */
+    static RamDomain* rowsOut(Block& block, std::size_t n, std::size_t width) {
+        if (block.rowStorage) {
+            block.direct = true;
+            return block.rowStorage(n);
+        }
+        block.data.resize(n * width);
+        return block.data.data();
+    }
 
     /**
      * True if this format can split its input into blocks that are parsed in parallel.
@@ -145,6 +165,72 @@ protected:
         return inUse;
     }
 
+    /**
+     * Insert the tuples of `chunks` (one per input block) into the empty relation (bulk input
+     * load): the partitioned insert buckets the chunks directly, without first copying them
+     * into per-thread lanes. Threads as in bulkInsertLanes().
+     */
+    template <typename T, typename Tuple>
+    static void bulkInsertChunks(T& relation, bulk::ChunkList<Tuple>& chunks, std::size_t L) {
+        const std::size_t n = chunks.size();
+        if (n == 0) {
+            return;
+        }
+        if (n < bulk::minParallelTuples()) {
+            auto ctx = relation.createContext();
+            for (auto& c : chunks.v) {
+                for (const Tuple& x : c) {
+                    relation.insert(x, ctx);
+                }
+                bulk::LoadChunk<Tuple>().swap(c);
+            }
+            return;
+        }
+        const std::size_t want = std::min<std::size_t>(L, std::max<std::size_t>(n / bulkInputGrain(), 1));
+        const std::size_t k = acquireBulkThreads(want, L);
+        bulk::Lanes<Tuple> lanes(k);
+        const auto t0 = std::chrono::steady_clock::now();
+        try {
+            bulk::detail::partitionedInsert(relation, lanes, &chunks);
+        } catch (...) {
+            bulkThreadsInUse() -= k;
+            throw;
+        }
+        bulkThreadsInUse() -= k;
+        if (bulkStatsOn()) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr, "io-bulk: tuples=%zu want=%zu threads=%zu insert-ms=%.1f\n", n, want, k, ms);
+        }
+    }
+
+    /**
+     * Take up to `want` threads from the shared budget of bulk insert threads (at least one:
+     * this thread). More threads start an OpenMP team on this IO thread; for small relations
+     * that team cost more than it saved: borrow (16 threads) took 15.8 s against 14.9 s with
+     * one insert thread, at 4096 tuples per thread. Release with bulkThreadsInUse() -= k.
+     */
+    static std::size_t acquireBulkThreads(std::size_t want, std::size_t budget) {
+        auto& inUse = bulkThreadsInUse();
+        // Wait until at least half of `want` threads are free: other loads hold them for tens of
+        // ms, while one thread alone took 674 ms for a 10.5 M tuple relation with two indexes.
+        const std::size_t need = std::min(std::max<std::size_t>(1, want / 2), budget);
+        std::size_t k = 1;
+        std::size_t cur = inUse.load();
+        while (true) {
+            const std::size_t freeThreads = cur < budget ? budget - cur : 0;
+            if (freeThreads < need && cur > 0 && bulkWaitOn()) {
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+                cur = inUse.load();
+                continue;
+            }
+            k = std::max<std::size_t>(1, std::min(want, freeThreads));
+            if (inUse.compare_exchange_weak(cur, cur + k)) {
+                break;
+            }
+        }
+        return k;
+    }
+
     /** Insert the tuples collected in `lanes` into the empty relation (bulk input load). */
     template <typename T, typename Tuple>
     static void bulkInsertLanes(T& relation, bulk::Lanes<Tuple>& lanes, std::size_t budget) {
@@ -165,29 +251,11 @@ protected:
             }
             return;
         }
-        // take up to lanes.size() threads from the shared budget (at least one: this thread),
-        // one per bulkInputGrain() tuples. More threads start an OpenMP team on this IO thread;
-        // for small relations that team cost more than it saved: borrow (16 threads) took
-        // 15.8 s against 14.9 s with one insert thread, at 4096 tuples per thread.
+        // take up to lanes.size() threads from the shared budget, one per bulkInputGrain() tuples
+        const std::size_t want =
+                std::min<std::size_t>(lanes.size(), std::max<std::size_t>(n / bulkInputGrain(), 1));
+        const std::size_t k = acquireBulkThreads(want, budget);
         auto& inUse = bulkThreadsInUse();
-        std::size_t want = std::min<std::size_t>(lanes.size(), std::max<std::size_t>(n / bulkInputGrain(), 1));
-        // Wait until at least half of `want` threads are free: other loads hold them for tens of
-        // ms, while one thread alone took 674 ms for a 10.5 M tuple relation with two indexes.
-        const std::size_t need = std::min(std::max<std::size_t>(1, want / 2), budget);
-        std::size_t k = 1;
-        std::size_t cur = inUse.load();
-        while (true) {
-            const std::size_t freeThreads = cur < budget ? budget - cur : 0;
-            if (freeThreads < need && cur > 0 && bulkWaitOn()) {
-                std::this_thread::sleep_for(std::chrono::microseconds(200));
-                cur = inUse.load();
-                continue;
-            }
-            k = std::max<std::size_t>(1, std::min(want, freeThreads));
-            if (inUse.compare_exchange_weak(cur, cur + k)) {
-                break;
-            }
-        }
         if (k < lanes.size()) {
             for (std::size_t i = k; i < lanes.size(); i++) {
                 auto& dst = lanes[i % k].v;
@@ -238,24 +306,47 @@ protected:
     void readAllBlocksSerialBulk(T& relation) {
         using Tuple = typename T::t_tuple;
         const std::size_t width = typeAttributes.size();
-        const std::size_t L = bulkInputThreads(nullptr);
-        bulk::Lanes<Tuple> lanes(L);
-        std::size_t next = 0;
+        bulk::ChunkList<Tuple> chunks;
         while (true) {
             Block block;
             if (!nextBlock(block)) {
                 break;
             }
-            parseBlock(block);
-            auto& dst = lanes[next++ % L].v;
-            const std::size_t base = dst.size();
-            dst.resize(base + block.rows);
-            for (std::size_t i = 0; i < block.rows; ++i) {
-                const RamDomain* src = block.data.data() + i * width;
-                std::copy_n(src, dst[base + i].size(), dst[base + i].begin());
+            bulk::LoadChunk<Tuple> chunk;
+            parseBlockInto(block, chunk, width);
+            if (!chunk.empty()) {
+                chunks.v.push_back(std::move(chunk));
             }
         }
-        bulkInsertLanes(relation, lanes, L);
+        bulkInsertChunks(relation, chunks, bulkInputThreads(nullptr));
+    }
+
+    /**
+     * Parse `block` into `chunk`: in place if the format writes to rowStorage (no copy, no
+     * zero fill), else from `data`. Frees the block's input and values.
+     */
+    template <typename Tuple>
+    void parseBlockInto(Block& block, bulk::LoadChunk<Tuple>& chunk, std::size_t width) const {
+        static_assert(sizeof(Tuple) == std::tuple_size<Tuple>::value * sizeof(RamDomain),
+                "tuples must be arrays of RamDomain");
+        block.rowStorage = [&chunk](std::size_t n) -> RamDomain* {
+            chunk.resize(n);
+            return n > 0 ? chunk.data()->data() : nullptr;
+        };
+        parseBlock(block);
+        if (block.direct) {
+            chunk.resize(block.rows);
+        } else {
+            chunk.resize(block.rows);
+            for (std::size_t i = 0; i < block.rows; ++i) {
+                std::copy_n(block.data.data() + i * width, chunk[i].size(), chunk[i].begin());
+            }
+        }
+        block.rowStorage = nullptr;
+        std::vector<RamDomain>().swap(block.data);
+        std::string().swap(block.text);
+        block.raw = nullptr;
+        block.rawSize = 0;
     }
 
     /**
@@ -283,31 +374,29 @@ protected:
     }
 
     /**
-     * Bulk variant of readAllBlocks(): blocks are parsed and converted to tuples in parallel on
-     * the IO pool, the reading thread appends them to per-thread lanes, and one partitioned bulk
-     * insert fills all indexes. Holds the whole relation in memory once more during the load.
+     * Bulk variant of readAllBlocks(): blocks are parsed in parallel on the IO pool, each into
+     * its own chunk of tuples (in place, see parseBlockInto()); one partitioned bulk insert then
+     * buckets the chunks and fills all indexes. Holds the whole relation in memory once more
+     * during the load.
      */
     template <typename T>
     void readAllBlocksBulk(T& relation, IOPool& pool) {
         using Tuple = typename T::t_tuple;
+        using Chunk = bulk::LoadChunk<Tuple>;
         const std::size_t width = typeAttributes.size();
         const std::size_t maxInFlight = 2 * pool.size() + 2;
-        const std::size_t L = bulkInputThreads(&pool);
-        bulk::Lanes<Tuple> lanes(L);
-        struct Conv {
-            std::vector<Tuple> rows;
-        };
-        std::deque<std::tuple<std::shared_ptr<Block>, std::shared_ptr<Conv>, IOPool::TaskPtr>> inFlight;
-        std::size_t next = 0;
+        bulk::ChunkList<Tuple> chunks;
+        std::deque<std::tuple<std::shared_ptr<Block>, std::shared_ptr<Chunk>, IOPool::TaskPtr>> inFlight;
         auto appendFront = [&]() {
-            auto [block, conv, task] = std::move(inFlight.front());
+            auto [block, chunk, task] = std::move(inFlight.front());
             inFlight.pop_front();
             pool.wait(task);
             if (task->error()) {
                 std::rethrow_exception(task->error());
             }
-            auto& dst = lanes[next++ % L].v;
-            dst.insert(dst.end(), conv->rows.begin(), conv->rows.end());
+            if (!chunk->empty()) {
+                chunks.v.push_back(std::move(*chunk));
+            }
         };
         try {
             while (true) {
@@ -315,20 +404,10 @@ protected:
                 if (!nextBlock(*block)) {
                     break;
                 }
-                auto conv = std::make_shared<Conv>();
+                auto chunk = std::make_shared<Chunk>();
                 auto task = pool.submit(
-                        [this, block, conv, width]() {
-                            parseBlock(*block);
-                            conv->rows.resize(block->rows);
-                            for (std::size_t i = 0; i < block->rows; ++i) {
-                                const RamDomain* src = block->data.data() + i * width;
-                                std::copy_n(src, conv->rows[i].size(), conv->rows[i].begin());
-                            }
-                            std::vector<RamDomain>().swap(block->data);
-                            std::string().swap(block->text);
-                        },
-                        true);
-                inFlight.emplace_back(std::move(block), std::move(conv), std::move(task));
+                        [this, block, chunk, width]() { parseBlockInto(*block, *chunk, width); }, true);
+                inFlight.emplace_back(std::move(block), std::move(chunk), std::move(task));
                 while (inFlight.size() > maxInFlight) {
                     appendFront();
                 }
@@ -342,7 +421,7 @@ protected:
             }
             throw;
         }
-        bulkInsertLanes(relation, lanes, L);
+        bulkInsertChunks(relation, chunks, bulkInputThreads(&pool));
     }
 
     /** SOUFFLE_IO_INSERT=parallel: block tasks insert their own tuples (see readAllBlocks()). */
