@@ -293,6 +293,9 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
         // Per-thread insert buffers (souffle/datastructure/BulkInsert.h), decided per loop:
         // the inserts that push into a buffer, and the buffers to flush before each loop exit.
         std::map<const Insert*, std::string> bufferedInserts;
+
+        /** Depth of loops around the statement being generated. */
+        int loopDepth = 0;
         std::map<const Exit*, std::vector<std::pair<std::string, std::string>>> flushBeforeExit;
 
         // Head checks (souffle/datastructure/HeadCheck.h): a Filter whose operation is a buffered
@@ -411,6 +414,47 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 flushes.emplace_back(synthesiser.getRelationName(synthesiser.lookup(name)), buf);
             }
             return chosen;
+        }
+
+        /**
+         * Query buffer: a query outside of loops with a single scan of one relation (filters
+         * only, no join, aggregate or nested tuple operation) whose plain inserts all go to one
+         * bulk-capable relation that the query does not read. Its tuples go to per-thread
+         * buffers and are inserted by one bulk flush after the query (bottom-up build if the
+         * relation is empty), not one by one into the shared indexes. The buffer holds at most
+         * one tuple per scanned tuple. Returns (relation name, buffer name, arity) or nothing.
+         */
+        std::optional<std::tuple<std::string, std::string, std::size_t>> planQueryBuffer(const Query& query) {
+            if (loopDepth != 0 || !bulkFeatureOn("query-buffers")) {
+                return std::nullopt;
+            }
+            std::size_t tupleOps = 0;
+            bool relOp = false;
+            visit(query, [&](const TupleOperation& op) {
+                tupleOps++;
+                relOp = isA<Scan>(&op) || isA<ParallelScan>(&op) || isA<IndexScan>(&op) || isA<ParallelIndexScan>(&op);
+            });
+            if (tupleOps != 1 || !relOp) {
+                return std::nullopt;
+            }
+            std::set<std::string> reads;
+            std::set<std::string> inserts;
+            bool nested = false;
+            collectRelationUses(query, reads, inserts, nested);
+            if (nested || inserts.size() != 1) {
+                return std::nullopt;
+            }
+            const std::string& name = *inserts.begin();
+            const auto* rel = synthesiser.lookup(name);
+            if (contains(reads, name) || !bulkCapable(*rel)) {
+                return std::nullopt;
+            }
+            bool guarded = false;
+            visit(query, [&](const Insert& ins) { guarded = guarded || isA<GuardedInsert>(&ins); });
+            if (guarded) {
+                return std::nullopt;
+            }
+            return std::make_tuple(name, "qbuf_" + synthesiser.getRelationName(rel), rel->getArity());
         }
 
         static void flattenConjunction(const Condition& c, std::vector<const Condition*>& out) {
@@ -1226,6 +1270,18 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 PRINT_END_COMMENT(out);
                 return;
             }
+            if (auto qb = planQueryBuffer(query)) {
+                const auto& [name, buf, arity] = *qb;
+                synthesiser.currentClass->addInclude("\"souffle/datastructure/BulkInsert.h\"");
+                visit(query, [&](const Insert& ins) { bufferedInserts[&ins] = buf; });
+                out << "{\nsouffle::bulk::InsertBuffer<Tuple<RamDomain," << arity << ">> " << buf << ";\n";
+                emitPlainQuery(query, out);
+                out << "souffle::bulk::flush(*" << synthesiser.getRelationName(synthesiser.lookup(name)) << ", " << buf
+                    << ");\n}\n";
+                visit(query, [&](const Insert& ins) { bufferedInserts.erase(&ins); });
+                PRINT_END_COMMENT(out);
+                return;
+            }
             emitPlainQuery(query, out);
             PRINT_END_COMMENT(out);
         }
@@ -1326,7 +1382,9 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     !contains(synthesiser.storeRelations, Relation->getName()) && !Relation->isTemp();
 
             if (isIntermediate) {
-                out << "if (pruneImdtRels) ";
+                // exit purge: only frees memory right before the process ends
+                out << (contains(synthesiser.exitClears, &clear) ? "if (pruneImdtRels && !souffle::exitAfterRun()) "
+                                                                 : "if (pruneImdtRels) ");
             }
             if (Relation->isTemp() || isIntermediate) {
                 out << synthesiser.getRelationName(Relation) << "->purge();\n";
@@ -2007,7 +2065,9 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             }
             out << "iter = 0;\n";
             out << "for(;;) {\n";
+            loopDepth++;
             dispatch(loop.getBody(), out);
+            loopDepth--;
             out << "iter++;\n";
             out << "}\n";
             out << "iter = 0;\n";
@@ -4292,6 +4352,62 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
 
     withSharedLibrary = false;
 
+    // exit purges: the clears that end the program (after its last other statement), at the end
+    // of the main program or of the last subroutine it calls
+    exitClears.clear();
+    if (!glb.config().has("no-skip-exit-purge") && !glb.config().has("profile") &&
+            !glb.config().has("provenance")) {
+        auto flatten = [](const ram::Statement& stmt, std::vector<const ram::Statement*>& out, auto& self) -> void {
+            if (const auto* seq = as<ram::Sequence>(stmt)) {
+                for (const auto* cur : seq->getStatements()) {
+                    self(*cur, out, self);
+                }
+            } else {
+                out.push_back(&stmt);
+            }
+        };
+        std::vector<const ram::Statement*> mainBody;
+        flatten(prog.getMain(), mainBody, flatten);
+        std::size_t i = mainBody.size();
+        while (i > 0 && (isA<ram::Clear>(mainBody[i - 1]) ||
+                                (isA<ram::IO>(mainBody[i - 1]) &&
+                                        as<ram::IO>(mainBody[i - 1])->get("operation") != "input"))) {
+            if (const auto* clear = as<ram::Clear>(mainBody[i - 1])) {
+                exitClears.insert(clear);
+            }
+            --i;
+        }
+        if (i > 0) {
+            if (const auto* call = as<ram::Call>(mainBody[i - 1])) {
+                const auto subs = prog.getSubroutines();
+                std::string subName = call->getName();
+                if (subName.rfind("stratum_", 0) == 0) {
+                    subName = subName.substr(8);
+                }
+                auto it = subs.find(subName);
+                std::size_t calls = 0;
+                visit(prog.getMain(), [&](const ram::Call& c) { calls += c.getName() == call->getName() ? 1 : 0; });
+                if (it != subs.end() && calls == 1) {
+                    std::vector<const ram::Statement*> subBody;
+                    flatten(*it->second, subBody, flatten);
+                    // the trailing clears and stores (a store needs no clear of another relation)
+                    for (std::size_t k = subBody.size(); k > 0; --k) {
+                        const auto* st = subBody[k - 1];
+                        if (const auto* clear = as<ram::Clear>(st)) {
+                            exitClears.insert(clear);
+                        } else if (const auto* io = as<ram::IO>(st)) {
+                            if (io->get("operation") == "input") {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     std::string classname = "Sf_" + id;
 
     // generate C++ program
@@ -5123,6 +5239,7 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
             "static_cast<std::size_t>(omp_get_max_threads()));\n";
     hook << "\n#endif\n";
     hook << "obj.setNumIOJobs(opt.getNumIOJobs());\n";
+    hook << "souffle::exitAfterRun() = true;\n";
 
     if (glb.config().has("profile")) {
         hook << R"_(souffle::ProfileEventSingleton::instance().makeConfigRecord("", opt.getSourceFileName());)_"

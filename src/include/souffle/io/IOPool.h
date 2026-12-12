@@ -43,6 +43,7 @@
 #include <utility>
 #include <vector>
 #ifdef __linux__
+#include <sched.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -263,6 +264,59 @@ public:
 #endif
     }
 
+#ifdef __linux__
+    /**
+     * CPUs of the IO threads (SOUFFLE_IO_CPUS, a list like "0-31,64"); empty if unset or
+     * invalid. IO threads may then run on other or more CPUs than evaluation (taskset): with
+     * it, --io-jobs is capped by this list instead of the process's affinity mask, and the
+     * IO threads (and the threads they start, e.g. bulk inserts) are bound to it.
+     */
+    static const cpu_set_t* ioCpus(std::size_t* count = nullptr) {
+        static const std::pair<bool, cpu_set_t> set = []() {
+            cpu_set_t mask;
+            CPU_ZERO(&mask);
+            const char* v = std::getenv("SOUFFLE_IO_CPUS");
+            if (v == nullptr || *v == '\0') {
+                return std::make_pair(false, mask);
+            }
+            const std::string text(v);
+            std::size_t pos = 0;
+            while (pos < text.size()) {
+                std::size_t end = text.find(',', pos);
+                if (end == std::string::npos) {
+                    end = text.size();
+                }
+                const std::string item = text.substr(pos, end - pos);
+                pos = end + 1;
+                char* rest = nullptr;
+                const long a = std::strtol(item.c_str(), &rest, 10);
+                long b = a;
+                if (rest == item.c_str() || a < 0) {
+                    return std::make_pair(false, mask);
+                }
+                if (*rest == '-') {
+                    const char* from = rest + 1;
+                    b = std::strtol(from, &rest, 10);
+                    if (rest == from || b < a) {
+                        return std::make_pair(false, mask);
+                    }
+                }
+                if (*rest != '\0' || b >= CPU_SETSIZE) {
+                    return std::make_pair(false, mask);
+                }
+                for (long c = a; c <= b; ++c) {
+                    CPU_SET(static_cast<int>(c), &mask);
+                }
+            }
+            return std::make_pair(CPU_COUNT(&mask) > 0, mask);
+        }();
+        if (count != nullptr) {
+            *count = set.first ? static_cast<std::size_t>(CPU_COUNT(&set.second)) : 0;
+        }
+        return set.first ? &set.second : nullptr;
+    }
+#endif
+
     /** The pool of the calling thread if it is a worker thread, otherwise nullptr. */
     static IOPool*& current() {
         static thread_local IOPool* pool = nullptr;
@@ -273,6 +327,11 @@ private:
     void workerLoop(std::size_t lane) {
         // IO threads use all CPUs of the process, not only the evaluation threads' L3 groups
         souffle::placement::restoreProcessMask();
+#ifdef __linux__
+        if (const cpu_set_t* cpus = ioCpus()) {
+            sched_setaffinity(0, sizeof(cpu_set_t), cpus);
+        }
+#endif
         lowerThreadPriority();
 #ifdef IS_PARALLEL
         ioThreadLane() = static_cast<std::ptrdiff_t>(lane);

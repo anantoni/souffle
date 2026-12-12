@@ -32,6 +32,8 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -39,6 +41,12 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef __linux__
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace souffle {
 
@@ -60,6 +68,7 @@ public:
             int size = static_cast<int>(inputMap.size());
             inputMap[size] = size;
         }
+        initNumericFastPath();
     }
 
 protected:
@@ -216,6 +225,32 @@ protected:
         std::size_t pos = 0;
         std::size_t lineNo = block.firstLine;
         std::string line;
+        if (!numericKinds.empty()) {
+            // all columns numbers: parse in place, without strings (parseLine() on any doubt)
+            const std::size_t lines = static_cast<std::size_t>(std::count(text.begin(), text.end(), '\n'));
+            block.data.resize((lines + 1) * width);
+            const char* base = text.data();
+            while (pos < text.size()) {
+                const void* nl = std::memchr(base + pos, '\n', text.size() - pos);
+                const std::size_t end =
+                        nl != nullptr ? static_cast<std::size_t>(static_cast<const char*>(nl) - base) : text.size();
+                std::size_t stop = end;
+                if (stop > pos && base[stop - 1] == '\r') {
+                    --stop;
+                }
+                RamDomain* row = block.data.data() + block.rows * width;
+                if (!parseNumericLine(base + pos, base + stop, row)) {
+                    line.assign(text, pos, stop - pos);
+                    self->parseLine(line, row, lineNo);
+                }
+                pos = end + 1;
+                ++block.rows;
+                ++lineNo;
+            }
+            block.data.resize(block.rows * width);
+            std::string().swap(block.text);
+            return;
+        }
         while (pos < text.size()) {
             std::size_t end = text.find('\n', pos);
             if (end == std::string::npos) {
@@ -336,6 +371,84 @@ protected:
         start = end + delimiter.size();
         return element;
     }
+
+    /**
+     * Fast path of parseLinesBlock() for relations whose columns are all numbers ('i' or 'u'),
+     * read in order from the first columns of the file with a one-character delimiter that is
+     * not a digit or '-'. numericKinds[c] is the type letter of column c; empty: no fast path.
+     */
+    void initNumericFastPath() {
+        numericKinds.clear();
+        if (rfc4180 || delimiter.size() != 1 || arity == 0 || delimiter[0] == '-' ||
+                (delimiter[0] >= '0' && delimiter[0] <= '9')) {
+            return;
+        }
+        std::vector<char> kinds;
+        for (std::size_t c = 0; c < arity; c++) {
+            auto it = inputMap.find(static_cast<int>(c));
+            if (it == inputMap.end() || it->second != static_cast<int>(c) || c >= typeAttributes.size()) {
+                return;
+            }
+            const std::string& ty = typeAttributes[c];
+            if (ty.empty() || (ty[0] != 'i' && ty[0] != 'u')) {
+                return;
+            }
+            kinds.push_back(ty[0]);
+        }
+        numericKinds = std::move(kinds);
+    }
+
+    /**
+     * Parse one line [p, e) of plain decimal numbers into `tuple`. Takes only input that
+     * parseLine() reads to the same values: per column an optional '-' (signed columns only)
+     * and 1..18 digits, columns separated by the delimiter, and after the last column either
+     * the end of the line or the delimiter (the rest is ignored, as in parseLine()). Returns
+     * false for anything else; parseLine() then gives the value or the error message.
+     */
+    bool parseNumericLine(const char* p, const char* e, RamDomain* tuple) const {
+        const char d = delimiter[0];
+        const std::size_t n = numericKinds.size();
+        for (std::size_t c = 0; c < n; c++) {
+            if (c > 0) {
+                if (p == e || *p != d) {
+                    return false;
+                }
+                ++p;
+            }
+            const bool isSigned = numericKinds[c] == 'i';
+            bool neg = false;
+            if (isSigned && p != e && *p == '-') {
+                neg = true;
+                ++p;
+            }
+            const char* s = p;
+            std::uint64_t v = 0;
+            while (p != e && static_cast<unsigned>(*p - '0') < 10u && p - s < 19) {
+                v = v * 10 + static_cast<unsigned>(*p - '0');
+                ++p;
+            }
+            if (p == s || p - s > 18) {
+                return false;
+            }
+            if (isSigned) {
+                const std::int64_t sv = neg ? -static_cast<std::int64_t>(v) : static_cast<std::int64_t>(v);
+                if (sv < static_cast<std::int64_t>(std::numeric_limits<RamSigned>::min()) ||
+                        sv > static_cast<std::int64_t>(std::numeric_limits<RamSigned>::max())) {
+                    return false;
+                }
+                tuple[c] = static_cast<RamDomain>(sv);
+            } else {
+                if (v > static_cast<std::uint64_t>(std::numeric_limits<RamUnsigned>::max())) {
+                    return false;
+                }
+                tuple[c] = ramBitCast(static_cast<RamUnsigned>(v));
+            }
+        }
+        return p == e || *p == d;
+    }
+
+    /** See initNumericFastPath(). */
+    std::vector<char> numericKinds;
 
     /** Input not yet returned by nextLinesBlock() (an incomplete last line). */
     std::string carry;
@@ -516,9 +629,13 @@ public:
             }
         }
         // Strip headers if we're using them
-        if (getOr(rwOperation, "headers", "false") == "true") {
+        const bool headers = getOr(rwOperation, "headers", "false") == "true";
+        if (headers) {
             std::string line;
             getline(file, line);
+        }
+        if (!headers && fileHandle.is_open()) {
+            openRanges(getFileName(rwOperation));
         }
     }
 
@@ -539,7 +656,13 @@ public:
         }
     }
 
-    ~ReadFileCSV() override = default;
+    ~ReadFileCSV() override {
+#ifdef __linux__
+        if (rangeFd >= 0) {
+            ::close(rangeFd);
+        }
+#endif
+    }
 
 protected:
     bool supportsBlocks() const override {
@@ -548,19 +671,173 @@ protected:
     }
 
     bool nextBlock(Block& block) override {
+        if (rangeFd >= 0) {
+            // range mode: the block is a byte range; its task reads and parses it (readRange())
+            if (rangeNext >= rangeSize) {
+                return false;
+            }
+            const std::size_t len = std::min<std::size_t>(BLOCK_BYTES, rangeSize - rangeNext);
+            block.payload = std::make_shared<std::pair<std::size_t, std::size_t>>(rangeNext, len);
+            rangeNext += len;
+            return true;
+        }
         return nextLinesBlock(block);
     }
 
     void parseBlock(Block& block) const override {
+        std::size_t textStart = 0;
+        if (rangeFd >= 0 && block.payload) {
+            const auto range = *std::static_pointer_cast<std::pair<std::size_t, std::size_t>>(block.payload);
+            textStart = readRange(range.first, range.second, block.text);
+            block.firstLine = 0;  // not known yet: counted only for an error message
+        }
         try {
             parseLinesBlock(block);
         } catch (std::exception& e) {
+            if (rangeFd >= 0 && block.payload) {
+                // the same error again, now with the line numbers of the file
+                const auto range = *std::static_pointer_cast<std::pair<std::size_t, std::size_t>>(block.payload);
+                readRange(range.first, range.second, block.text);
+                block.firstLine = countLinesBefore(textStart) + 1;
+                block.data.clear();
+                block.rows = 0;
+                try {
+                    parseLinesBlock(block);
+                } catch (std::exception& e2) {
+                    std::stringstream errorMessage;
+                    errorMessage << e2.what();
+                    errorMessage << "cannot parse fact file " << baseName << "!\n";
+                    throw std::invalid_argument(errorMessage.str());
+                }
+            }
             std::stringstream errorMessage;
             errorMessage << e.what();
             errorMessage << "cannot parse fact file " << baseName << "!\n";
             throw std::invalid_argument(errorMessage.str());
         }
     }
+
+    /**
+     * Range mode (default for plain, uncompressed fact files without headers; SOUFFLE_IO_PREAD=0
+     * turns it off): the reading thread only cuts the file into byte ranges, and the block tasks
+     * read their ranges themselves (pread) in parallel. A block holds the lines that start in its
+     * range. Line numbers are counted only when a block has a parse error.
+     */
+    void openRanges(const std::string& name) {
+#ifdef __linux__
+        const char* env = std::getenv("SOUFFLE_IO_PREAD");
+        if ((env != nullptr && std::string(env) == "0") || rfc4180) {
+            return;
+        }
+        const int fd = ::open(name.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            return;
+        }
+        struct stat st;
+        unsigned char magic[2] = {0, 0};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+                (::pread(fd, magic, 2, 0) == 2 && magic[0] == 0x1f && magic[1] == 0x8b)) {
+            ::close(fd);  // not a regular file, or gzip: read through the stream
+            return;
+        }
+        rangeFd = fd;
+        rangeSize = static_cast<std::size_t>(st.st_size);
+        rangeNext = 0;
+#else
+        (void)name;
+#endif
+    }
+
+    /** pread exactly [off, off+len) into buf (shorter at end of file); returns bytes read. */
+    std::size_t preadAll(char* buf, std::size_t off, std::size_t len) const {
+        std::size_t got = 0;
+#ifdef __linux__
+        while (got < len) {
+            const ssize_t r = ::pread(rangeFd, buf + got, len - got, static_cast<off_t>(off + got));
+            if (r < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                throw std::runtime_error("Cannot read fact file " + baseName + "\n");
+            }
+            if (r == 0) {
+                break;
+            }
+            got += static_cast<std::size_t>(r);
+        }
+#else
+        (void)buf;
+        (void)off;
+        (void)len;
+#endif
+        return got;
+    }
+
+    /**
+     * Read the lines that start in [off, off+len) into `text`: from the first line start at or
+     * after off (off itself if off is 0 or follows a newline) through the newline that ends the
+     * last such line. Returns the file offset of text[0].
+     */
+    std::size_t readRange(std::size_t off, std::size_t len, std::string& text) const {
+        const std::size_t lead = off > 0 ? 1 : 0;
+        constexpr std::size_t TAIL = 64 << 10;
+        text.resize(lead + len + TAIL);
+        std::size_t have = preadAll(&text[0], off - lead, lead + len + TAIL);
+        // start: skip the line that began before off
+        std::size_t start = 0;
+        if (lead == 1 && text[0] != '\n') {
+            const void* nl = std::memchr(text.data(), '\n', std::min(have, lead + len));
+            start = nl != nullptr ? static_cast<std::size_t>(static_cast<const char*>(nl) - text.data()) + 1
+                                  : lead + len;  // no line starts in this range
+        } else {
+            start = lead;
+        }
+        if (start >= lead + len || start >= have) {
+            text.clear();
+            return off + len;
+        }
+        // end: the newline at or after the last byte of the range (or end of file)
+        std::size_t scan = lead + len - 1;
+        while (true) {
+            if (scan < have) {
+                const void* nl = std::memchr(text.data() + scan, '\n', have - scan);
+                if (nl != nullptr) {
+                    have = static_cast<std::size_t>(static_cast<const char*>(nl) - text.data()) + 1;
+                    break;
+                }
+                scan = have;
+            }
+            // line continues beyond what was read: read more
+            text.resize(have + TAIL);
+            const std::size_t more = preadAll(&text[have], off - lead + have, TAIL);
+            if (more == 0) {
+                break;  // end of file
+            }
+            have += more;
+        }
+        text.resize(have);
+        text.erase(0, start);
+        return off - lead + start;
+    }
+
+    /** Lines before file offset `off` (for error messages of range mode). */
+    std::size_t countLinesBefore(std::size_t off) const {
+        std::string buf(1 << 20, '\0');
+        std::size_t lines = 0;
+        for (std::size_t pos = 0; pos < off;) {
+            const std::size_t got = preadAll(&buf[0], pos, std::min(buf.size(), off - pos));
+            if (got == 0) {
+                break;
+            }
+            lines += static_cast<std::size_t>(std::count(buf.begin(), buf.begin() + got, '\n'));
+            pos += got;
+        }
+        return lines;
+    }
+
+    int rangeFd = -1;
+    std::size_t rangeSize = 0;
+    std::size_t rangeNext = 0;
 
     /**
      * Return given filename or construct from relation name.

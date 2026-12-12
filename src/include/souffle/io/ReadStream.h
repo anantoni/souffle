@@ -17,6 +17,7 @@
 #include "souffle/RamTypes.h"
 #include "souffle/RecordTable.h"
 #include "souffle/SymbolTable.h"
+#include "souffle/datastructure/BulkInsert.h"
 #include "souffle/io/IOPool.h"
 #include "souffle/io/SerialisationStream.h"
 #include "souffle/utility/ContainerUtil.h"
@@ -24,6 +25,9 @@
 #include "souffle/utility/StringUtil.h"
 #include "souffle/utility/json11.h"
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <thread>
 #include <cctype>
 #include <cstddef>
 #include <cstdlib>
@@ -33,6 +37,7 @@
 #include <ostream>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace souffle {
@@ -46,7 +51,22 @@ protected:
 public:
     template <typename T>
     void readAll(T& relation) {
-        if (IOPool* pool = IOPool::current(); pool != nullptr && IOPool::blocksEnabled() && supportsBlocks()) {
+        IOPool* pool = IOPool::current();
+        const bool canBlocks = IOPool::blocksEnabled() && supportsBlocks();
+        const bool blocks = pool != nullptr && canBlocks;
+        if constexpr (HasBulkInsert<T>::value) {
+            if (bulkInput() && relation.empty() && typeAttributes.size() == typename T::t_tuple{}.size()) {
+                if (blocks) {
+                    readAllBlocksBulk(relation, *pool);
+                } else if (canBlocks) {
+                    readAllBlocksSerialBulk(relation);
+                } else {
+                    readAllTuplesBulk(relation, pool);
+                }
+                return;
+            }
+        }
+        if (blocks) {
             readAllBlocks(relation, *pool);
             return;
         }
@@ -73,6 +93,256 @@ protected:
      */
     virtual bool supportsBlocks() const {
         return false;
+    }
+
+    /** Relations of compiled programs that the partitioned bulk insert supports (BulkInsert.h). */
+    template <class T, class = void>
+    struct HasBulkInsert : std::false_type {};
+    template <class T>
+    struct HasBulkInsert<T, std::void_t<decltype(T::BulkIndexCount), typename T::t_tuple>> : std::true_type {};
+
+    /**
+     * Bulk input load (default on; SOUFFLE_IO_BULK=0 turns it off): an input relation that is
+     * empty when its load starts gets all its tuples in one partitioned bulk insert (sorted key
+     * ranges per index, bottom-up B-tree build of the empty master index, see BulkInsert.h)
+     * instead of tuple-by-tuple inserts on the reading thread. Parsing, symbol and record
+     * encoding and error messages are those of the normal reader. Only relations of compiled
+     * programs whose type supports the bulk insert take part. SOUFFLE_IO_BULK_THREADS sets the
+     * threads of the insert (default: the IO threads, --io-jobs; 1 without IO threads).
+     */
+    static bool bulkInput() {
+        static const bool on = []() {
+            const char* v = std::getenv("SOUFFLE_IO_BULK");
+            return v == nullptr || std::string(v) != "0";
+        }();
+        return on;
+    }
+    static std::size_t bulkInputThreads(const IOPool* pool) {
+        const char* v = std::getenv("SOUFFLE_IO_BULK_THREADS");
+        std::size_t k = v != nullptr ? static_cast<std::size_t>(std::strtoull(v, nullptr, 10)) : 0;
+        if (k == 0) {
+            k = pool != nullptr ? pool->size() : 1;
+        }
+        return std::max<std::size_t>(k, 1);
+    }
+
+    /** Tuples per thread of a bulk input insert (SOUFFLE_IO_BULK_GRAIN, default 262144). */
+    static std::size_t bulkInputGrain() {
+        static const std::size_t grain = []() {
+            const char* v = std::getenv("SOUFFLE_IO_BULK_GRAIN");
+            const std::size_t g = v != nullptr ? static_cast<std::size_t>(std::strtoull(v, nullptr, 10)) : 0;
+            return g > 0 ? g : std::size_t(1) << 18;
+        }();
+        return grain;
+    }
+
+    /**
+     * Threads of the bulk inserts of all loads together: at most bulkInputThreads(), so that
+     * concurrent loads do not each start a full team of threads.
+     */
+    static std::atomic<std::size_t>& bulkThreadsInUse() {
+        static std::atomic<std::size_t> inUse{0};
+        return inUse;
+    }
+
+    /** Insert the tuples collected in `lanes` into the empty relation (bulk input load). */
+    template <typename T, typename Tuple>
+    static void bulkInsertLanes(T& relation, bulk::Lanes<Tuple>& lanes, std::size_t budget) {
+        std::size_t n = 0;
+        for (const auto& l : lanes) {
+            n += l.v.size();
+        }
+        if (n == 0) {
+            return;
+        }
+        if (n < bulk::minParallelTuples()) {
+            auto ctx = relation.createContext();
+            for (auto& l : lanes) {
+                for (const Tuple& x : l.v) {
+                    relation.insert(x, ctx);
+                }
+                std::vector<Tuple>().swap(l.v);
+            }
+            return;
+        }
+        // take up to lanes.size() threads from the shared budget (at least one: this thread),
+        // one per bulkInputGrain() tuples. More threads start an OpenMP team on this IO thread;
+        // for small relations that team cost more than it saved: borrow (16 threads) took
+        // 15.8 s against 14.9 s with one insert thread, at 4096 tuples per thread.
+        auto& inUse = bulkThreadsInUse();
+        std::size_t want = std::min<std::size_t>(lanes.size(), std::max<std::size_t>(n / bulkInputGrain(), 1));
+        // Wait until at least half of `want` threads are free: other loads hold them for tens of
+        // ms, while one thread alone took 674 ms for a 10.5 M tuple relation with two indexes.
+        const std::size_t need = std::min(std::max<std::size_t>(1, want / 2), budget);
+        std::size_t k = 1;
+        std::size_t cur = inUse.load();
+        while (true) {
+            const std::size_t freeThreads = cur < budget ? budget - cur : 0;
+            if (freeThreads < need && cur > 0 && bulkWaitOn()) {
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+                cur = inUse.load();
+                continue;
+            }
+            k = std::max<std::size_t>(1, std::min(want, freeThreads));
+            if (inUse.compare_exchange_weak(cur, cur + k)) {
+                break;
+            }
+        }
+        if (k < lanes.size()) {
+            for (std::size_t i = k; i < lanes.size(); i++) {
+                auto& dst = lanes[i % k].v;
+                dst.insert(dst.end(), lanes[i].v.begin(), lanes[i].v.end());
+                std::vector<Tuple>().swap(lanes[i].v);
+            }
+            lanes.resize(k);
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        try {
+            bulk::detail::partitionedInsert(
+                    relation, lanes, static_cast<const std::vector<std::vector<Tuple>>*>(nullptr));
+        } catch (...) {
+            inUse -= k;
+            throw;
+        }
+        inUse -= k;
+        if (bulkStatsOn()) {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr, "io-bulk: tuples=%zu want=%zu threads=%zu insert-ms=%.1f\n", n, want, k, ms);
+        }
+    }
+
+    /** Wait for free insert threads (SOUFFLE_IO_BULK_WAIT=0: take what is free at once). */
+    static bool bulkWaitOn() {
+        static const bool on = []() {
+            const char* v = std::getenv("SOUFFLE_IO_BULK_WAIT");
+            return v == nullptr || std::string(v) != "0";
+        }();
+        return on;
+    }
+
+    /** SOUFFLE_IO_STATS >= 2: one line per bulk input insert. */
+    static bool bulkStatsOn() {
+        static const bool on = []() {
+            const char* v = std::getenv("SOUFFLE_IO_STATS");
+            return v != nullptr && std::atoi(v) >= 2;
+        }();
+        return on;
+    }
+
+    /**
+     * Bulk load without IO threads for formats with blocks: blocks are read and parsed on this
+     * thread in input order (same symbol and record ids as reading tuple by tuple; the block
+     * parser of a format may be faster than its tuple reader), then inserted in bulk.
+     */
+    template <typename T>
+    void readAllBlocksSerialBulk(T& relation) {
+        using Tuple = typename T::t_tuple;
+        const std::size_t width = typeAttributes.size();
+        const std::size_t L = bulkInputThreads(nullptr);
+        bulk::Lanes<Tuple> lanes(L);
+        std::size_t next = 0;
+        while (true) {
+            Block block;
+            if (!nextBlock(block)) {
+                break;
+            }
+            parseBlock(block);
+            auto& dst = lanes[next++ % L].v;
+            const std::size_t base = dst.size();
+            dst.resize(base + block.rows);
+            for (std::size_t i = 0; i < block.rows; ++i) {
+                const RamDomain* src = block.data.data() + i * width;
+                std::copy_n(src, dst[base + i].size(), dst[base + i].begin());
+            }
+        }
+        bulkInsertLanes(relation, lanes, L);
+    }
+
+    /**
+     * Bulk variant of the tuple-by-tuple loop (no IO threads, or a format without blocks):
+     * tuples are read on this thread into lanes of about equal size, then inserted in bulk.
+     */
+    template <typename T>
+    void readAllTuplesBulk(T& relation, const IOPool* pool) {
+        using Tuple = typename T::t_tuple;
+        const std::size_t L = bulkInputThreads(pool);
+        bulk::Lanes<Tuple> lanes(L);
+        constexpr std::size_t CHUNK = 1 << 16;
+        std::size_t lane = 0;
+        std::size_t inLane = 0;
+        while (const auto next = readNextTuple()) {
+            Tuple t;
+            std::copy_n(next.get(), t.size(), t.begin());
+            lanes[lane].v.push_back(t);
+            if (++inLane == CHUNK) {
+                inLane = 0;
+                lane = (lane + 1) % L;
+            }
+        }
+        bulkInsertLanes(relation, lanes, L);
+    }
+
+    /**
+     * Bulk variant of readAllBlocks(): blocks are parsed and converted to tuples in parallel on
+     * the IO pool, the reading thread appends them to per-thread lanes, and one partitioned bulk
+     * insert fills all indexes. Holds the whole relation in memory once more during the load.
+     */
+    template <typename T>
+    void readAllBlocksBulk(T& relation, IOPool& pool) {
+        using Tuple = typename T::t_tuple;
+        const std::size_t width = typeAttributes.size();
+        const std::size_t maxInFlight = 2 * pool.size() + 2;
+        const std::size_t L = bulkInputThreads(&pool);
+        bulk::Lanes<Tuple> lanes(L);
+        struct Conv {
+            std::vector<Tuple> rows;
+        };
+        std::deque<std::tuple<std::shared_ptr<Block>, std::shared_ptr<Conv>, IOPool::TaskPtr>> inFlight;
+        std::size_t next = 0;
+        auto appendFront = [&]() {
+            auto [block, conv, task] = std::move(inFlight.front());
+            inFlight.pop_front();
+            pool.wait(task);
+            if (task->error()) {
+                std::rethrow_exception(task->error());
+            }
+            auto& dst = lanes[next++ % L].v;
+            dst.insert(dst.end(), conv->rows.begin(), conv->rows.end());
+        };
+        try {
+            while (true) {
+                auto block = std::make_shared<Block>();
+                if (!nextBlock(*block)) {
+                    break;
+                }
+                auto conv = std::make_shared<Conv>();
+                auto task = pool.submit(
+                        [this, block, conv, width]() {
+                            parseBlock(*block);
+                            conv->rows.resize(block->rows);
+                            for (std::size_t i = 0; i < block->rows; ++i) {
+                                const RamDomain* src = block->data.data() + i * width;
+                                std::copy_n(src, conv->rows[i].size(), conv->rows[i].begin());
+                            }
+                            std::vector<RamDomain>().swap(block->data);
+                            std::string().swap(block->text);
+                        },
+                        true);
+                inFlight.emplace_back(std::move(block), std::move(conv), std::move(task));
+                while (inFlight.size() > maxInFlight) {
+                    appendFront();
+                }
+            }
+            while (!inFlight.empty()) {
+                appendFront();
+            }
+        } catch (...) {
+            for (auto& entry : inFlight) {
+                pool.wait(std::get<2>(entry));
+            }
+            throw;
+        }
+        bulkInsertLanes(relation, lanes, L);
     }
 
     /** SOUFFLE_IO_INSERT=parallel: block tasks insert their own tuples (see readAllBlocks()). */
