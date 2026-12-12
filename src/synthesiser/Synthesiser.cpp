@@ -309,6 +309,29 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             return !cfg.has("no-" + name) && !cfg.has("profile") && !cfg.has("provenance");
         }
 
+        /**
+         * The statement that turns on the probe memo of rel's context in query (souffle::enableProbeMemo),
+         * or "" if query writes rel (insert or erase) or the feature is off (on with --probe-memo).
+         */
+        std::string probeMemo(const Query& query, const ram::Relation& rel) const {
+            const auto& cfg = glb.config();
+            if (!cfg.has("probe-memo") || cfg.has("profile") || cfg.has("provenance")) {
+                return "";
+            }
+            bool written = false;
+            visit(query, [&](const Node& n) {
+                if (const auto* ins = as<Insert>(n)) {
+                    written = written || ins->getRelation() == rel.getName();
+                } else if (const auto* er = as<Erase>(n)) {
+                    written = written || er->getRelation() == rel.getName();
+                }
+            });
+            if (written) {
+                return "";
+            }
+            return "souffle::enableProbeMemo(" + synthesiser.getOpContextName(rel) + ");\n";
+        }
+
         bool bulkCapable(const ram::Relation& rel) const {
             return Relation::getSynthesiserRelation(rel, isa->getIndexSelection(rel.getName()))
                     ->supportsBulkInsert();
@@ -1086,6 +1109,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             for (const ram::Relation* rel : synthesiser.getReferencedRelations(query.getOperation())) {
                 preambleSS << "CREATE_OP_CONTEXT(" << synthesiser.getOpContextName(*rel) << ","
                            << synthesiser.getRelationName(*rel) << "->createContext());\n";
+                preambleSS << probeMemo(query, *rel);
             }
 
             out << "[&](){\n";
@@ -1550,6 +1574,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 preamble << "CREATE_OP_CONTEXT(" << synthesiser.getOpContextName(*rel);
                 preamble << "," << synthesiser.getRelationName(*rel);
                 preamble << "->createContext());\n";
+                preamble << probeMemo(query, *rel);
             }
 
             // discharge conditions that require a context
@@ -1988,6 +2013,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 preamble << "CREATE_OP_CONTEXT(" << synthesiser.getOpContextName(*rel);
                 preamble << "," << synthesiser.getRelationName(*rel);
                 preamble << "->createContext());\n";
+                preamble << probeMemo(query, *rel);
             }
             const std::string contexts = preamble.str();
 
@@ -4570,6 +4596,8 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
     // ---------------------------------------------------------------
     const Program& prog = translationUnit.getProgram();
     auto& idxAnalysis = translationUnit.getAnalysis<IndexAnalysis>();
+    Relation::probeMemoCode() = glb.config().has("probe-memo") && !glb.config().has("profile") &&
+                                !glb.config().has("provenance");
     // ---------------------------------------------------------------
     //                      Code Generation
     // ---------------------------------------------------------------

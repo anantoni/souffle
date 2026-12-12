@@ -321,6 +321,11 @@ public:
         const auto t0 = Clock::now();
         pool->wait(task);
         addTime(loadWait, t0);
+        if (statsLevel >= 3) {
+            // each wait of the evaluation for a load (SOUFFLE_IO_STATS=3)
+            std::fprintf(stderr, "io-wait: %s at=%.3f waited=%.3f\n", relName.c_str(), seconds(startTime) - seconds(t0),
+                    seconds(t0));
+        }
         if (auto err = task->error()) {
             try {
                 std::rethrow_exception(err);
@@ -726,6 +731,9 @@ private:
             loadTimes.emplace_back(took, relName);
         }
         const double at = std::chrono::duration<double>(now - startTime).count();
+        if (statsLevel >= 3 && !relName.empty()) {
+            std::fprintf(stderr, "io-load: %s start=%.3f end=%.3f\n", relName.c_str(), at - took, at);
+        }
         if (at > loadsDoneAt) {
             loadsDoneAt = at;
         }

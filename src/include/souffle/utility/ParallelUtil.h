@@ -158,6 +158,34 @@ constexpr std::size_t hardware_destructive_interference_size = 2 * sizeof(max_al
 #define SOUFFLE_PAR_MIN_TUPLES_DEFAULT 1
 #endif
 namespace souffle {
+
+/** Relation contexts with a probe memo (generated B-tree relations): a member memoOn. */
+template <class C, class = void>
+struct HasProbeMemo : std::false_type {};
+template <class C>
+struct HasProbeMemo<C, std::void_t<decltype(std::declval<C&>().memoOn)>> : std::true_type {};
+
+/** Probe memo switch (env SOUFFLE_PROBE_MEMO=0: off). */
+inline bool probeMemoOn() {
+    static const bool v = [] {
+        const char* e = std::getenv("SOUFFLE_PROBE_MEMO");
+        return e == nullptr || !(e[0] == '0' && e[1] == '\0');
+    }();
+    return v;
+}
+
+/**
+ * Turn on the probe memo of a relation context: a range lookup with the same bounds as the
+ * previous lookup of the context returns the previous range without searching the index. The
+ * synthesiser calls this only for relations that the query does not write, so the index does not
+ * change while the context lives.
+ */
+template <class C>
+inline void enableProbeMemo(C& c) {
+    if constexpr (HasProbeMemo<C>::value) {
+        c.memoOn = probeMemoOn();
+    }
+}
 /** Minimum number of partition chunks for a parallel loop to fork threads (env SOUFFLE_PAR_MIN_CHUNKS, default 0). */
 inline std::size_t parallelMinChunks() {
     static const std::size_t v = [] {

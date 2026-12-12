@@ -17,7 +17,7 @@
  * The synthesiser routes such checks here (--no-head-check turns that off).
  *
  *   SOUFFLE_HCK=M        0 = R.contains(t) at the push (the original code);
- *                        1 = finger search at the push (default): the search starts at the B-tree
+ *                        1 = finger search at the push: the search starts at the B-tree
  *                            node of the thread's previous head check of R and climbs only as far
  *                            as needed instead of starting at the root;
  *                        2 = deferred, sorted: each thread collects its candidates; every
@@ -27,17 +27,27 @@
  *                        3 = adaptive per site: finger search at the push while the site finds
  *                            duplicates; a site whose candidates are almost never in R defers them
  *                            to the flush, where each thread checks its queue sorted (see SiteLane).
- *   SOUFFLE_HCK_RF=0|1   mode 1 (default 1): look the candidate up in the thread's recent-push
+ *                        4 = measured cost per insert buffer and round (default; see
+ *                            InsertBuffer::closeRound): every rule of the buffer checks at the push
+ *                            (as 1) or defers in sorted blocks (as 2) in a round, whichever way
+ *                            measured cheaper in whole-round wall time per candidate.
+ *   SOUFFLE_HCK_RF=0|1   modes 1 and 4 (default 1): look the candidate up in the thread's recent-push
  *                        filter (SOUFFLE_DUP_RECENT) before the head check; a hit is dropped without
  *                        a B-tree search. The filter then also remembers candidates found in R.
  *   SOUFFLE_HCK_BLOCK=N  block size of mode 2 (default 4096).
  *   SOUFFLE_HCK_DEFER_CAP=N  mode 3 queue size per thread before an early check (default 2^20).
+ *   SOUFFLE_HCK_COST_BLOCK=N mode 4 block size (default 65536); rounds under four blocks of candidates
+ *                        are not measured.
+ *   SOUFFLE_HCK_COST_MARGIN=P mode 4 defers only if deferring is at least P% cheaper (default 20).
  *   SOUFFLE_HCK_STATS=1  print counters to stderr at exit (finger-search steps, deferred checks).
  *
  * Measured on Doop points-to programs (16 threads): mode 1 with RF cuts user CPU by 3-6%; modes
- * 2 and 3 are slower than mode 0. Deferred checks lose the cache locality of the immediate check
- * (a rule usually probes R near the head tuple just before the check), and per-thread blocks are
- * too sparse in R for sorting to make neighbouring candidates share B-tree nodes.
+ * 2 and 3 are slower than mode 0. Mode 4 (12 Dec 2026; deferred blocks radix sorted, flush-time
+ * drains split over all threads), vs mode 1, 16 threads, 3 reps: sg G10K 42.0 -> 19.5 s, tc G10K
+ * 5.2 -> 3.1 s, reach orkut -15%; cvc5 +2.4% (one losing trial round), the other suite cases
+ * within 2%. Per-candidate timing (rdtsc around single checks) was tried first and misjudged:
+ * single checks look several times dearer than they are in the instruction stream, so cvc5
+ * deferred and lost 10-14%.
  *
  * None of the modes changes the result.
  *
@@ -51,6 +61,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+
+#if defined(__x86_64__) || defined(__i386__)
+#include <x86intrin.h>
+#else
+#include <chrono>
+#endif
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -69,9 +85,10 @@ inline long envLong(const char* name, long dflt) {
 }
 }  // namespace detail
 
-/** SOUFFLE_HCK: 0 = plain contains, 1 = finger search (default), 2 = deferred sorted blocks, 3 = adaptive. */
+/** SOUFFLE_HCK: 0 = plain contains, 1 = finger search, 2 = deferred sorted blocks, 3 = adaptive,
+ * 4 = measured cost (default). */
 inline int mode() {
-    static const int v = static_cast<int>(detail::envLong("SOUFFLE_HCK", 1));
+    static const int v = static_cast<int>(detail::envLong("SOUFFLE_HCK", 4));
     return v;
 }
 
@@ -97,6 +114,31 @@ inline std::size_t deferCap() {
     static const std::size_t v =
             static_cast<std::size_t>(std::max(1024L, detail::envLong("SOUFFLE_HCK_DEFER_CAP", 1L << 20)));
     return v;
+}
+
+/** SOUFFLE_HCK_COST_BLOCK: mode 4 block size (default 65536). */
+inline std::size_t costBlock() {
+    static const std::size_t v =
+            static_cast<std::size_t>(std::max(256L, detail::envLong("SOUFFLE_HCK_COST_BLOCK", 65536)));
+    return v;
+}
+
+/** SOUFFLE_HCK_COST_MARGIN: mode 4 defers if deferred cost < (100 - P)% of the immediate cost. */
+inline double costMargin() {
+    static const double v =
+            1.0 - static_cast<double>(std::min(90L, std::max(0L, detail::envLong("SOUFFLE_HCK_COST_MARGIN", 20)))) / 100.0;
+    return v;
+}
+
+/** A cheap clock for mode 4: TSC ticks where available, else nanoseconds. Only ratios are used. */
+inline std::uint64_t ticks() {
+#if defined(__x86_64__) || defined(__i386__)
+    return __rdtsc();
+#else
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+                                              .count());
+#endif
 }
 
 /**
@@ -128,6 +170,11 @@ struct alignas(64) SiteLane {
         }
     }
 };
+
+inline std::atomic<std::uint64_t>& trialCount() {
+    static std::atomic<std::uint64_t> n{0};
+    return n;
+}
 
 /** Per-thread SiteLane of one head-check site. */
 class Site {
@@ -165,11 +212,15 @@ struct LaneStats {
     std::uint64_t sortNs = 0;
     std::uint64_t checkNs = 0;
     std::uint64_t steps[4] = {0, 0, 0, 0};  // finger searches: lookups, climbed, nodes, from root
+    std::uint64_t costRounds[2] = {0, 0};    // mode 4: site rounds decided immediate / deferred
+    std::uint64_t trials = 0;
 };
 
 struct Totals {
     std::atomic<std::uint64_t> drains{0}, in{0}, uniq{0}, out{0}, sortNs{0}, checkNs{0};
     std::atomic<std::uint64_t> steps[4] = {{0}, {0}, {0}, {0}};
+    std::atomic<std::uint64_t> costRounds[2] = {{0}, {0}};
+    std::atomic<std::uint64_t> trials{0};
 };
 
 inline void printTotals();
@@ -187,15 +238,18 @@ inline void printTotals() {
     auto& t = totals();
     std::fprintf(stderr,
             "hck-stats: mode=%d block=%zu drains=%llu candidates=%llu unique=%llu survivors=%llu "
-            "sort-s=%.3f check-s=%.3f finger-lookups=%llu climbed=%llu nodes=%llu from-root=%llu\n",
+            "sort-s=%.3f check-s=%.3f finger-lookups=%llu climbed=%llu nodes=%llu from-root=%llu "
+            "cost-rounds-imm=%llu cost-rounds-def=%llu trials=%llu\n",
             mode(), block(), (unsigned long long)t.drains.load(), (unsigned long long)t.in.load(),
             (unsigned long long)t.uniq.load(), (unsigned long long)t.out.load(), t.sortNs.load() * 1e-9,
             t.checkNs.load() * 1e-9, (unsigned long long)t.steps[0].load(), (unsigned long long)t.steps[1].load(),
-            (unsigned long long)t.steps[2].load(), (unsigned long long)t.steps[3].load());
+            (unsigned long long)t.steps[2].load(), (unsigned long long)t.steps[3].load(),
+            (unsigned long long)t.costRounds[0].load(), (unsigned long long)t.costRounds[1].load(),
+            (unsigned long long)(t.trials.load() + trialCount().load()));
 }
 
 inline void addStats(const LaneStats& s) {
-    if (s.drains == 0 && s.steps[0] == 0) {
+    if (s.drains == 0 && s.steps[0] == 0 && s.costRounds[0] == 0 && s.costRounds[1] == 0) {
         return;
     }
     auto& t = totals();
@@ -208,6 +262,9 @@ inline void addStats(const LaneStats& s) {
     for (int i = 0; i < 4; i++) {
         t.steps[i] += s.steps[i];
     }
+    t.costRounds[0] += s.costRounds[0];
+    t.costRounds[1] += s.costRounds[1];
+    t.trials += s.trials;
 }
 
 }  // namespace hck

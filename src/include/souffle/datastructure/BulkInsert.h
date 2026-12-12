@@ -186,6 +186,11 @@ private:
     std::uint64_t calls[3] = {0, 0, 0};
 };
 
+namespace detail {
+template <class Tuple, class Cmp>
+void sortRunTmp(std::vector<Tuple>& run, const Cmp& cmp, std::vector<Tuple>& tmp);
+}  // namespace detail
+
 /** One thread's tuples, on its own cache lines. */
 template <class Tuple>
 struct alignas(64) Lane {
@@ -195,6 +200,13 @@ struct alignas(64) Lane {
     std::vector<Tuple> pend;
     const void* pendRel = nullptr;
     void (*pendDrain)(Lane&) = nullptr;
+    void (*pendSort)(Lane&) = nullptr;                                    // split drain, step 1
+    void (*pendCheck)(Lane&, std::size_t, std::size_t, std::vector<Tuple>&) = nullptr;  // step 2
+    std::size_t pendIn = 0;          // candidates before the sort of the drain in progress
+    std::vector<Tuple> pendTmp;  // radix sort scratch of the deferred blocks
+    // SOUFFLE_HCK=4: measured deferred cost of this thread's queue
+    std::uint64_t cands = 0;      // SOUFFLE_HCK=4: head-check candidates of this round
+    std::uint64_t repeats = 0;    // SOUFFLE_HCK=4: of them, dropped as recent repeats at the push
     hck::LaneStats st;
 };
 
@@ -238,31 +250,23 @@ public:
                     push(t);
                 }
                 return;
-            case 1:
-                if (hck::recentFirst() && recentBits != 0) {
-                    // the recent table holds only tuples that are in rel or already buffered
-                    if (lane.recent.has(t)) {
-                        return;
-                    }
-                    if (rel.containsFinger(t, ctx, steps)) {
-                        lane.recent.put(t, recentBits);
-                        return;
-                    }
-                    if (post()) {
-                        lane.recent.put(t, recentBits);
-                        lane.v.push_back(t);
-                    }
-                    return;
-                }
-                if (!rel.containsFinger(t, ctx, steps) && post()) {
-                    push(t);
-                }
-                return;
+            case 1: checkNow(lane, t, rel, ctx, post, steps); return;
             case 2:
                 if (!post() || (recentBits != 0 && lane.recent.seen(t, recentBits))) {
                     return;
                 }
                 deferTo(lane, t, rel, hck::block());
+                return;
+            case 4:
+                // the buffer's way for this round (closeRound), the same for every rule and thread
+                lane.cands++;
+                if (deferRound) {
+                    if (post() && !(recentBits != 0 && lane.recent.seen(t, recentBits))) {
+                        deferTo(lane, t, rel, hck::costBlock());
+                    }
+                } else {
+                    checkNow(lane, t, rel, ctx, post, steps);
+                }
                 return;
             default: break;
         }
@@ -285,6 +289,31 @@ public:
         deferTo(lane, t, rel, hck::deferCap());
     }
 
+    /** The head check at the push (mode 1). */
+    template <class Rel, class Ctx, class Post>
+    void checkNow(Lane<Tuple>& lane, const Tuple& t, const Rel& rel, Ctx& ctx, Post& post, std::uint64_t* steps) {
+        if (hck::recentFirst() && recentBits != 0) {
+            // the recent table holds only tuples that are in rel or already buffered
+            if (lane.recent.has(t)) {
+                lane.repeats++;
+                return;
+            }
+            if (rel.containsFinger(t, ctx, steps)) {
+                lane.recent.put(t, recentBits);
+                return;
+            }
+            if (post()) {
+                lane.recent.put(t, recentBits);
+                lane.v.push_back(t);
+            }
+            return;
+        }
+        if (!rel.containsFinger(t, ctx, steps) && post()) {
+            push(t);
+        }
+    }
+
+
     /** Queue t for a deferred check against rel; check the queue once it holds cap candidates. */
     template <class Rel>
     static void deferTo(Lane<Tuple>& lane, const Tuple& t, const Rel& rel, std::size_t cap) {
@@ -294,6 +323,8 @@ public:
             }
             lane.pendRel = &rel;
             lane.pendDrain = &drainPending<Rel>;
+            lane.pendSort = &sortPending<Rel>;
+            lane.pendCheck = &checkPending<Rel>;
         }
         lane.pend.push_back(t);
         if (lane.pend.size() >= cap) {
@@ -323,19 +354,60 @@ public:
             return;
         }
 #ifdef _OPENMP
+        // split drain: the lanes sort their queues in parallel, then the checks are spread over all
+        // threads in chunks (one lane may hold most of the candidates: a thread that deferred while
+        // the others checked at the push)
+        auto sortLane = [&](std::size_t l) {
+            if (!lanes[l].pend.empty()) {
+                lanes[l].pendSort(lanes[l]);
+            }
+        };
         if (tasked) {
 #pragma omp taskloop default(shared) grainsize(1)
             for (std::size_t l = 0; l < L; l++) {
-                if (!lanes[l].pend.empty()) {
-                    lanes[l].pendDrain(lanes[l]);
-                }
+                sortLane(l);
             }
         } else {
 #pragma omp parallel for schedule(dynamic, 1) num_threads(static_cast<int>(L))
             for (std::size_t l = 0; l < L; l++) {
-                if (!lanes[l].pend.empty()) {
-                    lanes[l].pendDrain(lanes[l]);
-                }
+                sortLane(l);
+            }
+        }
+        constexpr std::size_t C = 4096;
+        struct Chunk {
+            std::size_t lane, b, e;
+            std::vector<Tuple> out;
+        };
+        std::vector<Chunk> chunks;
+        for (std::size_t l = 0; l < L; l++) {
+            const std::size_t m = lanes[l].pend.size();
+            for (std::size_t b = 0; b < m; b += C) {
+                chunks.push_back(Chunk{l, b, std::min(m, b + C), {}});
+            }
+        }
+        const std::size_t K = chunks.size();
+        auto checkChunk = [&](std::size_t c) {
+            Chunk& ch = chunks[c];
+            lanes[ch.lane].pendCheck(lanes[ch.lane], ch.b, ch.e, ch.out);
+        };
+        if (tasked) {
+#pragma omp taskloop default(shared) grainsize(1)
+            for (std::size_t c = 0; c < K; c++) {
+                checkChunk(c);
+            }
+        } else {
+#pragma omp parallel for schedule(dynamic, 1) num_threads(static_cast<int>(L))
+            for (std::size_t c = 0; c < K; c++) {
+                checkChunk(c);
+            }
+        }
+        for (auto& ch : chunks) {
+            auto& lane = lanes[ch.lane];
+            lane.v.insert(lane.v.end(), ch.out.begin(), ch.out.end());
+        }
+        for (auto& l : lanes) {
+            if (l.pendIn != 0) {
+                finishDrain(l);
             }
         }
 #else
@@ -358,6 +430,10 @@ public:
 
     /** The lanes, for a flush: the recent-push tables forget their tuples. */
     Lanes<Tuple>& getLanes() {
+        if (hck::mode() == 4) {
+            closeRound();
+        }
+        gen++;
         if (recentBits != 0) {
             for (auto& l : lanes) {
                 l.recent.reset();
@@ -370,46 +446,116 @@ private:
     /** Sort the lane's candidates in rel's master order, drop repeats, keep those not in rel. */
     template <class Rel>
     static void drainPending(Lane<Tuple>& lane) {
+        sortPending<Rel>(lane);
+        checkPending<Rel>(lane, 0, lane.pend.size(), lane.v);
+        finishDrain(lane);
+    }
+
+    /** Drain step 1: sort the lane's candidates in rel's master order and drop repeats. */
+    template <class Rel>
+    static void sortPending(Lane<Tuple>& lane) {
         auto& p = lane.pend;
         auto& rel = const_cast<Rel&>(*static_cast<const Rel*>(lane.pendRel));
-        const bool st = hck::statsOn();
-        const std::uint64_t t0 = st ? dup::detail::nowNs() : 0;
-        std::uint64_t t1 = 0;
-        const std::size_t in = p.size();
-        std::size_t uniq = 0;
-        std::size_t out = 0;
-        rel.bulkWithIndex(Rel::BulkMasterIndex, [&](auto& ind, const auto& cmp) {
-            using Ind = std::remove_reference_t<decltype(ind)>;
-            std::sort(p.begin(), p.end(), [&](const Tuple& a, const Tuple& b) { return cmp.less(a, b); });
+        lane.pendIn = p.size();
+        rel.bulkWithIndex(Rel::BulkMasterIndex, [&](auto& /* ind */, const auto& cmp) {
+            detail::sortRunTmp(p, cmp, lane.pendTmp);
             p.erase(std::unique(p.begin(), p.end(), [&](const Tuple& a, const Tuple& b) { return cmp.equal(a, b); }),
                     p.end());
-            uniq = p.size();
-            if (st) {
-                t1 = dup::detail::nowNs();
-            }
+        });
+    }
+
+    /** Drain step 2: append the sorted candidates p[b, e) that rel does not hold to out. */
+    template <class Rel>
+    static void checkPending(Lane<Tuple>& lane, std::size_t b, std::size_t e, std::vector<Tuple>& out) {
+        const auto& p = lane.pend;
+        auto& rel = const_cast<Rel&>(*static_cast<const Rel*>(lane.pendRel));
+        rel.bulkWithIndex(Rel::BulkMasterIndex, [&](auto& ind, const auto& /* cmp */) {
+            using Ind = std::remove_reference_t<decltype(ind)>;
             typename Ind::operation_hints hints;
-            const std::size_t before = lane.v.size();
-            for (const Tuple& x : p) {
-                if (!ind.containsFinger(x, hints, st ? lane.st.steps : nullptr)) {
-                    lane.v.push_back(x);
+            for (std::size_t i = b; i < e; i++) {
+                if (!ind.containsFinger(p[i], hints, nullptr)) {
+                    out.push_back(p[i]);
                 }
             }
-            out = lane.v.size() - before;
         });
-        p.clear();
-        if (st) {
-            const std::uint64_t t2 = dup::detail::nowNs();
+    }
+
+    /** Drain step 3: clear the queue and count the drain. */
+    static void finishDrain(Lane<Tuple>& lane) {
+        if (hck::statsOn()) {
             lane.st.drains++;
-            lane.st.in += in;
-            lane.st.uniq += uniq;
-            lane.st.out += out;
-            lane.st.sortNs += t1 - t0;
-            lane.st.checkNs += t2 - t1;
+            lane.st.in += lane.pendIn;
+            lane.st.uniq += lane.pend.size();
+        }
+        lane.pend.clear();
+        lane.pendIn = 0;
+    }
+
+    /**
+     * Mode 4: end of a round (at the flush). The cost of a round is its wall time from the previous
+     * flush to this one (rules, head checks, deferred drains, flush) per head-check candidate; it
+     * includes every cost of a way, so neither way is favoured by how it is timed. A round of at
+     * least four blocks of candidates counts. The buffer checks at the push until it has the cost
+     * of such a round in which candidates repeat (2% or more); then it defers one round on trial and keeps deferring while that measures
+     * cheaper by the margin (SOUFFLE_HCK_COST_MARGIN). A losing trial is retried after 2, 4 .. 256
+     * rounds; while deferring, a round checked at the push refreshes the other cost as often.
+     */
+    void closeRound() {
+        const std::uint64_t now = hck::ticks();
+        const std::uint64_t dt = now - lastTick;
+        lastTick = now;
+        std::uint64_t n = 0;
+        std::uint64_t r = 0;
+        for (auto& l : lanes) {
+            n += l.cands;
+            r += l.repeats;
+            l.cands = l.repeats = 0;
+        }
+        if (n < 4 * hck::costBlock()) {
+            return;
+        }
+        const double c = static_cast<double>(dt) / static_cast<double>(n);
+        double& est = deferRound ? defCost : immCost;
+        est = (est < 0 || trial || probe) ? c : 0.5 * (est + c);
+        const double m = hck::costMargin();
+        if (trial || probe) {
+            trial = probe = false;
+            const bool d = defCost < m * immCost;
+            backoff = d ? 2 : std::min<std::uint32_t>(256, backoff * 2);
+            deferRound = d;
+            lastTry = gen;
+        } else if (deferRound) {
+            if (gen - lastTry > backoff) {
+                probe = true;
+                deferRound = false;
+                hck::trialCount().fetch_add(1, std::memory_order_relaxed);
+            }
+        } else if ((defCost < 0 || gen - lastTry > backoff) && r * 50 >= n) {
+            // a trial only where candidates repeat within the round (2% or more dropped as recent
+            // repeats at the push): deferred blocks win by checking a repeated candidate once, and a
+            // losing trial round costs up to twice a normal one
+            trial = true;
+            deferRound = true;
+            hck::trialCount().fetch_add(1, std::memory_order_relaxed);
+        }
+        if (hck::statsOn()) {
+            lanes[0].st.costRounds[deferRound ? 1 : 0]++;
         }
     }
 
+
     Lanes<Tuple> lanes;
     const unsigned recentBits;
+    std::uint32_t gen = 1;  // flushes so far + 1: the round of mode 4 head checks
+    // mode 4 (closeRound): this round's way and the measured costs of both ways (ticks per candidate)
+    bool deferRound = false;
+    bool trial = false;
+    bool probe = false;
+    double immCost = -1;
+    double defCost = -1;
+    std::uint32_t backoff = 2;
+    std::uint32_t lastTry = 0;
+    std::uint64_t lastTick = hck::ticks();
 };
 
 namespace detail {
@@ -538,6 +684,17 @@ inline bool radixOn() {
         return e == nullptr || std::string(e) != "0";
     }();
     return v;
+}
+
+template <class Tuple, class Cmp>
+void sortRunTmp(std::vector<Tuple>& run, const Cmp& cmp, std::vector<Tuple>& tmp) {
+    if constexpr (HasSortKey<Cmp>::value) {
+        if (run.size() >= 256 && run.size() < (std::size_t(1) << 32) && radixOn()) {
+            radixSort<Tuple, Cmp>(run, tmp);
+            return;
+        }
+    }
+    std::sort(run.begin(), run.end(), [&](const Tuple& a, const Tuple& b) { return cmp.less(a, b); });
 }
 
 template <class Tuple, class Cmp>
