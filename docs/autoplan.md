@@ -121,10 +121,13 @@ F has no data runs F once, in a round where
 
 - S has at least one measured round and is predicted to cost at least 1 ms x team size, and
 - |D| <= |outer relation of S| / 8, so F starts from at most 1/8 as many tuples as S, and
-- |D| <= 1/4 of the largest delta S was measured at (the delta is past its peak).
+- |D| <= 1/4 of the largest delta S was measured at (the delta is past its peak), or
+  |D| <= |outer relation of S| / 64.
 
 The last condition bounds what a bad trial costs: F's cost follows its delta, so a trial on a
-small delta is cheap even when F is the worse plan. Without it, FlowLog cvc5 tried F at 423k
+small delta, or on one 64x smaller than what S scans, is cheap even when F is the worse plan.
+(FlowLog netflix needs the second form: 16k delta tuples against a 100M-tuple outer relation
+while the deltas still grow; F then costs nothing and S 1.3 s thread time per round.) Without it, FlowLog cvc5 tried F at 423k
 tuples (round 3, deltas 688k, 721k, 423k, 231k, 303, ...), where F costs 2x S per round; and as
 S's two earlier rounds had the same d, S was modelled as constant (15.4 s thread time) while it
 really cost 6.5 s at 423k, so the trial looked good and F also ran round 4: cvc5 3.3 s -> 4.3 s.

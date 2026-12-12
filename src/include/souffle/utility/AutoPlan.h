@@ -188,14 +188,17 @@ public:
             // F was never measured (every delta was above the limit). Try it once, in a round
             // where it probes at most 1/8 as many outer tuples as S and S costs enough to matter;
             // from then on the measured costs decide (a failed trial backs off like any override).
-            // The trial also waits until the delta has fallen to 1/trialShrink of the largest delta
-            // S was measured at. F's cost follows its delta, so a trial on a delta past its peak is
-            // cheap when F is bad (FlowLog cvc5: F costs 2x S per round at 423k tuples; the trial
-            // now runs, if at all, at a few hundred), while a site whose deltas fall fast still
-            // gets its trial early (andersen: 4M -> 819k in round 2).
+            // The trial also needs one of two stronger signs that it is cheap if F is bad:
+            // - the delta has fallen to 1/trialShrink of the largest delta S was measured at (F's
+            //   cost follows its delta; andersen: 4M -> 819k in round 2), or
+            // - |D| <= |outer| / sureRatio: F starts from 64x fewer tuples than S scans (netflix:
+            //   16k delta tuples vs a 100M-tuple outer relation, deltas still growing).
+            // FlowLog cvc5 has neither at 423k tuples (outer 4.3M, deltas 688k, 721k, 423k), where
+            // F costs 2x S per round; its trial now waits for a delta of a few hundred.
             const double pS = model[0].predict(lastD, true);
             const double dd = static_cast<double>(d);
-            if (dd * exploreRatio <= static_cast<double>(outer) && dd * trialShrink <= model[0].maxD() &&
+            const double od = static_cast<double>(outer);
+            if (dd * exploreRatio <= od && (dd * trialShrink <= model[0].maxD() || dd * sureRatio <= od) &&
                     pS >= minStakesNs * team()) {
                 f = true;
                 override = true;
@@ -244,6 +247,7 @@ private:
     static constexpr int maxBackoffLog = 10;   // failed override: default for up to 1024 rounds
     static constexpr double exploreRatio = 8;  // one trial of a never-measured F (after one S round): |D| <= |outer of S| / 8
     static constexpr double trialShrink = 4;   // ... and |D| <= 1/4 of the largest delta S was measured at
+    static constexpr double sureRatio = 64;    // ... or |D| <= |outer of S| / 64
 
     static double team() {
 #ifdef _OPENMP
