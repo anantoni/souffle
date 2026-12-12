@@ -77,6 +77,12 @@ public:
     }
 
     /** Factory method to generate a SynthesiserRelation */
+    /** Generate the probe memo in B-tree relation contexts (--probe-memo; souffle::enableProbeMemo). */
+    static bool& probeMemoCode() {
+        static bool on = false;
+        return on;
+    }
+
     static Own<Relation> getSynthesiserRelation(
             const ram::Relation& ramRel, const ram::analysis::IndexCluster& indexSelection);
 

@@ -311,10 +311,11 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
 
         /**
          * The statement that turns on the probe memo of rel's context in query (souffle::enableProbeMemo),
-         * or "" if query writes rel (insert or erase) or the feature is off (--no-probe-memo).
+         * or "" if query writes rel (insert or erase) or the feature is off (on with --probe-memo).
          */
         std::string probeMemo(const Query& query, const ram::Relation& rel) const {
-            if (!bulkFeatureOn("probe-memo")) {
+            const auto& cfg = glb.config();
+            if (!cfg.has("probe-memo") || cfg.has("profile") || cfg.has("provenance")) {
                 return "";
             }
             bool written = false;
@@ -4371,6 +4372,8 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
     // ---------------------------------------------------------------
     const Program& prog = translationUnit.getProgram();
     auto& idxAnalysis = translationUnit.getAnalysis<IndexAnalysis>();
+    Relation::probeMemoCode() = glb.config().has("probe-memo") && !glb.config().has("profile") &&
+                                !glb.config().has("provenance");
     // ---------------------------------------------------------------
     //                      Code Generation
     // ---------------------------------------------------------------

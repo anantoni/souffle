@@ -203,11 +203,10 @@ struct alignas(64) Lane {
     void (*pendSort)(Lane&) = nullptr;                                    // split drain, step 1
     void (*pendCheck)(Lane&, std::size_t, std::size_t, std::vector<Tuple>&) = nullptr;  // step 2
     std::size_t pendIn = 0;          // candidates before the sort of the drain in progress
-    std::uint64_t drainTicks = 0;    // ticks of the drain in progress (mode 4 cost)
     std::vector<Tuple> pendTmp;  // radix sort scratch of the deferred blocks
     // SOUFFLE_HCK=4: measured deferred cost of this thread's queue
-    std::uint64_t roundTicks = 0; // ticks of this round's drains (sort + check)
-    std::uint64_t roundIn = 0;    // candidates of this round's drains
+    std::uint64_t cands = 0;      // SOUFFLE_HCK=4: head-check candidates of this round
+    std::uint64_t repeats = 0;    // SOUFFLE_HCK=4: of them, dropped as recent repeats at the push
     hck::LaneStats st;
 };
 
@@ -258,27 +257,17 @@ public:
                 }
                 deferTo(lane, t, rel, hck::block());
                 return;
-            case 4: {
-                // fast paths of mode 4 (the site's way for this round is chosen, no sample due)
-                hck::SiteLane* sl = site.lane(i);
-                if (sl != nullptr && sl->gen == gen) {
-                    if (sl->defer) {
-                        if (((sl->tick + 1) & 65535) >= 32) {
-                            sl->tick++;
-                            if (post() && !(recentBits != 0 && lane.recent.seen(t, recentBits))) {
-                                deferTo(lane, t, rel, hck::costBlock());
-                            }
-                            return;
-                        }
-                    } else if (((sl->tick + 1) & 63) != 0) {
-                        sl->tick++;
-                        checkNow(lane, t, rel, ctx, post, steps);
-                        return;
+            case 4:
+                // the buffer's way for this round (closeRound), the same for every rule and thread
+                lane.cands++;
+                if (deferRound) {
+                    if (post() && !(recentBits != 0 && lane.recent.seen(t, recentBits))) {
+                        deferTo(lane, t, rel, hck::costBlock());
                     }
+                } else {
+                    checkNow(lane, t, rel, ctx, post, steps);
                 }
-                pushCost(lane, i, t, rel, ctx, site, post, steps);
                 return;
-            }
             default: break;
         }
         // mode 3 (adaptive, see hck::SiteLane)
@@ -306,6 +295,7 @@ public:
         if (hck::recentFirst() && recentBits != 0) {
             // the recent table holds only tuples that are in rel or already buffered
             if (lane.recent.has(t)) {
+                lane.repeats++;
                 return;
             }
             if (rel.containsFinger(t, ctx, steps)) {
@@ -323,85 +313,6 @@ public:
         }
     }
 
-    /**
-     * Mode 4 (measured cost), slow path: the first push of a site's thread in a round (the site's
-     * way for the round is chosen once for all threads, see hck::Site::decide), and the timed
-     * samples. Checks at the push as mode 1 or defers in sorted blocks as mode 2.
-     */
-    template <class Rel, class Ctx, class Post>
-    __attribute__((noinline)) void pushCost(Lane<Tuple>& lane, std::size_t i, const Tuple& t, const Rel& rel,
-            Ctx& ctx, hck::Site& site, Post& post, std::uint64_t* steps) {
-        hck::SiteLane* sl = site.lane(i);
-        if (sl == nullptr) {
-            if (!rel.containsFinger(t, ctx, steps) && post()) {
-                push(t);
-            }
-            return;
-        }
-        if (sl->gen != gen) {
-            // hand this thread's samples of its last round to the site, then take the round's way
-            site.fold(sl->immTicks, sl->immCnt, sl->tick - sl->tick0);
-            sl->immTicks = sl->immCnt = 0;
-            sl->tick0 = sl->tick;
-            sl->gen = gen;
-            sl->defer = site.decide(gen, defEst, defGen, threads());
-            lane.st.costRounds[sl->defer ? 1 : 0]++;
-        }
-        if (!sl->defer) {
-            // as mode 1; every 64th check is timed
-            sl->tick++;
-            const std::uint64_t t0 = hck::ticks();
-            const bool rf = hck::recentFirst() && recentBits != 0;
-            if (rf && lane.recent.has(t)) {
-                return;
-            }
-            const bool in = rel.containsFinger(t, ctx, steps);
-            sl->immTicks += hck::ticks() - t0;
-            sl->immCnt++;
-            if (in) {
-                if (rf) {
-                    lane.recent.put(t, recentBits);
-                }
-                return;
-            }
-            if (post()) {
-                if (rf) {
-                    lane.recent.put(t, recentBits);
-                    lane.v.push_back(t);
-                } else {
-                    push(t);
-                }
-            }
-            return;
-        }
-        // deferring (as mode 2); a burst of 32 checks at the push every 65536 candidates keeps the
-        // immediate cost measured (consecutive, so the finger search keeps its locality; the
-        // first check of a burst only warms the finger and is not timed)
-        const std::uint32_t k = ++sl->tick & 65535;
-        if (k < 32) {
-            bool in;
-            if (k == 0) {
-                in = rel.containsFinger(t, ctx, steps);
-            } else {
-                const std::uint64_t t0 = hck::ticks();
-                in = rel.containsFinger(t, ctx, steps);
-                sl->immTicks += hck::ticks() - t0;
-                sl->immCnt++;
-            }
-            if (!in && post()) {
-                push(t);
-            }
-            return;
-        }
-        if (!post() || (recentBits != 0 && lane.recent.seen(t, recentBits))) {
-            return;
-        }
-        deferTo(lane, t, rel, hck::costBlock());
-    }
-
-    std::size_t threads() const {
-        return lanes.size();
-    }
 
     /** Queue t for a deferred check against rel; check the queue once it holds cap candidates. */
     template <class Rel>
@@ -466,24 +377,18 @@ public:
         struct Chunk {
             std::size_t lane, b, e;
             std::vector<Tuple> out;
-            std::uint64_t ticks = 0;
         };
         std::vector<Chunk> chunks;
         for (std::size_t l = 0; l < L; l++) {
             const std::size_t m = lanes[l].pend.size();
             for (std::size_t b = 0; b < m; b += C) {
-                chunks.push_back(Chunk{l, b, std::min(m, b + C), {}, 0});
+                chunks.push_back(Chunk{l, b, std::min(m, b + C), {}});
             }
         }
         const std::size_t K = chunks.size();
-        const bool cost = hck::mode() == 4;
         auto checkChunk = [&](std::size_t c) {
             Chunk& ch = chunks[c];
-            const std::uint64_t t0 = cost ? hck::ticks() : 0;
             lanes[ch.lane].pendCheck(lanes[ch.lane], ch.b, ch.e, ch.out);
-            if (cost) {
-                ch.ticks = hck::ticks() - t0;
-            }
         };
         if (tasked) {
 #pragma omp taskloop default(shared) grainsize(1)
@@ -499,7 +404,6 @@ public:
         for (auto& ch : chunks) {
             auto& lane = lanes[ch.lane];
             lane.v.insert(lane.v.end(), ch.out.begin(), ch.out.end());
-            lane.drainTicks += ch.ticks;
         }
         for (auto& l : lanes) {
             if (l.pendIn != 0) {
@@ -543,11 +447,7 @@ private:
     template <class Rel>
     static void drainPending(Lane<Tuple>& lane) {
         sortPending<Rel>(lane);
-        const std::uint64_t t0 = hck::mode() == 4 ? hck::ticks() : 0;
         checkPending<Rel>(lane, 0, lane.pend.size(), lane.v);
-        if (hck::mode() == 4) {
-            lane.drainTicks += hck::ticks() - t0;
-        }
         finishDrain(lane);
     }
 
@@ -556,14 +456,12 @@ private:
     static void sortPending(Lane<Tuple>& lane) {
         auto& p = lane.pend;
         auto& rel = const_cast<Rel&>(*static_cast<const Rel*>(lane.pendRel));
-        const std::uint64_t c0 = hck::mode() == 4 ? hck::ticks() : 0;
         lane.pendIn = p.size();
         rel.bulkWithIndex(Rel::BulkMasterIndex, [&](auto& /* ind */, const auto& cmp) {
             detail::sortRunTmp(p, cmp, lane.pendTmp);
             p.erase(std::unique(p.begin(), p.end(), [&](const Tuple& a, const Tuple& b) { return cmp.equal(a, b); }),
                     p.end());
         });
-        lane.drainTicks = hck::mode() == 4 ? hck::ticks() - c0 : 0;
     }
 
     /** Drain step 2: append the sorted candidates p[b, e) that rel does not hold to out. */
@@ -582,40 +480,82 @@ private:
         });
     }
 
-    /** Drain step 3: clear the queue, count the drain and its cost (mode 4). */
+    /** Drain step 3: clear the queue and count the drain. */
     static void finishDrain(Lane<Tuple>& lane) {
         if (hck::statsOn()) {
             lane.st.drains++;
             lane.st.in += lane.pendIn;
             lane.st.uniq += lane.pend.size();
         }
-        lane.roundTicks += lane.drainTicks;
-        lane.roundIn += lane.pendIn;
         lane.pend.clear();
         lane.pendIn = 0;
     }
 
-    /** Mode 4: the round's deferred cost per candidate over all lanes (before the flush). */
+    /**
+     * Mode 4: end of a round (at the flush). The cost of a round is its wall time from the previous
+     * flush to this one (rules, head checks, deferred drains, flush) per head-check candidate; it
+     * includes every cost of a way, so neither way is favoured by how it is timed. A round of at
+     * least four blocks of candidates counts. The buffer checks at the push until it has the cost
+     * of such a round in which candidates repeat (2% or more); then it defers one round on trial and keeps deferring while that measures
+     * cheaper by the margin (SOUFFLE_HCK_COST_MARGIN). A losing trial is retried after 2, 4 .. 256
+     * rounds; while deferring, a round checked at the push refreshes the other cost as often.
+     */
     void closeRound() {
-        std::uint64_t tk = 0;
-        std::uint64_t in = 0;
+        const std::uint64_t now = hck::ticks();
+        const std::uint64_t dt = now - lastTick;
+        lastTick = now;
+        std::uint64_t n = 0;
+        std::uint64_t r = 0;
         for (auto& l : lanes) {
-            tk += l.roundTicks;
-            in += l.roundIn;
-            l.roundTicks = l.roundIn = 0;
+            n += l.cands;
+            r += l.repeats;
+            l.cands = l.repeats = 0;
         }
-        if (in >= 4096) {
-            const double x = static_cast<double>(tk) / static_cast<double>(in);
-            defEst = defEst < 0 ? x : 0.5 * (defEst + x);
-            defGen = gen;
+        if (n < 4 * hck::costBlock()) {
+            return;
+        }
+        const double c = static_cast<double>(dt) / static_cast<double>(n);
+        double& est = deferRound ? defCost : immCost;
+        est = (est < 0 || trial || probe) ? c : 0.5 * (est + c);
+        const double m = hck::costMargin();
+        if (trial || probe) {
+            trial = probe = false;
+            const bool d = defCost < m * immCost;
+            backoff = d ? 2 : std::min<std::uint32_t>(256, backoff * 2);
+            deferRound = d;
+            lastTry = gen;
+        } else if (deferRound) {
+            if (gen - lastTry > backoff) {
+                probe = true;
+                deferRound = false;
+                hck::trialCount().fetch_add(1, std::memory_order_relaxed);
+            }
+        } else if ((defCost < 0 || gen - lastTry > backoff) && r * 50 >= n) {
+            // a trial only where candidates repeat within the round (2% or more dropped as recent
+            // repeats at the push): deferred blocks win by checking a repeated candidate once, and a
+            // losing trial round costs up to twice a normal one
+            trial = true;
+            deferRound = true;
+            hck::trialCount().fetch_add(1, std::memory_order_relaxed);
+        }
+        if (hck::statsOn()) {
+            lanes[0].st.costRounds[deferRound ? 1 : 0]++;
         }
     }
+
 
     Lanes<Tuple> lanes;
     const unsigned recentBits;
     std::uint32_t gen = 1;  // flushes so far + 1: the round of mode 4 head checks
-    double defEst = -1;     // mode 4: ticks per deferred candidate (sort + check), -1 = not measured
-    std::uint32_t defGen = 0;  // the round that last measured defEst
+    // mode 4 (closeRound): this round's way and the measured costs of both ways (ticks per candidate)
+    bool deferRound = false;
+    bool trial = false;
+    bool probe = false;
+    double immCost = -1;
+    double defCost = -1;
+    std::uint32_t backoff = 2;
+    std::uint32_t lastTry = 0;
+    std::uint64_t lastTick = hck::ticks();
 };
 
 namespace detail {

@@ -435,9 +435,13 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     }
     // probe memo (souffle::enableProbeMemo): a range lookup with the same bounds as the previous one
     // of this context returns the previous range; on only while the query does not write the relation
-    const bool memo = !hasErase && !hasAuxiliary;
+    const bool memo = !hasErase && !hasAuxiliary && probeMemoCode();
     if (memo) {
         decl << "bool memoOn = false;\n";
+        // the memo turns itself off in a context where under 1/8 of 4096 lookups hit
+        decl << "std::uint32_t memoTries = 0, memoHits = 0;\n";
+        decl << "bool memoMiss() { if (++memoTries >= 4096) { memoOn = memoHits * 8 >= memoTries; "
+                "memoTries = memoHits = 0; } return memoOn; }\n";
         for (auto search : indexSelection.getSearches()) {
             std::size_t k = indexToNumMap[indexSelection.getLexOrder(search)];
             decl << "t_tuple memo_" << search << "_lo, memo_" << search << "_hi;\n";
@@ -604,6 +608,7 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
         if (memo) {
             def << "if (h.memoOn && h.memo_" << search << "_ok && lower == h.memo_" << search
                 << "_lo && upper == h.memo_" << search << "_hi) {\n";
+            def << "h.memoHits++; h.memoTries++;\n";
             def << "return make_range(h.memo_" << search << "_b, h.memo_" << search << "_e);\n}\n";
         }
         def << "t_comparator_" << indNum << " comparator;\n";
@@ -628,10 +633,12 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
         if (!hasErase && !hasAuxiliary) {
             def << "{\nauto lo = ind_" << indNum << ".lower_bound(lower, h.hints_" << indNum << "_lower);\n";
             def << "auto hi = ind_" << indNum << ".upper_bound_from(lo, upper, h.hints_" << indNum << "_upper);\n";
-            def << "if (h.memoOn) {\n";
-            def << "h.memo_" << search << "_lo = lower; h.memo_" << search << "_hi = upper;\n";
-            def << "h.memo_" << search << "_b = lo; h.memo_" << search << "_e = hi; h.memo_" << search
-                << "_ok = true;\n}\n";
+            if (memo) {
+                def << "if (h.memoOn && h.memoMiss()) {\n";
+                def << "h.memo_" << search << "_lo = lower; h.memo_" << search << "_hi = upper;\n";
+                def << "h.memo_" << search << "_b = lo; h.memo_" << search << "_e = hi; h.memo_" << search
+                    << "_ok = true;\n}\n";
+            }
             def << "return make_range(lo, hi);\n}\n";
         } else {
             def << "return make_range(ind_" << indNum << ".lower_bound(lower, h.hints_" << indNum << "_lower"

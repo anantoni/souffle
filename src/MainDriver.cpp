@@ -679,9 +679,9 @@ std::vector<MainOption> getMainOptions() {
       {"no-skip-exit-purge", nextOptChar++, "", "", false,
           "Compiled programs: purge intermediate relations at the end of the program even when the "
           "process exits right after (standalone executables skip these purges)."},
-      {"no-probe-memo", nextOptChar++, "", "", false,
-          "Compiled programs: every range lookup searches the index, also when its bounds equal "
-          "those of the previous lookup in the same rule and thread."},
+      {"probe-memo", nextOptChar++, "", "", false,
+          "Compiled programs: a range lookup with the same bounds as the previous lookup in the same "
+          "rule and thread reuses its range (galen -8%, batik -4%; andersen +4%, roadNet +5%)."},
       {"no-query-buffers", nextOptChar++, "", "", false,
           "Compiled programs: single-scan rules outside of loops insert directly into the shared "
           "B-trees instead of per-thread buffers flushed by one bulk insert."},
