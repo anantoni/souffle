@@ -232,6 +232,21 @@ inline bool parallelWorthIt(const Partition& part) {
     }
     return false;
 }
+
+/**
+ * Number of tasks for a task loop of n iterations (num_tasks clause): at most 4 per thread of
+ * the current team. libgomp runs a whole task loop on the encountering thread, one task after
+ * the other, when the team would then hold more than 64 queued tasks per thread; with
+ * grainsize(1) a loop over many items (e.g. the leaves of a bulk-loaded B-tree) so ran serially.
+ */
+inline std::size_t boundedTasks(std::size_t n) {
+#ifdef _OPENMP
+    const std::size_t cap = 4 * static_cast<std::size_t>(std::max(1, omp_get_num_threads()));
+#else
+    const std::size_t cap = 1;
+#endif
+    return std::max<std::size_t>(1, std::min(n, cap));
+}
 }  // namespace souffle
 
 namespace souffle {

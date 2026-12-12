@@ -45,6 +45,7 @@
 
 #pragma once
 
+#include "souffle/utility/ParallelUtil.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -585,7 +586,7 @@ private:
     static void forEach(std::size_t n, F&& f) {
 #ifdef _OPENMP
         if (omp_in_parallel()) {
-#pragma omp taskloop default(shared) grainsize(1)
+#pragma omp taskloop default(shared) num_tasks(boundedTasks(n))
             for (std::size_t i = 0; i < n; i++) {
                 f(i);
             }

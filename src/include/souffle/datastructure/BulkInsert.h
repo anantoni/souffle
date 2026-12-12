@@ -250,13 +250,6 @@ public:
                     push(t);
                 }
                 return;
-            case 1: checkNow(lane, t, rel, ctx, post, steps); return;
-            case 2:
-                if (!post() || (recentBits != 0 && lane.recent.seen(t, recentBits))) {
-                    return;
-                }
-                deferTo(lane, t, rel, hck::block());
-                return;
             case 4:
                 // the buffer's way for this round (closeRound), the same for every rule and thread
                 lane.cands++;
@@ -264,9 +257,18 @@ public:
                     if (post() && !(recentBits != 0 && lane.recent.seen(t, recentBits))) {
                         deferTo(lane, t, rel, hck::costBlock());
                     }
-                } else {
-                    checkNow(lane, t, rel, ctx, post, steps);
+                    return;
                 }
+                [[fallthrough]];
+            case 1:
+                // one call site, always inlined (outlined, it cost netflix +1% instructions)
+                checkNow(lane, t, rel, ctx, post, steps);
+                return;
+            case 2:
+                if (!post() || (recentBits != 0 && lane.recent.seen(t, recentBits))) {
+                    return;
+                }
+                deferTo(lane, t, rel, hck::block());
                 return;
             default: break;
         }
@@ -289,9 +291,9 @@ public:
         deferTo(lane, t, rel, hck::deferCap());
     }
 
-    /** The head check at the push (mode 1). */
+    /** The head check at the push (modes 1 and 4). */
     template <class Rel, class Ctx, class Post>
-    void checkNow(Lane<Tuple>& lane, const Tuple& t, const Rel& rel, Ctx& ctx, Post& post, std::uint64_t* steps) {
+    __attribute__((always_inline)) inline void checkNow(Lane<Tuple>& lane, const Tuple& t, const Rel& rel, Ctx& ctx, Post& post, std::uint64_t* steps) {
         if (hck::recentFirst() && recentBits != 0) {
             // the recent table holds only tuples that are in rel or already buffered
             if (lane.recent.has(t)) {
@@ -363,7 +365,7 @@ public:
             }
         };
         if (tasked) {
-#pragma omp taskloop default(shared) grainsize(1)
+#pragma omp taskloop default(shared) num_tasks(boundedTasks(L))
             for (std::size_t l = 0; l < L; l++) {
                 sortLane(l);
             }
@@ -391,7 +393,7 @@ public:
             lanes[ch.lane].pendCheck(lanes[ch.lane], ch.b, ch.e, ch.out);
         };
         if (tasked) {
-#pragma omp taskloop default(shared) grainsize(1)
+#pragma omp taskloop default(shared) num_tasks(boundedTasks(K))
             for (std::size_t c = 0; c < K; c++) {
                 checkChunk(c);
             }
@@ -786,6 +788,85 @@ void dedupLane(std::vector<Tuple>& v, const Cmp& cmp) {
 }
 
 /**
+ * Phase clock of one partitioned insert (env SOUFFLE_BULK_PHASES=N: inserts of N or more tuples
+ * print one line to stderr with the wall time of each phase and the summed busy time of its
+ * threads, ms). Phases: 0 part copy, 1 master splitters, 2 bucket, 3 sort, 4 master build or
+ * insert, 5 secondary splitters, 6 secondary bucket, 7 secondary sort/insert, 8 secondary build.
+ */
+class PhaseClock {
+public:
+    static constexpr int N = 9;
+    static std::size_t threshold() {
+        static const std::size_t v = [] {
+            const char* e = std::getenv("SOUFFLE_BULK_PHASES");
+            return e ? static_cast<std::size_t>(std::strtoull(e, nullptr, 10)) : std::size_t(0);
+        }();
+        return v;
+    }
+    PhaseClock() : on(threshold() != 0) {
+        if (on) {
+            last = now();
+        }
+    }
+    void setTuples(std::size_t n) {
+        tuples = n;
+    }
+    static std::uint64_t now() {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                                                  .count());
+    }
+    /** End of phase i (one thread, after the barrier of the phase). */
+    void mark(int i) {
+        const std::uint64_t t = now();
+        wall[i] += t - last;
+        last = t;
+    }
+    void addBusy(int i, std::uint64_t ns) {
+        __atomic_fetch_add(&busy[i], ns, __ATOMIC_RELAXED);
+    }
+    void print(std::size_t threads, std::size_t indexes) const {
+        if (!on || tuples < threshold()) {
+            return;
+        }
+        std::string s;
+        char b[64];
+        for (int i = 0; i < N; i++) {
+            std::snprintf(b, sizeof(b), " p%d=%.1f/%.1f", i, static_cast<double>(wall[i]) * 1e-6,
+                    static_cast<double>(busy[i]) * 1e-6);
+            s += b;
+        }
+        std::fprintf(stderr, "bulk-phases: tuples=%zu threads=%zu indexes=%zu%s\n", tuples, threads, indexes,
+                s.c_str());
+    }
+    const bool on;
+
+private:
+    std::size_t tuples = 0;
+    std::uint64_t last = 0;
+    std::uint64_t wall[N] = {};
+    std::uint64_t busy[N] = {};
+};
+
+/** Times the enclosing block into phase i of clock c (busy time) when c is on. */
+class PhaseBusy {
+public:
+    PhaseBusy(PhaseClock& c, int i) : clock(c), phase(i), t0(c.on ? PhaseClock::now() : 0) {}
+    ~PhaseBusy() {
+        if (clock.on) {
+            clock.addBusy(phase, PhaseClock::now() - t0);
+        }
+    }
+    PhaseBusy(const PhaseBusy&) = delete;
+    PhaseBusy& operator=(const PhaseBusy&) = delete;
+
+private:
+    PhaseClock& clock;
+    int phase;
+    std::uint64_t t0;
+};
+
+/**
  * The partitioned insert, in one parallel region of lanes.size() threads.
  * If part is not null, its chunks are first copied into the lanes (by all threads).
  * All lanes are left empty (capacity kept).
@@ -819,6 +900,13 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
             sruns[k] = Lanes<Tuple>(P);
         }
     }
+    PhaseClock clock;
+#define SOUFFLE_BULK_MARK(i)    \
+    _Pragma("omp master") {     \
+        if (clock.on) {         \
+            clock.mark(i);      \
+        }                       \
+    }
 
 #pragma omp parallel num_threads(static_cast<int>(T))
     {
@@ -826,13 +914,23 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
             auto& mine = lanes[static_cast<std::size_t>(threadIndex())].v;
 #pragma omp for schedule(dynamic)
             for (std::size_t c = 0; c < part->size(); c++) {
+                PhaseBusy pb(clock, 0);
                 for (const auto& x : (*part)[c]) {
                     mine.push_back(x);
                 }
             }
         }
+        SOUFFLE_BULK_MARK(0)
 #pragma omp single
         {
+            PhaseBusy pb(clock, 1);
+            if (clock.on) {
+                std::size_t n = 0;
+                for (const auto& l : lanes) {
+                    n += l.v.size();
+                }
+                clock.setTuples(n);
+            }
             rel.bulkWithIndex(M, [&](auto& /* ind */, const auto& cmp) {
                 sampleSplitters(masterSplit, lanes, P, cmp);
             });
@@ -842,9 +940,11 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
                 }
             }
         }
+        SOUFFLE_BULK_MARK(1)
         // bucket each lane by master key range
 #pragma omp for schedule(dynamic, 1)
         for (std::size_t l = 0; l < T; l++) {
+            PhaseBusy pb(clock, 2);
             rel.bulkWithIndex(M, [&](auto& /* ind */, const auto& cmp) {
                 if (part == nullptr) {
                     dedupLane(lanes[l].v, cmp);
@@ -856,19 +956,26 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
             });
             lanes[l].v.clear();
         }
+        SOUFFLE_BULK_MARK(2)
         // master index: sort each range, insert, keep the tuples that were new
         if (load) {
             // empty master index: sort and deduplicate every range, then build the tree
 #pragma omp for schedule(dynamic, 1)
             for (std::size_t p = 0; p < P; p++) {
+                PhaseBusy pb(clock, 3);
                 gather(runs[p].v, buckets, p);
                 sortUniqueRun(rel, runs[p].v);
             }
+            SOUFFLE_BULK_MARK(3)
 #pragma omp single
-            loadRuns(rel, runs, part != nullptr ? mergeLoadFill() : 100u);
+            {
+                PhaseBusy pb(clock, 4);
+                loadRuns(rel, runs, part != nullptr ? mergeLoadFill() : 100u);
+            }
         } else
 #pragma omp for schedule(dynamic, 1)
         for (std::size_t p = 0; p < P; p++) {
+            PhaseBusy pb(clock, 4);
             auto& run = runs[p].v;
             gather(run, buckets, p);
             rel.bulkWithIndex(M, [&](auto& ind, const auto& cmp) {
@@ -884,19 +991,23 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
                 run.resize(w);
             });
         }
+        SOUFFLE_BULK_MARK(4)
         if constexpr (K > 1) {
             // splitters of every secondary index, sampled from the new tuples
 #pragma omp for schedule(dynamic, 1)
             for (std::size_t k = 0; k < K; k++) {
                 if (k != M) {
+                    PhaseBusy pb(clock, 5);
                     rel.bulkWithIndex(k, [&](auto& /* ind */, const auto& cmp) {
                         sampleSplitters(split[k], runs, P, cmp);
                     });
                 }
             }
+            SOUFFLE_BULK_MARK(5)
             // bucket the new tuples of range p by every secondary index
 #pragma omp for schedule(dynamic, 1)
             for (std::size_t p = 0; p < P; p++) {
+                PhaseBusy pb(clock, 6);
                 for (std::size_t k = 0; k < K; k++) {
                     if (k == M) {
                         continue;
@@ -909,9 +1020,11 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
                     });
                 }
             }
+            SOUFFLE_BULK_MARK(6)
             // sort and insert each (index, range) pair
 #pragma omp for schedule(dynamic, 1)
             for (std::size_t kq = 0; kq < K * P; kq++) {
+                PhaseBusy pb(clock, 7);
                 const std::size_t k = kq / P;
                 const std::size_t q = kq % P;
                 if (k == M) {
@@ -935,16 +1048,24 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
                     }
                 });
             }
+            SOUFFLE_BULK_MARK(7)
             // build the empty secondary indexes (leaves filled by tasks of this team)
 #pragma omp single
-            for (std::size_t k = 0; k < K; k++) {
-                if (sload[k] != 0) {
-                    loadRuns(rel, sruns[k], 100u, k);
+            {
+                PhaseBusy pb(clock, 8);
+                for (std::size_t k = 0; k < K; k++) {
+                    if (sload[k] != 0) {
+                        loadRuns(rel, sruns[k], 100u, k);
+                    }
                 }
             }
+            SOUFFLE_BULK_MARK(8)
         }
     }
+#undef SOUFFLE_BULK_MARK
+    clock.print(T, K);
 }
+
 
 }  // namespace detail
 
@@ -1052,7 +1173,7 @@ void partitionedInsertTasked(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
 
     if (part != nullptr) {
         // copy the chunks into the lane of the thread that runs the task
-#pragma omp taskloop default(shared) grainsize(1)
+#pragma omp taskloop default(shared) num_tasks(boundedTasks(part->size()))
         for (std::size_t c = 0; c < part->size(); c++) {
             auto& mine = lanes[static_cast<std::size_t>(threadIndex())].v;
             for (const auto& x : (*part)[c]) {
@@ -1066,7 +1187,7 @@ void partitionedInsertTasked(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
             sbuckets[k].assign(P, std::vector<std::vector<Tuple>>(P));
         }
     }
-#pragma omp taskloop default(shared) grainsize(1)
+#pragma omp taskloop default(shared) num_tasks(boundedTasks(T))
     for (std::size_t l = 0; l < T; l++) {
         rel.bulkWithIndex(M, [&](auto& /* ind */, const auto& cmp) {
             if (part == nullptr) {
@@ -1080,14 +1201,14 @@ void partitionedInsertTasked(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
         lanes[l].v.clear();
     }
     if (load) {
-#pragma omp taskloop default(shared) grainsize(1)
+#pragma omp taskloop default(shared) num_tasks(boundedTasks(P))
         for (std::size_t p = 0; p < P; p++) {
             gather(runs[p].v, buckets, p);
             sortUniqueRun(rel, runs[p].v);
         }
         loadRuns(rel, runs, part != nullptr ? mergeLoadFill() : 100u);
     } else
-#pragma omp taskloop default(shared) grainsize(1)
+#pragma omp taskloop default(shared) num_tasks(boundedTasks(P))
     for (std::size_t p = 0; p < P; p++) {
         auto& run = runs[p].v;
         gather(run, buckets, p);
@@ -1110,7 +1231,7 @@ void partitionedInsertTasked(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
                 rel.bulkWithIndex(k, [&](auto& /* ind */, const auto& cmp) { sampleSplitters(split[k], runs, P, cmp); });
             }
         }
-#pragma omp taskloop default(shared) grainsize(1)
+#pragma omp taskloop default(shared) num_tasks(boundedTasks(P))
         for (std::size_t p = 0; p < P; p++) {
             for (std::size_t k = 0; k < K; k++) {
                 if (k == M) {
@@ -1124,7 +1245,7 @@ void partitionedInsertTasked(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
                 });
             }
         }
-#pragma omp taskloop default(shared) grainsize(1)
+#pragma omp taskloop default(shared) num_tasks(boundedTasks(K * P))
         for (std::size_t kq = 0; kq < K * P; kq++) {
             const std::size_t k = kq / P;
             const std::size_t q = kq % P;

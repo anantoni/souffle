@@ -1995,9 +1995,9 @@ public:
         };
 #ifdef _OPENMP
         if (nLeaves >= 64) {
-            const std::size_t grain = 256;
+            const std::size_t grain = 64;
             const std::size_t nb = (nLeaves + grain - 1) / grain;
-#pragma omp taskloop default(shared) grainsize(1)
+#pragma omp taskloop default(shared) num_tasks(boundedTasks(nb))
             for (std::size_t b = 0; b < nb; ++b) {
                 const std::size_t hi = std::min(nLeaves, (b + 1) * grain);
                 for (std::size_t i = b * grain; i < hi; ++i) {
@@ -2020,9 +2020,11 @@ public:
             const std::size_t rem = m % N;
             std::vector<node*> up(N);
             std::vector<Key> upSeps(N - 1);
-            std::size_t idx = 0;
-            for (std::size_t j = 0; j < N; ++j) {
+            // node j takes the c children from idx on; the first level writes the parent of every
+            // leaf, so big levels are built by tasks too
+            auto fillInner = [&](std::size_t j) {
                 const std::size_t c = base + (j < rem ? 1 : 0);
+                const std::size_t idx = j * base + std::min(j, rem);
                 auto* in = new inner_node();
                 for (std::size_t t = 0; t < c; ++t) {
                     node* child = level[idx + t];
@@ -2037,8 +2039,25 @@ public:
                 if (j + 1 < N) {
                     upSeps[j] = seps[idx + c - 1];
                 }
-                idx += c;
                 up[j] = in;
+            };
+#ifdef _OPENMP
+            if (N >= 256) {
+                const std::size_t grain = 16;
+                const std::size_t nb = (N + grain - 1) / grain;
+#pragma omp taskloop default(shared) num_tasks(boundedTasks(nb))
+                for (std::size_t b = 0; b < nb; ++b) {
+                    const std::size_t hi = std::min(N, (b + 1) * grain);
+                    for (std::size_t j = b * grain; j < hi; ++j) {
+                        fillInner(j);
+                    }
+                }
+            } else
+#endif
+            {
+                for (std::size_t j = 0; j < N; ++j) {
+                    fillInner(j);
+                }
             }
             level.swap(up);
             seps.swap(upSeps);
