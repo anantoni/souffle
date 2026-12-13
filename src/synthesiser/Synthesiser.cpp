@@ -280,9 +280,9 @@ std::string liveIoScope(const char* kind, const std::string& rel, const std::str
     code += kind;
     code += "\", " + raw_str(rel) + ", ";
     if (cheapSize) {
-        code += "[liveRel = " + ptr + "]() -> std::size_t { return liveRel->size(); }";
+        code += ptr + ", &souffle::live::sizeThunk<std::decay_t<decltype(*" + ptr + ")>>";
     } else {
-        code += "nullptr";
+        code += "nullptr, nullptr";
     }
     return code + ");\n";
 }
@@ -5519,8 +5519,9 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
             if (!liveSizeCheap(*rel)) {
                 continue;
             }
-            body << "liveRels.push_back({" << raw_str(rel->getName()) << ", [this]() -> std::size_t { return "
-                 << getRelationName(*rel) << "->size(); }});\n";
+            const std::string relName = getRelationName(*rel);
+            body << "liveRels.push_back({" << raw_str(rel->getName()) << ", nullptr, &*" << relName
+                 << ", &souffle::live::sizeThunk<std::decay_t<decltype(*" << relName << ")>>});\n";
         }
         body << "liveSession = std::make_unique<souffle::live::Session>(outputDirectory, std::move(liveRels), "
              << raw_str(baseName(glb.config().get(""))) << ", getNumThreads()"
