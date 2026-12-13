@@ -43,6 +43,9 @@
  *                                        per probe window, and the rule re-probes later
  *   SOUFFLE_BATCH_SKIP_FIRST_MAX_ROWS=n  before MIN_ACTS, payload-delta queries larger than this run plain (100000)
  *   SOUFFLE_BATCH_SKIP_STATS=1           print per-rule counters to stderr at the end of the loop
+ *   SOUFFLE_BATCH_SKIP_LOCAL=B           per thread, a direct-mapped cache of up to 2^B recent claims of the
+ *                                        running query (default 16, 0 = off): a repeated claim is skipped
+ *                                        without probing the shared tables
  *
  ***********************************************************************/
 
@@ -174,6 +177,7 @@ struct LocalStats {
     uint64_t skippedElems = 0;
     uint64_t performedElems = 0;
     uint64_t cacheHits = 0;
+    uint64_t localHits = 0;  // claims found in the thread's own recent-claim cache (no shared table probe)
     uint64_t layoutIds = 0;  // payload sets identified by a set-layout frozen set id
     // fingerprint mode: how each payload set got its id
     uint64_t fpTable = 0;  // full set read from the fingerprint table (no scan of the set)
@@ -225,6 +229,10 @@ struct Local {
     };
     std::vector<std::array<RamDomain, W>> rows;
     std::unordered_map<std::array<RamDomain, R>, Cached, RouteHash> cache;
+    // recent claims of this thread in this query (Rule::claim): direct-mapped, owned via ccOwn
+    void* cc = nullptr;
+    std::size_t ccMask = 0;
+    std::shared_ptr<void> ccOwn;
     LocalStats st;
     // audit mode: exact set id and source of the set about to be claimed
     uint64_t auExact = 0;
@@ -363,6 +371,9 @@ public:
         probeMaxRows = static_cast<uint64_t>(envD("SOUFFLE_BATCH_SKIP_FIRST_MAX_ROWS", 100000));
         const char* mh = std::getenv("SOUFFLE_BATCH_SKIP_MIN_HIT");
         minHit = mh != nullptr ? std::strtod(mh, nullptr) : 0.50;
+        const char* lc = std::getenv("SOUFFLE_BATCH_SKIP_LOCAL");
+        const unsigned long lb = lc != nullptr ? std::strtoul(lc, nullptr, 10) : 16;
+        localMax = lb == 0 ? 0 : std::size_t(1) << std::min<unsigned long>(std::max<unsigned long>(lb, 6), 24);
         const char* ps = std::getenv("SOUFFLE_BATCH_SKIP_STATS");
         printStats = ps != nullptr && std::strcmp(ps, "0") != 0;
         const char* tr = std::getenv("SOUFFLE_BATCH_SKIP_TRACE");
@@ -506,6 +517,19 @@ public:
         const uint64_t h = KeyHash{}(k) | 1;
         bool inserted;
         const std::size_t t = static_cast<std::size_t>(h >> (64 - TSHARD_BITS));
+        // the thread's own recent claims: a pair this thread claimed (or found claimed) earlier in this
+        // query is in the target table or the frozen table, so it is skipped without touching them.
+        // Lines of the shared shards are written by every thread; this cache is private.
+        Slot* cs = nullptr;
+        if (localMax != 0 && !auditOn) {
+            cs = localSlot(loc, h);
+            if (cs->h == h && cs->k == k) {
+                loc.st.localHits++;
+                inserted = false;
+                cs = nullptr;
+                goto counted;
+            }
+        }
         if (frozen.contains(k, h)) {
             inserted = false;
             if (auditOn) {
@@ -532,6 +556,11 @@ public:
             }
             sh.lk.unlock();
         }
+        if (cs != nullptr) {
+            cs->h = h;
+            cs->k = k;
+        }
+    counted:
         loc.st.pendElems += n;
         BS_PROF(if (noSkip) { inserted = true; })
         if (inserted) {
@@ -591,6 +620,7 @@ public:
         st.skippedElems += loc.st.skippedElems;
         st.performedElems += loc.st.performedElems;
         st.cacheHits += loc.st.cacheHits;
+        st.localHits += loc.st.localHits;
         st.layoutIds += loc.st.layoutIds;
         st.fpTable += loc.st.fpTable;
         st.fpScan += loc.st.fpScan;
@@ -730,9 +760,9 @@ public:
             const std::size_t nTouched = touchedCount.exchange(0, std::memory_order_relaxed);
             for (std::size_t j = 0; table && j < nTouched; j++) {
                 TShard& sh = table[touched[j]];
-                for (std::size_t i = 0; i < sh.hs.size(); i++) {
-                    if (sh.hs[i] != 0) {
-                        frozen.insert(sh.keys[i], sh.hs[i]);
+                for (const Slot& e : sh.slots) {
+                    if (e.h != 0) {
+                        frozen.insert(e.k, e.h);
                     }
                 }
                 sh.reset();
@@ -790,6 +820,7 @@ private:
     static constexpr std::size_t SHARDS = std::size_t(1) << SHARD_BITS;
     static constexpr std::size_t TSHARD_BITS = 10;
     static constexpr std::size_t TSHARDS = std::size_t(1) << TSHARD_BITS;
+    static constexpr std::size_t LOCAL_MIN = 64;     // recent-claim cache slots per thread, first
 
     struct Rec {
         uint64_t b;
@@ -821,68 +852,84 @@ private:
             return static_cast<std::size_t>(h);
         }
     };
+    /** A claimed pair with its hash (0 = empty slot); one cache line for K <= 2 (hash next to key). */
+    struct Slot {
+        uint64_t h;
+        Key k;
+    };
+
+    /**
+     * The thread's recent-claim cache slot for hash h. Starts small and grows with the thread's
+     * claims in the query (a loop with few activations does not pay for a large table).
+     */
+    template <std::size_t R>
+    Slot* localSlot(Local<W, R>& loc, uint64_t h) const {
+        const uint64_t a = loc.st.acts;
+        if (loc.cc == nullptr || (loc.ccMask < localMax - 1 && a > 4 * (loc.ccMask + 1))) {
+            const std::size_t cap = loc.cc == nullptr ? std::min(LOCAL_MIN, localMax) : std::min(localMax, 4 * (loc.ccMask + 1));
+            std::shared_ptr<Slot[]> p(new Slot[cap]());
+            loc.ccOwn = p;
+            loc.cc = p.get();
+            loc.ccMask = cap - 1;
+        }
+        return static_cast<Slot*>(loc.cc) + (static_cast<std::size_t>(h ^ (h >> 29)) & loc.ccMask);
+    }
+
     /** One shard of the target table: open addressing, slot hash 0 = empty. */
     struct alignas(64) TShard {
         SpinLock lk;
-        std::vector<uint64_t> hs;
-        std::vector<Key> keys;
+        std::vector<Slot> slots;
         std::size_t n = 0;
         bool insert(const Key& k, uint64_t h) {
-            if (2 * (n + 1) > hs.size()) {
+            if (2 * (n + 1) > slots.size()) {
                 grow();
             }
-            const std::size_t mask = hs.size() - 1;
+            const std::size_t mask = slots.size() - 1;
             std::size_t i = static_cast<std::size_t>(h) & mask;
-            while (hs[i] != 0) {
-                if (hs[i] == h && keys[i] == k) {
+            while (slots[i].h != 0) {
+                if (slots[i].h == h && slots[i].k == k) {
                     return false;
                 }
                 i = (i + 1) & mask;
             }
-            hs[i] = h;
-            keys[i] = k;
+            slots[i].h = h;
+            slots[i].k = k;
             n++;
             return true;
         }
         void grow() {
-            std::vector<uint64_t> oh;
-            std::vector<Key> ok;
-            oh.swap(hs);
-            ok.swap(keys);
-            const std::size_t cap = oh.empty() ? 16 : 2 * oh.size();
-            hs.assign(cap, 0);
-            keys.resize(cap);
-            for (std::size_t j = 0; j < oh.size(); j++) {
-                if (oh[j] != 0) {
-                    std::size_t i = static_cast<std::size_t>(oh[j]) & (cap - 1);
-                    while (hs[i] != 0) {
+            std::vector<Slot> old;
+            old.swap(slots);
+            const std::size_t cap = old.empty() ? 16 : 2 * old.size();
+            slots.assign(cap, Slot{0, Key{}});
+            for (const Slot& e : old) {
+                if (e.h != 0) {
+                    std::size_t i = static_cast<std::size_t>(e.h) & (cap - 1);
+                    while (slots[i].h != 0) {
                         i = (i + 1) & (cap - 1);
                     }
-                    hs[i] = oh[j];
-                    keys[i] = ok[j];
+                    slots[i] = e;
                 }
             }
         }
         void reset() {
-            std::vector<uint64_t>().swap(hs);
-            std::vector<Key>().swap(keys);
+            std::vector<Slot>().swap(slots);
             n = 0;
         }
     };
 
     /** Claims of finished queries: open addressing, read without locks during a query. */
     struct Frozen {
-        std::vector<uint64_t> hs;
-        std::vector<Key> keys;
+        std::vector<Slot> slots;
         std::size_t n = 0;
         bool contains(const Key& k, uint64_t h) const {
-            if (hs.empty()) {
+            if (slots.empty()) {
                 return false;
             }
-            const std::size_t mask = hs.size() - 1;
+            const std::size_t mask = slots.size() - 1;
             std::size_t i = static_cast<std::size_t>(h) & mask;
-            while (hs[i] != 0) {
-                if (hs[i] == h && keys[i] == k) {
+            while (slots[i].h != 0) {
+                if (slots[i].h == h && slots[i].k == k) {
                     return true;
                 }
                 i = (i + 1) & mask;
@@ -890,36 +937,32 @@ private:
             return false;
         }
         void insert(const Key& k, uint64_t h) {
-            if (2 * (n + 1) > hs.size()) {
+            if (2 * (n + 1) > slots.size()) {
                 grow();
             }
-            const std::size_t mask = hs.size() - 1;
+            const std::size_t mask = slots.size() - 1;
             std::size_t i = static_cast<std::size_t>(h) & mask;
-            while (hs[i] != 0) {
+            while (slots[i].h != 0) {
                 i = (i + 1) & mask;
             }
-            hs[i] = h;
-            keys[i] = k;
+            slots[i].h = h;
+            slots[i].k = k;
             n++;
         }
         void grow() {
-            std::vector<uint64_t> oh;
-            std::vector<Key> ok;
-            oh.swap(hs);
-            ok.swap(keys);
-            const std::size_t cap = oh.empty() ? 1024 : 2 * oh.size();
-            hs.assign(cap, 0);
-            keys.resize(cap);
+            std::vector<Slot> old;
+            old.swap(slots);
+            const std::size_t cap = old.empty() ? 1024 : 2 * old.size();
+            slots.assign(cap, Slot{0, Key{}});
             n = 0;
-            for (std::size_t j = 0; j < oh.size(); j++) {
-                if (oh[j] != 0) {
-                    insert(ok[j], oh[j]);
+            for (const Slot& e : old) {
+                if (e.h != 0) {
+                    insert(e.k, e.h);
                 }
             }
         }
         void reset() {
-            std::vector<uint64_t>().swap(hs);
-            std::vector<Key>().swap(keys);
+            std::vector<Slot>().swap(slots);
             n = 0;
         }
     };
@@ -1011,12 +1054,12 @@ private:
         const uint64_t elems = st.skippedElems + st.performedElems;
         std::fprintf(stderr,
                 "batch-skip [%s] %s\n  acts=%llu hits=%llu (%.1f%%) elems=%llu skipped=%llu (%.1f%%) "
-                "cache_hits=%llu layout_ids=%llu queries=%llu exact=%d\n  sets: lookups=%llu found=%llu collisions=%llu "
+                "cache_hits=%llu local_hits=%llu layout_ids=%llu queries=%llu exact=%d\n  sets: lookups=%llu found=%llu collisions=%llu "
                 "stored=%llu rows=%llu (%.1f MB) keys=%llu\n",
                 when, name.c_str(), (unsigned long long)st.acts, (unsigned long long)st.hits,
                 st.acts ? 100.0 * st.hits / st.acts : 0.0, (unsigned long long)elems,
                 (unsigned long long)st.skippedElems, elems ? 100.0 * st.skippedElems / elems : 0.0,
-                (unsigned long long)st.cacheHits, (unsigned long long)st.layoutIds, (unsigned long long)queries, exact ? 1 : 0,
+                (unsigned long long)st.cacheHits, (unsigned long long)st.localHits, (unsigned long long)st.layoutIds, (unsigned long long)queries, exact ? 1 : 0,
                 (unsigned long long)lookups, (unsigned long long)found, (unsigned long long)collisions,
                 (unsigned long long)nsets, (unsigned long long)nrows,
                 nrows * sizeof(std::array<RamDomain, W>) / 1e6, (unsigned long long)nkeys);
@@ -1056,6 +1099,7 @@ private:
     std::string name;
     std::atomic<bool> on{true};
     bool exact = true;
+    std::size_t localMax = 65536;  // recent-claim cache slots per thread at most (SOUFFLE_BATCH_SKIP_LOCAL; 0 = off)
     bool fp = true;         // SOUFFLE_BATCH_SKIP_FP (default on): fingerprint set ids
     bool auditOn = false;   // SOUFFLE_BATCH_SKIP_FP_AUDIT
     std::atomic<int> decided{0};  // 0 undecided, 1 keep skipping, 2 off

@@ -363,16 +363,17 @@ public:
     __attribute__((always_inline)) inline void checkNow(Lane<Tuple>& lane, const Tuple& t, const Rel& rel, Ctx& ctx, Post& post, std::uint64_t* steps) {
         if (hck::recentFirst() && recentBits != 0) {
             // the recent table holds only tuples that are in rel or already buffered
-            if (lane.recent.has(t)) {
+            auto* rs = lane.recent.slotOf(t, recentBits);
+            if (lane.recent.holds(rs, t)) {
                 lane.repeats++;
                 return;
             }
             if (rel.containsFinger(t, ctx, steps)) {
-                lane.recent.put(t, recentBits);
+                lane.recent.store(rs, t);
                 return;
             }
             if (post()) {
-                lane.recent.put(t, recentBits);
+                lane.recent.store(rs, t);
                 lane.v.push_back(t);
             }
             return;

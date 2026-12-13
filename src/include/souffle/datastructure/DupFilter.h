@@ -271,6 +271,33 @@ public:
         return s.ep == epoch && s.t == t;
     }
 
+    struct Slot {
+        Tuple t;
+        std::uint32_t ep;
+    };
+    /** The slot of t (allocates the table on first use); for a lookup followed by a store (one hash). */
+    Slot* slotOf(const Tuple& t, unsigned bits) {
+        if (!slots) {
+            mask = (std::size_t(1) << bits) - 1;
+            slots.reset(new Slot[mask + 1]);
+            for (std::size_t i = 0; i <= mask; i++) {
+                slots[i].ep = 0;
+            }
+        }
+        return &slots[hashTuple(t) & mask];
+    }
+
+    /** True if slot s (from slotOf(t)) holds t. */
+    bool holds(const Slot* s, const Tuple& t) const {
+        return s->ep == epoch && s->t == t;
+    }
+
+    /** Record t in its slot s (from slotOf(t)). */
+    void store(Slot* s, const Tuple& t) {
+        s->t = t;
+        s->ep = epoch;
+    }
+
     /** Record t (its slot forgets the tuple it held). */
     void put(const Tuple& t, unsigned bits) {
         if (!slots) {
@@ -303,10 +330,6 @@ public:
     }
 
 private:
-    struct Slot {
-        Tuple t;
-        std::uint32_t ep;
-    };
     std::unique_ptr<Slot[]> slots;
     std::size_t mask = 0;
     std::uint32_t epoch = 1;
