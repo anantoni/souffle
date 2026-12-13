@@ -102,9 +102,11 @@ struct State {
     std::unique_ptr<RuleStat[]> ruleStats;
 };
 
+// a plain global (C++17 inline variable): no initialisation guard on the hooks' fast path
+inline State globalState;
+
 inline State& state() {
-    static State s;
-    return s;
+    return globalState;
 }
 
 // iteration and load/store events stop after this many lines; samples and stratum events go on
@@ -210,7 +212,7 @@ inline std::size_t rssBytes() {
 
 /** Whether a live session runs (hooks check this first) */
 inline bool on() {
-    return detail::state().active.load(std::memory_order_relaxed);
+    return __builtin_expect(detail::globalState.active.load(std::memory_order_relaxed), 0);
 }
 
 /** SOUFFLE_LIVE=0 / off / false / no disables live data */
@@ -248,6 +250,11 @@ inline bool allowed() {
     return detail::state().requested && !detail::state().disabled && envAllows();
 }
 
+/** Adds v to a counter that only one thread updates at a time (readers: the sampler) */
+inline void bump(std::atomic<std::uint64_t>& c, std::uint64_t v) {
+    c.store(c.load(std::memory_order_relaxed) + v, std::memory_order_relaxed);
+}
+
 /** Registers the rule versions (before the session starts); ids index the table */
 inline void registerRules(const RuleInfo* table, std::size_t n) {
     auto& s = detail::state();
@@ -278,8 +285,9 @@ struct RuleScope {
     std::size_t n0 = 0;
     std::int64_t t0 = 0;
     RuleScope(std::size_t id, const Rel* rel) : rel(rel) {
+        if (!on()) return;
         auto& s = detail::state();
-        if (!s.active.load(std::memory_order_relaxed) || id >= s.ruleCount) return;
+        if (id >= s.ruleCount) return;
         stat = &s.ruleStats[id];
         if (rel != nullptr) n0 = rel->size();
         t0 = detail::nowNs();
@@ -289,12 +297,13 @@ struct RuleScope {
     ~RuleScope() {
         if (stat == nullptr) return;
         const std::int64_t t1 = detail::nowNs();
+        // one evaluation of a rule version at a time: plain relaxed updates, no locked adds
         stat->since.store(0, std::memory_order_relaxed);
-        stat->ns.fetch_add(static_cast<std::uint64_t>(t1 - t0), std::memory_order_relaxed);
-        stat->evals.fetch_add(1, std::memory_order_relaxed);
+        bump(stat->ns, static_cast<std::uint64_t>(t1 - t0));
+        bump(stat->evals, 1);
         if (rel != nullptr) {
             const std::size_t n1 = rel->size();
-            if (n1 > n0) stat->tuples.fetch_add(n1 - n0, std::memory_order_relaxed);
+            if (n1 > n0) bump(stat->tuples, n1 - n0);
         }
     }
     RuleScope(const RuleScope&) = delete;
@@ -311,8 +320,9 @@ struct GroupRuleScope {
     const Rel* rel;
     std::size_t n0 = 0;
     GroupRuleScope(std::size_t id, const Rel* rel) : rel(rel) {
+        if (!on()) return;
         auto& s = detail::state();
-        if (!s.active.load(std::memory_order_relaxed) || id >= s.ruleCount) return;
+        if (id >= s.ruleCount) return;
         stat = &s.ruleStats[id];
         if (rel != nullptr) n0 = rel->size();
         stat->iteration.store(s.iteration.load(std::memory_order_relaxed), std::memory_order_relaxed);
@@ -321,10 +331,10 @@ struct GroupRuleScope {
     ~GroupRuleScope() {
         if (stat == nullptr) return;
         stat->since.store(0, std::memory_order_relaxed);
-        stat->evals.fetch_add(1, std::memory_order_relaxed);
+        bump(stat->evals, 1);
         if (rel != nullptr) {
             const std::size_t n1 = rel->size();
-            if (n1 > n0) stat->tuples.fetch_add(n1 - n0, std::memory_order_relaxed);
+            if (n1 > n0) bump(stat->tuples, n1 - n0);
         }
     }
     GroupRuleScope(const GroupRuleScope&) = delete;
@@ -336,8 +346,9 @@ struct TaskTimer {
     RuleStat* stat = nullptr;
     std::int64_t t0 = 0;
     explicit TaskTimer(std::size_t id) {
+        if (!on()) return;
         auto& s = detail::state();
-        if (!s.active.load(std::memory_order_relaxed) || id >= s.ruleCount) return;
+        if (id >= s.ruleCount) return;
         stat = &s.ruleStats[id];
         t0 = detail::nowNs();
     }
