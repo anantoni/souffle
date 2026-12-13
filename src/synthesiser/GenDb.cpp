@@ -144,6 +144,10 @@ void GenClass::definition(const GenDb* db, std::ostream& o) const {
     o << "namespace " << db->getNS() << " {\n";
     o << "using namespace souffle;\n";
     for (auto& fn : methods) {
+        // split output: methods placed in an extra source file are defined there
+        if (db->isSplit() && fn->getPart() >= 0) {
+            continue;
+        }
         fn->definition(db, o);
         o << "\n";
     }
@@ -156,6 +160,37 @@ void GenClass::definition(const GenDb* db, std::ostream& o) const {
         o << "#endif // _MSC_VER\n";
     }
     o << hiddenHooksStream.str() << "\n";
+}
+
+void GenClass::partDefinition(const GenDb* db, std::ostream& o, int part) const {
+    if (ignoreUnusedArgumentWarning) {
+        o << "#ifdef _MSC_VER\n";
+        o << "#pragma warning(disable: 4100)\n";
+        o << "#endif // _MSC_VER\n";
+    }
+    o << "namespace " << db->getNS() << " {\n";
+    o << "using namespace souffle;\n";
+    for (auto& fn : methods) {
+        // inline helpers (regex and substr wrappers) are needed by every file of the class
+        if (fn->getPart() == part || (fn->getPart() < 0 && fn->isInline())) {
+            fn->definition(db, o);
+            o << "\n";
+        }
+    }
+    o << "} // namespace " << db->getNS() << "\n";
+    if (ignoreUnusedArgumentWarning) {
+        o << "#ifdef _MSC_VER\n";
+        o << "#pragma warning(default: 4100)\n";
+        o << "#endif // _MSC_VER\n";
+    }
+}
+
+int GenClass::numParts() const {
+    int n = 0;
+    for (auto& fn : methods) {
+        n = std::max(n, fn->getPart() + 1);
+    }
+    return n;
 }
 
 void GenDb::setNS(std::string ns) {
@@ -268,7 +303,7 @@ std::string GenDb::emitMultipleFilesInDir(fs::path dir, std::vector<fs::path>& t
         }
     };
 
-    auto genHeader = [&](std::ofstream& hpp, std::ofstream& cpp, GenFile& gen) {
+    auto genHeader = [&](std::ofstream& hpp, GenFile& gen) {
         hpp << "#pragma once\n";
         globalHeader(hpp);
         for (const std::string& inc : gen.getSortedDeclIncludes()) {
@@ -277,6 +312,8 @@ std::string GenDb::emitMultipleFilesInDir(fs::path dir, std::vector<fs::path>& t
         for (GenFile* dep : gen.getSortedDeclDependencies()) {
             hpp << "#include " << dep->getHeader() << "\n";
         }
+    };
+    auto genSourceIncludes = [&](std::ostream& cpp, GenFile& gen) {
         for (const std::string& inc : gen.getSortedIncludes()) {
             cpp << "#include " << inc << "\n";
         }
@@ -286,21 +323,57 @@ std::string GenDb::emitMultipleFilesInDir(fs::path dir, std::vector<fs::path>& t
         cpp << "#include " << gen.getHeader() << "\n";
     };
 
+    // sources to compile with their sizes (split output: the sizes balance the bundles)
+    std::vector<std::pair<fs::path, std::size_t>> sources;
+    auto writeSource = [&](const fs::path& name, const std::string& text) {
+        std::ofstream cpp{rootDir / name};
+        cpp << text;
+        // the size estimates the compile time; each file also costs a little on its own
+        sources.emplace_back(name, text.size() + (16 << 10));
+    };
+
     for (auto& ds : datastructures) {
-        toCompile.push_back(rootDir / ds->fileBaseName().concat(".cpp"));
         std::ofstream hpp{rootDir / ds->fileBaseName().concat(".hpp")};
-        std::ofstream cpp{rootDir / ds->fileBaseName().concat(".cpp")};
-        genHeader(hpp, cpp, *ds);
+        genHeader(hpp, *ds);
         ds->declaration(this, hpp);
+        if (inlineDatastructures()) {
+            // the methods of a relation type are inline: every user can inline them, as in a
+            // single source file
+            ds->definition(this, hpp);
+            continue;
+        }
+        std::stringstream cpp;
+        genSourceIncludes(cpp, *ds);
         ds->definition(this, cpp);
+        writeSource(ds->fileBaseName().concat(".cpp"), cpp.str());
     }
     std::string mainClass;
+    if (split) {
+        // a class with much code: each of its large methods goes to an extra source file of its own
+        static constexpr std::size_t CLASS_SPLIT = 128 << 10;
+        static constexpr std::size_t METHOD_SPLIT = 32 << 10;
+        for (auto& cl : classes) {
+            std::size_t total = 0;
+            for (auto& fn : cl->getMethods()) {
+                total += fn->getPart() < 0 ? fn->bodySize() : 0;
+            }
+            if (total < CLASS_SPLIT) {
+                continue;
+            }
+            int next = cl->numParts();
+            for (auto& fn : cl->getMethods()) {
+                if (fn->getPart() < 0 && !fn->isInline() && fn->bodySize() >= METHOD_SPLIT) {
+                    fn->setPart(next++);
+                }
+            }
+        }
+    }
     for (auto& cl : classes) {
-        toCompile.push_back(rootDir / cl->fileBaseName().concat(".cpp"));
         std::ofstream hpp{rootDir / cl->fileBaseName().concat(".hpp")};
-        std::ofstream cpp{rootDir / cl->fileBaseName().concat(".cpp")};
-        genHeader(hpp, cpp, *cl);
+        genHeader(hpp, *cl);
         cl->declaration(this, hpp);
+        std::stringstream cpp;
+        genSourceIncludes(cpp, *cl);
         if (cl->isMain) {
             mainClass = cl->getName();
             cpp << "namespace functors {\n";
@@ -310,6 +383,65 @@ std::string GenDb::emitMultipleFilesInDir(fs::path dir, std::vector<fs::path>& t
             cpp << "} //namespace functors\n";
         }
         cl->definition(this, cpp);
+        writeSource(cl->fileBaseName().concat(".cpp"), cpp.str());
+        if (!split) {
+            continue;
+        }
+        for (int part = 0; part < cl->numParts(); part++) {
+            std::stringstream pcpp;
+            genSourceIncludes(pcpp, *cl);
+            if (cl->isMain) {
+                // the functors are declared in the namespace functors of each file that may call them
+                pcpp << "namespace functors {\n";
+                pcpp << "extern \"C\" {\n";
+                pcpp << externCStream.str() << "\n";
+                pcpp << "}\n";
+                pcpp << "} //namespace functors\n";
+            }
+            cl->partDefinition(this, pcpp, part);
+            writeSource(cl->fileBaseName().concat("_part" + std::to_string(part) + ".cpp"), pcpp.str());
+        }
+    }
+
+    if (!split || splitUnits == 0 || sources.size() <= splitUnits) {
+        for (const auto& [name, size] : sources) {
+            toCompile.push_back(rootDir / name);
+        }
+        return mainClass;
+    }
+
+    // bundle the sources into splitUnits translation units of similar size (largest first, each to
+    // the smallest bundle), so that the souffle headers are parsed once per bundle, not per source
+    std::vector<std::size_t> order(sources.size());
+    for (std::size_t i = 0; i < order.size(); i++) {
+        order[i] = i;
+    }
+    std::stable_sort(order.begin(), order.end(),
+            [&](std::size_t a, std::size_t b) { return sources[a].second > sources[b].second; });
+    std::vector<std::size_t> load(splitUnits, 0);
+    std::vector<std::vector<std::size_t>> members(splitUnits);
+    for (std::size_t i : order) {
+        std::size_t best = 0;
+        for (std::size_t b = 1; b < splitUnits; b++) {
+            if (load[b] < load[best]) {
+                best = b;
+            }
+        }
+        load[best] += sources[i].second;
+        members[best].push_back(i);
+    }
+    for (std::size_t b = 0; b < splitUnits; b++) {
+        if (members[b].empty()) {
+            continue;
+        }
+        // keep the sources of a bundle in their order of generation
+        std::sort(members[b].begin(), members[b].end());
+        const fs::path name = "unit_" + std::to_string(b) + ".cpp";
+        std::ofstream unit{rootDir / name};
+        for (std::size_t i : members[b]) {
+            unit << "#include \"" << sources[i].first.string() << "\"\n";
+        }
+        toCompile.push_back(rootDir / name);
     }
     return mainClass;
 }

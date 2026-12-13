@@ -185,7 +185,24 @@ public:
         return bodyStream;
     }
 
+    /** Index of the extra source file of its class that holds the definition (-1: the class's own file) */
+    int getPart() const {
+        return part;
+    }
+    void setPart(int p) {
+        part = p;
+    }
+    /** Size of the definition so far (the body), in bytes */
+    std::size_t bodySize() const {
+        return bodyStream.str().size();
+    }
+    /** An inline helper: its definition goes into every source file of its class */
+    bool isInline() const {
+        return retType.rfind("inline ", 0) == 0;
+    }
+
 private:
+    int part = -1;
     GenClass* cl;
     Visibility visibility;
     bool isConstructor = false;
@@ -215,6 +232,12 @@ public:
 
     void definition(const GenDb* db, std::ostream& o) const override;
 
+    /** The definitions of the methods placed in extra source file `part` (see GenFunction::setPart) */
+    void partDefinition(const GenDb* db, std::ostream& o, int part) const;
+
+    /** Number of extra source files of this class (1 + the largest part index of a method) */
+    int numParts() const;
+
     void inherits(std::string parent) {
         inheritance.push_back(parent);
     }
@@ -224,6 +247,10 @@ public:
 
     std::ostream& hooks() {
         return hiddenHooksStream;
+    }
+
+    std::vector<Own<GenFunction>>& getMethods() {
+        return methods;
     }
 
 private:
@@ -281,6 +308,27 @@ public:
     void emitSingleFile(std::ostream& o);
     std::string emitMultipleFilesInDir(fs::path dir, std::vector<fs::path>& toCompile);
 
+    /**
+     * Split output (-G, -C, or a large program compiled with -o): the methods of a large class can
+     * go to extra source files, the methods of the relation types are inline in their headers (so
+     * that every translation unit can inline them, as in a single source file), and the sources are
+     * bundled into `units` translation units of similar size (0: one per class, as before).
+     */
+    void setSplit(std::size_t units) {
+        split = true;
+        splitUnits = units;
+    }
+    bool isSplit() const {
+        return split;
+    }
+    /** Split output with the methods of the relation types inline in their headers */
+    bool inlineDatastructures() const {
+        return split && inlineDs;
+    }
+    void setInlineDatastructures(bool on) {
+        inlineDs = on;
+    }
+
     std::ostream& externC() {
         return externCStream;
     }
@@ -317,6 +365,10 @@ private:
 
     std::set<std::string> globalIncludes;
     std::set<std::string> globalDefines;
+
+    bool split = false;
+    bool inlineDs = true;
+    std::size_t splitUnits = 0;
 };
 
 }  // namespace souffle::synthesiser

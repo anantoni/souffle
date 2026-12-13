@@ -273,8 +273,47 @@ else:
         cmd.append(conf['release_cxx_flags'])
     cmd.append(lto_flags())
 
+    # several sources (split output: souffle -G/-C, or -o of a large program): each is compiled
+    # to an object file in parallel, then they are linked
+    #   SOUFFLE_COMPILE_JOBS=N: N jobs (default: the CPUs this process may run on, at most 16)
+    objects = []
+    if len(args.source) > 1:
+        import concurrent.futures
+        jobs_env = os.environ.get("SOUFFLE_COMPILE_JOBS", "").strip()
+        if jobs_env:
+            jobs = int(jobs_env)
+        else:
+            try:
+                jobs = len(os.sched_getaffinity(0))
+            except AttributeError:
+                jobs = os.cpu_count() or 1
+            jobs = min(16, jobs)
+        jobs = max(1, min(jobs, len(args.source)))
+        objdir = pathlib.Path("{}.objs".format(exepath))
+        objdir.mkdir(parents=True, exist_ok=True)
+        compile_flags = " ".join(cmd)
+        def compile_one(i_src):
+            i, src = i_src
+            obj = objdir / "{}_{}.o".format(i, src.stem)
+            c = "{} -c {} {}".format(compile_flags, OUTNAME_FMT.format(obj), str(src))
+            if args.verbose:
+                sys.stderr.write(c + "\n")
+            return obj, subprocess.run(c, capture_output=True, text=True, shell=True)
+        # largest first, so that the longest compilations start early
+        order = sorted(enumerate(args.source), key=lambda p: -os.path.getsize(p[1]))
+        failed = None
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+            for obj, status in pool.map(compile_one, order):
+                objects.append(obj)
+                if status.returncode != 0:
+                    sys.stdout.write(status.stdout)
+                    sys.stderr.write(status.stderr)
+                    failed = failed or status.returncode
+        if failed:
+            os.sys.exit(failed)
+
     cmd.append(OUTNAME_FMT.format(exepath))
-    for f in args.source:
+    for f in (objects if objects else args.source):
         cmd.append(str(f))
 
     cmd.append(malloc_link)
@@ -296,5 +335,13 @@ else:
     if status.returncode != 0:
         sys.stdout.write(status.stdout)
         sys.stderr.write(status.stderr)
+
+    if objects and status.returncode == 0:
+        for obj in objects:
+            obj.unlink()
+        try:
+            objdir.rmdir()
+        except OSError:
+            pass
 
     os.sys.exit(status.returncode)

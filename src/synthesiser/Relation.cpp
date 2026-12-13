@@ -252,6 +252,8 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     GenDatastructure& cl = db.getDatastructure("Type", basename, std::make_optional(getTypeNamespace()));
     std::ostream& decl = cl.decl();
     std::ostream& def = cl.def();
+    // split output: the methods are defined in the header, inline
+    const char* inl = db.inlineDatastructures() ? "inline " : "";
 
     cl.addInclude("\"souffle/SouffleInterface.h\"");
     if (hasErase) {
@@ -507,7 +509,7 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     if (hasErase) {
         decl << "bool erase(const t_tuple& t);\n";
 
-        def << "bool Type::erase(const t_tuple& t) {\n";
+        def << inl << "bool Type::erase(const t_tuple& t) {\n";
 
         def << "if (ind_" << masterIndex << ".erase(t) > 0) {\n";
         for (std::size_t i = 0; i < numIndexes; i++) {
@@ -523,13 +525,13 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     // insert methods
     decl << "bool insert(const t_tuple& t);\n";
 
-    def << "bool Type::insert(const t_tuple& t) {\n";
+    def << inl << "bool Type::insert(const t_tuple& t) {\n";
     def << "context h;\n";
     def << "return insert(t, h);\n";
     def << "}\n";  // end of insert(t_tuple&)
 
     decl << "bool insert(const t_tuple& t, context& h);\n";
-    def << "bool Type::insert(const t_tuple& t, context& h) {\n";
+    def << inl << "bool Type::insert(const t_tuple& t, context& h) {\n";
     def << "if (ind_" << masterIndex << ".insert(t, h.hints_" << masterIndex << "_lower"
         << ")) {\n";
     if (dupSet) {
@@ -546,7 +548,7 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     def << "}\n";  // end of insert(t_tuple&, context&)
 
     decl << "bool insert(const RamDomain* ramDomain);\n";
-    def << "bool Type::insert(const RamDomain* ramDomain) {\n";
+    def << inl << "bool Type::insert(const RamDomain* ramDomain) {\n";
     def << "RamDomain data[" << arity << "];\n";
     def << "std::copy(ramDomain, ramDomain + " << arity << ", data);\n";
     def << "const t_tuple& tuple = reinterpret_cast<const t_tuple&>(data);\n";
@@ -562,14 +564,14 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     }
     decl << "bool insert(" << join(decls, ",") << ");\n";
 
-    def << "bool Type::insert(" << join(decls, ",") << ") {\n";
+    def << inl << "bool Type::insert(" << join(decls, ",") << ") {\n";
     def << "RamDomain data[" << arity << "] = {" << join(params, ",") << "};\n";
     def << "return insert(data);\n";
     def << "}\n";  // end of insert(RamDomain x1, RamDomain x2, ...)
 
     // contains methods
     decl << "bool contains(const t_tuple& t, context& h) const;\n";
-    def << "bool Type::contains(const t_tuple& t, context& h) const {\n";
+    def << inl << "bool Type::contains(const t_tuple& t, context& h) const {\n";
     if (frozenLookup) {
         def << "{ const int fz = frozen.lookup(t, ind_" << masterIndex << ", h.frozenProbe);\n";
         def << "if (fz >= 0) return fz != 0; }\n";
@@ -584,14 +586,14 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     def << "}\n";
 
     decl << "bool contains(const t_tuple& t) const;\n";
-    def << "bool Type::contains(const t_tuple& t) const {\n";
+    def << inl << "bool Type::contains(const t_tuple& t) const {\n";
     def << "context h;\n";
     def << "return contains(t, h);\n";
     def << "}\n";
 
     // size check of every index (souffle::checkedSize, BTreeCount.h)
     decl << "void checkCounts(const char* name) const;\n";
-    def << "void Type::checkCounts(const char* name) const {\n";
+    def << inl << "void Type::checkCounts(const char* name) const {\n";
     for (std::size_t i = 0; i < numIndexes; i++) {
         def << "ind_" << i << ".checkCount(name, " << i << ");\n";
     }
@@ -606,19 +608,19 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
 
     // size method
     decl << "std::size_t size() const;\n";
-    def << "std::size_t Type::size() const {\n";
+    def << inl << "std::size_t Type::size() const {\n";
     def << "return ind_" << masterIndex << ".size();\n";
     def << "}\n";
 
     // find methods
     decl << "iterator find(const t_tuple& t, context& h) const;\n";
-    def << "iterator Type::find(const t_tuple& t, context& h) const {\n";
+    def << inl << "iterator Type::find(const t_tuple& t, context& h) const {\n";
     def << "return ind_" << masterIndex << ".find(t, h.hints_" << masterIndex << "_lower"
         << ");\n";
     def << "}\n";
 
     decl << "iterator find(const t_tuple& t) const;\n";
-    def << "iterator Type::find(const t_tuple& t) const {\n";
+    def << inl << "iterator Type::find(const t_tuple& t) const {\n";
     def << "context h;\n";
     def << "return find(t, h);\n";
     def << "}\n";
@@ -626,7 +628,7 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     // empty lowerUpperRange method
     decl << "range<iterator> lowerUpperRange_" << SearchSignature(arity)
          << "(const t_tuple& /* lower */, const t_tuple& /* upper */, context& /* h */) const;\n";
-    def << "range<iterator> Type::lowerUpperRange_" << SearchSignature(arity)
+    def << inl << "range<iterator> Type::lowerUpperRange_" << SearchSignature(arity)
         << "(const t_tuple& /* lower */, const t_tuple& /* upper */, context& /* h */) const "
            "{\n";
 
@@ -635,7 +637,7 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
 
     decl << "range<iterator> lowerUpperRange_" << SearchSignature(arity)
          << "(const t_tuple& /* lower */, const t_tuple& /* upper */) const;\n";
-    def << "range<iterator> Type::lowerUpperRange_" << SearchSignature(arity)
+    def << inl << "range<iterator> Type::lowerUpperRange_" << SearchSignature(arity)
         << "(const t_tuple& /* lower */, const t_tuple& /* upper */) const {\n";
 
     def << "return range<iterator>(ind_" << masterIndex << ".begin(),ind_" << masterIndex << ".end());\n";
@@ -648,7 +650,7 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
 
         decl << "range<t_ind_" << indNum << "::iterator> lowerUpperRange_" << search;
         decl << "(const t_tuple& lower, const t_tuple& upper, context& h) const;\n";
-        def << "range<t_ind_" << indNum << "::iterator> Type::lowerUpperRange_" << search;
+        def << inl << "range<t_ind_" << indNum << "::iterator> Type::lowerUpperRange_" << search;
         def << "(const t_tuple& lower, const t_tuple& upper, context& h) const {\n";
 
         // count size of search pattern
@@ -704,7 +706,7 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
 
         decl << "range<t_ind_" << indNum << "::iterator> lowerUpperRange_" << search;
         decl << "(const t_tuple& lower, const t_tuple& upper) const;\n";
-        def << "range<t_ind_" << indNum << "::iterator> Type::lowerUpperRange_" << search;
+        def << inl << "range<t_ind_" << indNum << "::iterator> Type::lowerUpperRange_" << search;
         def << "(const t_tuple& lower, const t_tuple& upper) const {\n";
 
         def << "context h;\n";
@@ -714,19 +716,19 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
 
     // empty method
     decl << "bool empty() const;\n";
-    def << "bool Type::empty() const {\n";
+    def << inl << "bool Type::empty() const {\n";
     def << "return ind_" << masterIndex << ".empty();\n";
     def << "}\n";
 
     // partition method for parallelism
     decl << "std::vector<range<iterator>> partition() const;\n";
-    def << "std::vector<range<iterator>> Type::partition() const {\n";
+    def << inl << "std::vector<range<iterator>> Type::partition() const {\n";
     def << "return ind_" << masterIndex << ".getChunks(400);\n";
     def << "}\n";
 
     // purge method (big B-trees are freed by parallel tasks, see btree::clearParallel)
     decl << "void purge();\n";
-    def << "void Type::purge() {\n";
+    def << inl << "void Type::purge() {\n";
     for (std::size_t i = 0; i < numIndexes; i++) {
         def << "ind_" << i << (hasErase ? ".clear();\n" : ".clearParallel();\n");
     }
@@ -740,19 +742,19 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
 
     // begin and end iterators
     decl << "iterator begin() const;\n";
-    def << "iterator Type::begin() const {\n";
+    def << inl << "iterator Type::begin() const {\n";
     def << "return ind_" << masterIndex << ".begin();\n";
     def << "}\n";
 
     decl << "iterator end() const;\n";
-    def << "iterator Type::end() const {\n";
+    def << inl << "iterator Type::end() const {\n";
     def << "return ind_" << masterIndex << ".end();\n";
     def << "}\n";
 
     // copyIndex method
     if (!provenanceIndexNumbers.empty()) {
         decl << "void copyIndex();\n";
-        def << "void Type::copyIndex() {\n";
+        def << inl << "void Type::copyIndex() {\n";
         def << "for (auto const &cur : ind_" << masterIndex << ") {\n";
         for (auto const i : provenanceIndexNumbers) {
             def << "ind_" << i << ".insert(cur);\n";
@@ -763,7 +765,7 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
 
     // printStatistics method
     decl << "void printStatistics(std::ostream& o) const;\n";
-    def << "void Type::printStatistics(std::ostream& o) const {\n";
+    def << inl << "void Type::printStatistics(std::ostream& o) const {\n";
     for (std::size_t i = 0; i < numIndexes; i++) {
         def << "o << \" arity " << arity << " direct b-tree index " << i << " lex-order " << inds[i]
             << "\\n\";\n";
@@ -844,6 +846,8 @@ void IndirectRelation::generateTypeStruct(GenDb& db) {
 
     std::ostream& decl = cl.decl();
     std::ostream& def = cl.def();
+    // split output: the methods are defined in the header, inline
+    const char* inl = db.inlineDatastructures() ? "inline " : "";
 
     cl.addInclude("\"souffle/SouffleInterface.h\"");
     cl.addInclude("\"souffle/datastructure/Table.h\"");
@@ -956,18 +960,18 @@ void IndirectRelation::generateTypeStruct(GenDb& db) {
 
     decl << "context createContext();\n";
     def << "using context = Type::context;\n";
-    def << "context Type::createContext() { return context(); }\n";
+    def << inl << "context Type::createContext() { return context(); }\n";
 
     // insert methods
     decl << "bool insert(const t_tuple& t);\n";
-    def << "bool Type::insert(const t_tuple& t) {\n";
+    def << inl << "bool Type::insert(const t_tuple& t) {\n";
     def << "context h;\n";
     def << "return insert(t, h);\n";
     def << "}\n";
 
     decl << "bool insert(const t_tuple& t, context& h);\n";
 
-    def << "bool Type::insert(const t_tuple& t, context& h) {\n";
+    def << inl << "bool Type::insert(const t_tuple& t, context& h) {\n";
     def << "const t_tuple* masterCopy = nullptr;\n";
     def << "{\n";
     def << "auto lease = insert_lock.acquire();\n";
@@ -985,7 +989,7 @@ void IndirectRelation::generateTypeStruct(GenDb& db) {
     def << "}\n";
 
     decl << "bool insert(const RamDomain* ramDomain);\n";
-    def << "bool Type::insert(const RamDomain* ramDomain) {\n";
+    def << inl << "bool Type::insert(const RamDomain* ramDomain) {\n";
     def << "RamDomain data[" << arity << "];\n";
     def << "std::copy(ramDomain, ramDomain + " << arity << ", data);\n";
     def << "const t_tuple& tuple = reinterpret_cast<const t_tuple&>(data);\n";
@@ -1000,27 +1004,27 @@ void IndirectRelation::generateTypeStruct(GenDb& db) {
         params.push_back("a" + std::to_string(i));
     }
     decl << "bool insert(" << join(decls, ",") << ");\n";
-    def << "bool Type::insert(" << join(decls, ",") << ") {\n";
+    def << inl << "bool Type::insert(" << join(decls, ",") << ") {\n";
     def << "RamDomain data[" << arity << "] = {" << join(params, ",") << "};\n";
     def << "return insert(data);\n";
     def << "}\n";  // end of insert(RamDomain x1, RamDomain x2, ...)
 
     // contains methods
     decl << "bool contains(const t_tuple& t, context& h) const;\n";
-    def << "bool Type::contains(const t_tuple& t, context& h) const {\n";
+    def << inl << "bool Type::contains(const t_tuple& t, context& h) const {\n";
     def << "return ind_" << masterIndex << ".contains(&t, h.hints_" << masterIndex << "_lower"
         << ");\n";
     def << "}\n";
 
     decl << "bool contains(const t_tuple& t) const;\n";
-    def << "bool Type::contains(const t_tuple& t) const {\n";
+    def << inl << "bool Type::contains(const t_tuple& t) const {\n";
     def << "context h;\n";
     def << "return contains(t, h);\n";
     def << "}\n";
 
     // size check of every index (souffle::checkedSize, BTreeCount.h)
     decl << "void checkCounts(const char* name) const;\n";
-    def << "void Type::checkCounts(const char* name) const {\n";
+    def << inl << "void Type::checkCounts(const char* name) const {\n";
     for (std::size_t i = 0; i < numIndexes; i++) {
         def << "ind_" << i << ".checkCount(name, " << i << ");\n";
     }
@@ -1028,19 +1032,19 @@ void IndirectRelation::generateTypeStruct(GenDb& db) {
 
     // size method
     decl << "std::size_t size() const;\n";
-    def << "std::size_t Type::size() const {\n";
+    def << inl << "std::size_t Type::size() const {\n";
     def << "return ind_" << masterIndex << ".size();\n";
     def << "}\n";
 
     // find methods
     decl << "iterator find(const t_tuple& t, context& h) const;\n";
-    def << "iterator Type::find(const t_tuple& t, context& h) const {\n";
+    def << inl << "iterator Type::find(const t_tuple& t, context& h) const {\n";
     def << "return ind_" << masterIndex << ".find(&t, h.hints_" << masterIndex << "_lower"
         << ");\n";
     def << "}\n";
 
     decl << "iterator find(const t_tuple& t) const;\n";
-    def << "iterator Type::find(const t_tuple& t) const {\n";
+    def << inl << "iterator Type::find(const t_tuple& t) const {\n";
     def << "context h;\n";
     def << "return find(t, h);\n";
     def << "}\n";
@@ -1048,14 +1052,14 @@ void IndirectRelation::generateTypeStruct(GenDb& db) {
     // empty lowerUpperRange method
     decl << "range<iterator> lowerUpperRange_0(const t_tuple& lower, const t_tuple& upper, context& h) "
             "const;\n";
-    def << "range<iterator> Type::lowerUpperRange_0(const t_tuple& lower, const t_tuple& upper, context& h) "
+    def << inl << "range<iterator> Type::lowerUpperRange_0(const t_tuple& lower, const t_tuple& upper, context& h) "
            "const "
            "{\n";
     def << "return range<iterator>(ind_" << masterIndex << ".begin(),ind_" << masterIndex << ".end());\n";
     def << "}\n";
 
     decl << "range<iterator> lowerUpperRange_0(const t_tuple& lower, const t_tuple& upper) const;\n";
-    def << "range<iterator> Type::lowerUpperRange_0(const t_tuple& lower, const t_tuple& upper) const {\n";
+    def << inl << "range<iterator> Type::lowerUpperRange_0(const t_tuple& lower, const t_tuple& upper) const {\n";
     def << "return range<iterator>(ind_" << masterIndex << ".begin(),ind_" << masterIndex << ".end());\n";
     def << "}\n";
 
@@ -1066,7 +1070,7 @@ void IndirectRelation::generateTypeStruct(GenDb& db) {
 
         decl << "range<iterator_" << indNum << "> lowerUpperRange_" << search;
         decl << "(const t_tuple& lower, const t_tuple& upper, context& h) const;\n";
-        def << "range<iterator_" << indNum << "> Type::lowerUpperRange_" << search;
+        def << inl << "range<iterator_" << indNum << "> Type::lowerUpperRange_" << search;
         def << "(const t_tuple& lower, const t_tuple& upper, context& h) const {\n";
 
         // count size of search pattern
@@ -1106,7 +1110,7 @@ void IndirectRelation::generateTypeStruct(GenDb& db) {
 
         decl << "range<iterator_" << indNum << "> lowerUpperRange_" << search;
         decl << "(const t_tuple& lower, const t_tuple& upper) const;\n";
-        def << "range<iterator_" << indNum << "> Type::lowerUpperRange_" << search;
+        def << inl << "range<iterator_" << indNum << "> Type::lowerUpperRange_" << search;
         def << "(const t_tuple& lower, const t_tuple& upper) const {\n";
 
         def << "context h;\n";
@@ -1116,13 +1120,13 @@ void IndirectRelation::generateTypeStruct(GenDb& db) {
 
     // empty method
     decl << "bool empty() const;\n";
-    def << "bool Type::empty() const {\n";
+    def << inl << "bool Type::empty() const {\n";
     def << "return ind_" << masterIndex << ".empty();\n";
     def << "}\n";
 
     // partition method
     decl << "std::vector<range<iterator>> partition() const;\n";
-    def << "std::vector<range<iterator>> Type::partition() const {\n";
+    def << inl << "std::vector<range<iterator>> Type::partition() const {\n";
     def << "std::vector<range<iterator>> res;\n";
     def << "for (const auto& cur : ind_" << masterIndex << ".getChunks(400)) {\n";
     def << "    res.push_back(make_range(derefIter(cur.begin()), derefIter(cur.end())));\n";
@@ -1132,7 +1136,7 @@ void IndirectRelation::generateTypeStruct(GenDb& db) {
 
     // purge method
     decl << "void purge();\n";
-    def << "void Type::purge() {\n";
+    def << inl << "void Type::purge() {\n";
     for (std::size_t i = 0; i < numIndexes; i++) {
         def << "ind_" << i << ".clear();\n";
     }
@@ -1141,18 +1145,18 @@ void IndirectRelation::generateTypeStruct(GenDb& db) {
 
     // begin and end iterators
     decl << "iterator begin() const;\n";
-    def << "iterator Type::begin() const {\n";
+    def << inl << "iterator Type::begin() const {\n";
     def << "return ind_" << masterIndex << ".begin();\n";
     def << "}\n";
 
     decl << "iterator end() const;\n";
-    def << "iterator Type::end() const {\n";
+    def << inl << "iterator Type::end() const {\n";
     def << "return ind_" << masterIndex << ".end();\n";
     def << "}\n";
 
     // printStatistics method
     decl << "void printStatistics(std::ostream& o) const;\n";
-    def << "void Type::printStatistics(std::ostream& o) const {\n";
+    def << inl << "void Type::printStatistics(std::ostream& o) const {\n";
     for (std::size_t i = 0; i < numIndexes; i++) {
         def << "o << \" arity " << arity << " indirect b-tree index " << i << " lex-order " << inds[i]
             << "\\n\";\n";
@@ -1234,6 +1238,8 @@ void BrieRelation::generateTypeStruct(GenDb& db) {
     GenDatastructure& cl = db.getDatastructure("Type", basename, std::make_optional(getTypeNamespace()));
     std::ostream& decl = cl.decl();
     std::ostream& def = cl.def();
+    // split output: the methods are defined in the header, inline
+    const char* inl = db.inlineDatastructures() ? "inline " : "";
     cl.addInclude("\"souffle/SouffleInterface.h\"");
     cl.addInclude("\"souffle/datastructure/Brie.h\"");
 
@@ -1309,17 +1315,17 @@ void BrieRelation::generateTypeStruct(GenDb& db) {
     def << "using context = Type::context;\n";
 
     decl << "context createContext();\n";
-    def << "context Type::createContext() { return context(); }\n";
+    def << inl << "context Type::createContext() { return context(); }\n";
 
     // insert methods
     decl << "bool insert(const t_tuple& t);\n";
-    def << "bool Type::insert(const t_tuple& t) {\n";
+    def << inl << "bool Type::insert(const t_tuple& t) {\n";
     def << "context h;\n";
     def << "return insert(t, h);\n";
     def << "}\n";
 
     decl << "bool insert(const t_tuple& t, context& h);\n";
-    def << "bool Type::insert(const t_tuple& t, context& h) {\n";
+    def << inl << "bool Type::insert(const t_tuple& t, context& h) {\n";
     def << "if (ind_" << masterIndex << ".insert(orderIn_" << masterIndex << "(t), h.hints_" << masterIndex
         << ")) {\n";
     for (std::size_t i = 0; i < numIndexes; i++) {
@@ -1332,7 +1338,7 @@ void BrieRelation::generateTypeStruct(GenDb& db) {
     def << "}\n";
 
     decl << "bool insert(const RamDomain* ramDomain);\n";
-    def << "bool Type::insert(const RamDomain* ramDomain) {\n";
+    def << inl << "bool Type::insert(const RamDomain* ramDomain) {\n";
     def << "RamDomain data[" << arity << "];\n";
     def << "std::copy(ramDomain, ramDomain + " << arity << ", data);\n";
     def << "const t_tuple& tuple = reinterpret_cast<const t_tuple&>(data);\n";
@@ -1348,40 +1354,40 @@ void BrieRelation::generateTypeStruct(GenDb& db) {
         params.push_back("a" + std::to_string(i));
     }
     decl << "bool insert(" << join(decls, ",") << ");\n";
-    def << "bool Type::insert(" << join(decls, ",") << ") {\nRamDomain data[";
+    def << inl << "bool Type::insert(" << join(decls, ",") << ") {\nRamDomain data[";
     def << arity << "] = {" << join(params, ",") << "};\n";
     def << "return insert(data);\n";
     def << "}\n";
 
     // contains methods
     decl << "bool contains(const t_tuple& t, context& h) const;\n";
-    def << "bool Type::contains(const t_tuple& t, context& h) const {\n";
+    def << inl << "bool Type::contains(const t_tuple& t, context& h) const {\n";
     def << "return ind_" << masterIndex << ".contains(orderIn_" << masterIndex << "(t), h.hints_"
         << masterIndex << ");\n";
     def << "}\n";
 
     decl << "bool contains(const t_tuple& t) const;\n";
-    def << "bool Type::contains(const t_tuple& t) const {\n";
+    def << inl << "bool Type::contains(const t_tuple& t) const {\n";
     def << "context h;\n";
     def << "return contains(t, h);\n";
     def << "}\n";
 
     // size method
     decl << "std::size_t size() const;\n";
-    def << "std::size_t Type::size() const {\n";
+    def << inl << "std::size_t Type::size() const {\n";
     def << "return ind_" << masterIndex << ".size();\n";
     def << "}\n";
 
     // find methods
     if (arity > 1) {
         decl << "iterator find(const t_tuple& t, context& h) const;\n";
-        def << "iterator Type::find(const t_tuple& t, context& h) const {\n";
+        def << inl << "iterator Type::find(const t_tuple& t, context& h) const {\n";
         def << "return ind_" << masterIndex << ".find(orderIn_" << masterIndex << "(t), h.hints_"
             << masterIndex << ");\n";
         def << "}\n";
 
         decl << "iterator find(const t_tuple& t) const;\n";
-        def << "iterator Type::find(const t_tuple& t) const {\n";
+        def << inl << "iterator Type::find(const t_tuple& t) const {\n";
         def << "context h;\n";
         def << "return find(t, h);\n";
         def << "}\n";
@@ -1390,13 +1396,13 @@ void BrieRelation::generateTypeStruct(GenDb& db) {
     // empty lowerUpperRange method
     decl << "range<iterator> lowerUpperRange_0(const t_tuple& lower, const t_tuple& upper, context& h) "
             "const;\n";
-    def << "range<iterator> Type::lowerUpperRange_0(const t_tuple& lower, const t_tuple& upper, context& h)"
+    def << inl << "range<iterator> Type::lowerUpperRange_0(const t_tuple& lower, const t_tuple& upper, context& h)"
         << " const {\n";
     def << "return range<iterator>(ind_" << masterIndex << ".begin(),ind_" << masterIndex << ".end());\n";
     def << "}\n";
 
     decl << "range<iterator> lowerUpperRange_0(const t_tuple& lower, const t_tuple& upper) const;\n";
-    def << "range<iterator> Type::lowerUpperRange_0(const t_tuple& lower, const t_tuple& upper) const {\n";
+    def << inl << "range<iterator> Type::lowerUpperRange_0(const t_tuple& lower, const t_tuple& upper) const {\n";
     def << "return range<iterator>(ind_" << masterIndex << ".begin(),ind_" << masterIndex << ".end());\n";
     def << "}\n";
 
@@ -1407,7 +1413,7 @@ void BrieRelation::generateTypeStruct(GenDb& db) {
 
         decl << "range<iterator_" << indNum << "> lowerUpperRange_" << search;
         decl << "(const t_tuple& lower, const t_tuple& upper, context& h) const;\n";
-        def << "range<iterator_" << indNum << "> Type::lowerUpperRange_" << search;
+        def << inl << "range<iterator_" << indNum << "> Type::lowerUpperRange_" << search;
         def << "(const t_tuple& lower, const t_tuple& upper, context& h) const {\n";
 
         // compute size of sub-index
@@ -1426,7 +1432,7 @@ void BrieRelation::generateTypeStruct(GenDb& db) {
 
         decl << "range<iterator_" << indNum << "> lowerUpperRange_" << search;
         decl << "(const t_tuple& lower, const t_tuple& upper) const;\n";
-        def << "range<iterator_" << indNum << "> Type::lowerUpperRange_" << search;
+        def << inl << "range<iterator_" << indNum << "> Type::lowerUpperRange_" << search;
         def << "(const t_tuple& lower, const t_tuple& upper) const {\n";
         def << "context h; return lowerUpperRange_" << search << "(lower,upper, h);\n";
         def << "}\n";
@@ -1434,13 +1440,13 @@ void BrieRelation::generateTypeStruct(GenDb& db) {
 
     // empty method
     decl << "bool empty() const;\n";
-    def << "bool Type::empty() const {\n";
+    def << inl << "bool Type::empty() const {\n";
     def << "return ind_" << masterIndex << ".empty();\n";
     def << "}\n";
 
     // partition method
     decl << "std::vector<range<iterator>> partition() const;\n";
-    def << "std::vector<range<iterator>> Type::partition() const {\n";
+    def << inl << "std::vector<range<iterator>> Type::partition() const {\n";
     def << "std::vector<range<iterator>> res;\n";
     def << "for (const auto& cur : ind_" << masterIndex << ".partition(10000)) {\n";
     def << "    res.push_back(make_range(iterator(cur.begin()), iterator(cur.end())));\n";
@@ -1450,7 +1456,7 @@ void BrieRelation::generateTypeStruct(GenDb& db) {
 
     // purge method
     decl << "void purge();\n";
-    def << "void Type::purge() {\n";
+    def << inl << "void Type::purge() {\n";
     for (std::size_t i = 0; i < numIndexes; i++) {
         def << "ind_" << i << ".clear();\n";
     }
@@ -1458,18 +1464,18 @@ void BrieRelation::generateTypeStruct(GenDb& db) {
 
     // begin and end iterators
     decl << "iterator begin() const;\n";
-    def << "iterator Type::begin() const {\n";
+    def << inl << "iterator Type::begin() const {\n";
     def << "return iterator_" << masterIndex << "(ind_" << masterIndex << ".begin());\n";
     def << "}\n";
 
     decl << "iterator end() const;\n";
-    def << "iterator Type::end() const {\n";
+    def << inl << "iterator Type::end() const {\n";
     def << "return iterator_" << masterIndex << "(ind_" << masterIndex << ".end());\n";
     def << "}\n";
 
     // TODO: finish printStatistics method
     decl << "void printStatistics(std::ostream& o) const;\n";
-    def << "void Type::printStatistics(std::ostream& o) const {\n";
+    def << inl << "void Type::printStatistics(std::ostream& o) const {\n";
     for (std::size_t i = 0; i < numIndexes; i++) {
         def << "o << \" arity " << arity << " brie index " << i << " lex-order " << inds[i] << "\\n\";\n";
         def << "ind_" << i << ".printStats(o);\n";
@@ -1532,6 +1538,8 @@ void SetLayoutRelation::generateTypeStruct(GenDb& db) {
     GenDatastructure& cl = db.getDatastructure("Type", basename, std::make_optional(getTypeNamespace()));
     std::ostream& decl = cl.decl();
     std::ostream& def = cl.def();
+    // split output: the methods are defined in the header, inline
+    const char* inl = db.inlineDatastructures() ? "inline " : "";
     cl.addInclude("\"souffle/SouffleInterface.h\"");
     cl.addInclude("\"souffle/datastructure/SetLayout.h\"");
 
@@ -1555,7 +1563,7 @@ void SetLayoutRelation::generateTypeStruct(GenDb& db) {
     def << "using iterator = Type::iterator;\n";
     def << "using context = Type::context;\n";
 
-    def << "Type::Type() : data(\"" << relation.getName() << "\", {" << join(keys, ",") << "}, {";
+    def << inl << "Type::Type() : data(\"" << relation.getName() << "\", {" << join(keys, ",") << "}, {";
     for (std::size_t i = 0; i < searches.size(); i++) {
         def << (i > 0 ? "," : "") << "\"" << searches[i] << "\"";
     }

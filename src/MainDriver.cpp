@@ -75,6 +75,8 @@
 #include "parser/ParserDriver.h"
 #include "ram/Node.h"
 #include "ram/Program.h"
+#include "ram/Query.h"
+#include "ram/utility/Visitor.h"
 #include "ram/TranslationUnit.h"
 #include "ram/transform/CollapseFilters.h"
 #include "ram/transform/Conditional.h"
@@ -127,6 +129,9 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#if defined(__linux__)
+#include <sched.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -174,6 +179,48 @@ namespace souffle {
     }
 
     std::exit(*exit);
+}
+
+/**
+ * Whether -o / -c write the program as several source files compiled in parallel (split output):
+ * SOUFFLE_SPLIT=1 always, =0 never; unset, for programs with at least 400 queries (a large Doop
+ * analysis has thousands; its single source file takes one compiler process minutes).
+ */
+bool splitLargeProgram(const ram::Program& prog) {
+    if (const char* env = std::getenv("SOUFFLE_SPLIT")) {
+        const std::string v = env;
+        if (v == "1" || v == "on") {
+            return true;
+        }
+        if (v == "0" || v == "off") {
+            return false;
+        }
+    }
+    std::size_t queries = 0;
+    visit(prog, [&](const ram::Query&) { queries++; });
+    return queries >= 400;
+}
+
+/**
+ * Translation units of split output: SOUFFLE_SPLIT_UNITS, else the CPUs this process may run on, at
+ * most 16 (souffle-compile.py compiles them in as many jobs).
+ */
+std::size_t splitUnits() {
+    if (const char* env = std::getenv("SOUFFLE_SPLIT_UNITS")) {
+        try {
+            return static_cast<std::size_t>(std::stoul(env));
+        } catch (...) {
+            throw std::invalid_argument("SOUFFLE_SPLIT_UNITS: expected a number");
+        }
+    }
+    std::size_t cpus = std::max(1u, std::thread::hardware_concurrency());
+#if defined(__linux__)
+    cpu_set_t set;
+    if (sched_getaffinity(0, sizeof(set), &set) == 0) {
+        cpus = static_cast<std::size_t>(CPU_COUNT(&set));
+    }
+#endif
+    return std::min<std::size_t>(16, std::max<std::size_t>(1, cpus));
 }
 
 /**
@@ -1261,6 +1308,14 @@ int main(Global& glb, const char* souffle_executable) {
                     glb.config().has("generate-many") || glb.config().has("compile-many");
 
             synthesiser::GenDb db;
+            // split output (docs/defaults.md): -G and -C, and -o / -c of a large program, whose
+            // single source file one compiler process would compile alone
+            const bool splitCompile = !emitToStdOut && !emitMultipleFiles && !generate_mode &&
+                                      must_compile && !glb.config().has("swig") &&
+                                      splitLargeProgram(ramTranslationUnit->getProgram());
+            if (emitMultipleFiles || splitCompile) {
+                db.setSplit(splitUnits());
+            }
             synthesiser->generateCode(db, baseIdentifier, withSharedLibrary);
             std::vector<fs::path> srcFiles;
 
@@ -1272,6 +1327,13 @@ int main(Global& glb, const char* souffle_executable) {
                                              : fs::temp_directory_path() / baseIdentifier;
                 std::string mainClass = db.emitMultipleFilesInDir(directory, srcFiles);
                 binaryFilename = (directory / fs::path(mainClass)).string();
+            } else if (splitCompile) {
+                // the sources go to <binary>.src/, the binary keeps its name
+                fs::path directory = fs::path(baseFilename + ".src");
+                if (fs::exists(directory)) {
+                    fs::remove_all(directory);
+                }
+                db.emitMultipleFilesInDir(directory, srcFiles);
             } else {
                 std::string sourceFilename = baseFilename + ".cpp";
                 std::ofstream os{sourceFilename};

@@ -78,6 +78,7 @@
 #include "ram/Sequence.h"
 #include "ram/SignedConstant.h"
 #include "ram/Statement.h"
+#include "ram/Variable.h"
 #include "ram/SubroutineArgument.h"
 #include "ram/SubroutineReturn.h"
 #include "ram/BinRelationStatement.h"
@@ -370,6 +371,93 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
 
         /** Depth of loops around the statement being generated. */
         int loopDepth = 0;
+
+        /**
+         * Split output: the locals of the generated function that the statement being generated
+         * may use (type, name), innermost last. An outlined part takes them by reference.
+         */
+        std::vector<std::pair<std::string, std::string>> scopeLocals;
+        /** Split output: outlined parts so far, and the extra source file being filled */
+        std::size_t partCount = 0;
+        int partFile = 0;
+        std::size_t partFill = 0;
+
+        /**
+         * Emits the code that gen writes. In split output (synthesiser.outlineParts), code of at
+         * least SPLIT_MIN bytes instead becomes a method part_N of the current class, called here
+         * with the subroutine's arguments and the locals in scope. The methods go to extra source
+         * files of about SPLIT_FILE bytes each, so that one very large stratum (the recursive
+         * core of a points-to analysis) is compiled in parallel pieces. The code itself is the
+         * same; gen must emit a self-contained statement (no break or return of the caller).
+         * Statements that use a variable (locals of the generated function, e.g. the loop counter
+         * of @iteration) stay in place.
+         */
+        /** Whether identifier name occurs in code (as a whole identifier) */
+        static bool usesIdentifier(const std::string& code, const std::string& name) {
+            auto ident = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
+            for (auto pos = code.find(name); pos != std::string::npos; pos = code.find(name, pos + 1)) {
+                const auto end = pos + name.size();
+                if ((pos == 0 || !ident(code[pos - 1])) && (end == code.size() || !ident(code[end]))) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** An extra parameter of an outlined part: its type, its name, and the argument of the call */
+        struct PartParam {
+            std::string type, name, arg;
+        };
+
+        void emitPart(const std::vector<const Node*>& stmts, const std::function<void(std::ostream&)>& gen,
+                std::ostream& out, const std::vector<PartParam>& extra = {}, const std::string& prologue = "",
+                bool inGroup = false) {
+            bool usesVariable = false;
+            for (const Node* stmt : stmts) {
+                visit(*stmt, [&](const Variable&) { usesVariable = true; });
+            }
+            if (!synthesiser.outlineParts || usesVariable) {
+                gen(out);
+                return;
+            }
+            static constexpr std::size_t SPLIT_MIN = 1 << 10;
+            static constexpr std::size_t SPLIT_FILE = 128 << 10;
+            std::stringstream code;
+            gen(code);
+            std::string text = code.str();
+            // the members of a rule group always: the group's own function stays small (GCC's
+            // time grows faster than linearly with the size of one function)
+            if (text.size() < SPLIT_MIN && !inGroup) {
+                out << text;
+                return;
+            }
+            GenFunction& fn = synthesiser.currentClass->addFunction(
+                    "part_" + std::to_string(partCount++), Visibility::Private);
+            fn.setRetType("void");
+            fn.setNextArg("[[maybe_unused]] const std::vector<RamDomain>&", "args");
+            fn.setNextArg("[[maybe_unused]] std::vector<RamDomain>&", "ret");
+            std::vector<std::string> callArgs{"args", "ret"};
+            for (const auto& [type, name] : scopeLocals) {
+                // only the locals the code uses
+                if (!usesIdentifier(text, name)) {
+                    continue;
+                }
+                fn.setNextArg("[[maybe_unused]] " + type + "&", name);
+                callArgs.push_back(name);
+            }
+            for (const auto& p : extra) {
+                fn.setNextArg("[[maybe_unused]] " + p.type, p.name);
+                callArgs.push_back(p.arg);
+            }
+            if (partFill > 0 && partFill + text.size() > SPLIT_FILE) {
+                partFile++;
+                partFill = 0;
+            }
+            fn.setPart(partFile);
+            partFill += text.size();
+            fn.body() << prologue << text;
+            out << fn.getName() << "(" << join(callArgs, ", ") << ");\n";
+        }
         std::map<const Exit*, std::vector<std::pair<std::string, std::string>>> flushBeforeExit;
 
         // Head checks (souffle/datastructure/HeadCheck.h): a Filter whose operation is a buffered
@@ -1781,14 +1869,25 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     j++;
                 }
                 if (j - i >= 2) {
-                    emitMergeRun(stmts, i, j, out);
+                    std::vector<const Node*> runStmts(stmts.begin() + i, stmts.begin() + j);
+                    emitPart(runStmts, [&](std::ostream& o) { emitMergeRun(stmts, i, j, o); }, out);
                     i = j;
+                } else if (isQueryStatement(*stmts[i]) || isA<IO>(stmts[i])) {
+                    emitPart({stmts[i]}, [&](std::ostream& o) { dispatch(*stmts[i], o); }, out);
+                    i++;
                 } else {
                     dispatch(*stmts[i], out);
                     i++;
                 }
             }
             PRINT_END_COMMENT(out);
+        }
+
+        /** A query, possibly in a DebugInfo (a self-contained statement that split output may outline,
+         * like an IO statement or a run of merges) */
+        static bool isQueryStatement(const Statement& stmt) {
+            const auto* dbg = as<DebugInfo>(stmt);
+            return isA<Query>(dbg != nullptr ? &dbg->getStatement() : &stmt);
         }
 
         /** Appends stmt to out, or its statements if it is a sequence of rule tasks only. */
@@ -2010,19 +2109,23 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     loops += t.loop ? 1 : 0;
                 }
                 if (group.size() >= 2 && loops >= 1) {
-                    emitRuleGroup(group, out);
+                    std::vector<const Node*> stmts;
+                    for (const auto& t : group) {
+                        stmts.push_back(t.stmt);
+                    }
+                    emitPart(stmts, [&](std::ostream& o) { emitRuleGroup(group, o); }, out);
                     schedNote("groups");
                     schedNote("rules in groups", group.size());
                     schedNote("parallel loops in groups", loops);
                 } else {
                     for (const auto& t : group) {
-                        dispatch(*t.stmt, out);
+                        emitPart({t.stmt}, [&](std::ostream& o) { dispatch(*t.stmt, o); }, out);
                     }
                     schedNote("rule tasks alone (group of one, or no loop)", group.size());
                 }
                 group.clear();
                 for (const auto& t : after) {
-                    dispatch(*t.stmt, out);
+                    emitPart({t.stmt}, [&](std::ostream& o) { dispatch(*t.stmt, o); }, out);
                     schedNote(std::string("rule tasks alone: ") +
                               (batchSkipPlans.count(t.query) > 0 ? "batch-skip query" : "parallel, not splittable"));
                 }
@@ -2120,8 +2223,11 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             for (std::size_t k = 0; k < group.size(); k++) {
                 const auto& t = group[k];
                 const std::string id = std::to_string(k);
-                if (t.dbg != nullptr) {
-                    out << "signalHandler->setMsg(" << raw_str(t.dbg->getMessage()) << ");\n";
+                const std::string msgCode =
+                        t.dbg != nullptr ? "signalHandler->setMsg(" + raw_str(t.dbg->getMessage()) + ");\n" : "";
+                // split output: the rule's loop is set up in a part, which also sets the message
+                if (!(t.loop && synthesiser.outlineParts)) {
+                    out << msgCode;
                 }
                 if (!t.loop) {
                     out << "souffle::SerialTask rg_serial_" << id << ";\n";
@@ -2129,13 +2235,24 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     out << "if (!rg_serial_" << id << ".take(mode)) return;\n";
                     // inside the group's parallel region an exception must not leave the thread
                     out << "try{\n";
-                    dispatch(*t.query, out);
+                    // split output: the query may become a part; its hoisted buffer is a local
+                    const auto hoisted = groupQueryBuffers.find(t.query);
+                    if (hoisted != groupQueryBuffers.end()) {
+                        scopeLocals.emplace_back(
+                                "souffle::bulk::InsertBuffer<Tuple<RamDomain," +
+                                        std::to_string(std::get<2>(*planQueryBuffer(*t.query))) + ">>",
+                                hoisted->second);
+                    }
+                    emitPart({t.stmt}, [&](std::ostream& o) { dispatch(*t.query, o); }, out, {}, "", true);
+                    if (hoisted != groupQueryBuffers.end()) {
+                        scopeLocals.pop_back();
+                    }
                     out << "} catch(std::exception &e) { signalHandler->error(e.what());}\n";
                     out << "};\n";
                     tasks.push_back("souffle::groupTask(rg_serial_" + id + ", rg_task_" + id + ")");
                     continue;
                 }
-                emitGroupLoop(*t.query, id, out, t.bs);
+                emitGroupLoop(*t.query, id, out, t.bs, msgCode);
                 tasks.push_back("souffle::groupTask(rg_loop_" + id + ", rg_task_" + id + ")");
             }
             out << "ruleGroup.run(" << join(tasks, ",\n") << ");\n";
@@ -2185,8 +2302,8 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             out << "}\n";
         }
 
-        void emitGroupLoop(
-                const Query& query, const std::string& id, std::ostream& out, const BatchSkipPlan* bs = nullptr) {
+        void emitGroupLoop(const Query& query, const std::string& id, std::ostream& out,
+                const BatchSkipPlan* bs = nullptr, const std::string& msgCode = "") {
             // the outer filter's conditions, split as in emitPlainQuery: those that need no
             // operation context, and those checked with the setup's own contexts
             const Operation* next = &query.getOperation();
@@ -2223,53 +2340,131 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             // whose outer loop is this scan runs in the group, any other skipping form alone
             const bool skipInGroup =
                     bs != nullptr && !bs->m.outerIsPayload && bs->m.outer == next && isA<ParallelScan>(next);
+            std::string bsCode;  // whether the rule skips (batch skip)
             if (bs != nullptr) {
                 const std::string bsOuter = synthesiser.getRelationName(
                         synthesiser.lookup(as<RelationOperation>(bs->m.outer)->getRelation()));
                 out << "BS_PROF(const uint64_t rg_bsq0_" << id << " = souffle::batchskip::nowNs();)\n";
-                out << "const bool rg_bsqs_" << id << " = " << bs->field << ".useSkip("
-                    << (bs->m.outerIsPayload ? "true" : "false") << ", " << relSizeExpr(bsOuter) << ");\n";
+                bsCode = bs->field + ".useSkip(" + (bs->m.outerIsPayload ? "true" : "false") + ", " +
+                         relSizeExpr(bsOuter) + ")";
+                if (synthesiser.outlineParts) {
+                    out << "bool rg_bsqs_" << id << " = false;\n";
+                } else {
+                    out << "const bool rg_bsqs_" << id << " = " << bsCode << ";\n";
+                }
                 schedNote(skipInGroup ? "batch-skip: skipping form in the group"
                                       : "batch-skip: skipping form alone");
             }
-            out << "auto rg_part_" << id << " = [&]() {\n";
-            out << "auto mk = [&]() {\n";
+            // the partition of the rule: computed before the group runs
+            std::stringstream prepS;
+            prepS << "[&]() {\n";
+            prepS << "auto mk = [&]() {\n";
+            // the partition, also as one expression (it names the loop's type in an outlined task)
+            std::string partExpr;
             if (const auto* piscan = as<ParallelIndexScan>(next)) {
                 auto keys = isa->getSearchSignature(piscan);
                 auto rangeBounds = getPaddedRangeBounds(
                         *rel, piscan->getRangePattern().first, piscan->getRangePattern().second);
-                out << "auto range = " << relName << "->lowerUpperRange_" << keys << "("
+                prepS << "auto range = " << relName << "->lowerUpperRange_" << keys << "("
                     << rangeBounds.first.str() << "," << rangeBounds.second.str() << ");\n";
-                out << "return range.partition();\n";
+                prepS << "return range.partition();\n";
+                partExpr = relName + "->lowerUpperRange_" + toString(keys) + "(" + rangeBounds.first.str() +
+                           "," + rangeBounds.second.str() + ").partition()";
             } else {
-                out << "return " << relName << "->partition();\n";
+                prepS << "return " << relName << "->partition();\n";
+                partExpr = relName + "->partition()";
             }
-            out << "};\n";
-            out << "using P = decltype(mk());\n";
+            prepS << "};\n";
+            prepS << "using P = decltype(mk());\n";
             if (!freeOfCtx.empty()) {
-                out << "if (!(";
-                dispatch(*toCondition(freeOfCtx), out);
-                out << ")) return P{};\n";
+                prepS << "if (!(";
+                dispatch(*toCondition(freeOfCtx), prepS);
+                prepS << ")) return P{};\n";
             }
             if (!requireCtx.empty()) {
-                out << contexts;
-                out << "if (!(";
-                dispatch(*toCondition(requireCtx), out);
-                out << ")) return P{};\n";
+                prepS << contexts;
+                prepS << "if (!(";
+                dispatch(*toCondition(requireCtx), prepS);
+                prepS << ")) return P{};\n";
             }
-            out << "return mk();\n";
-            out << "}();\n";
+            prepS << "return mk();\n";
+            prepS << "}();\n";
             const std::string sink = planSinkFor(query);
-            out << "souffle::SplittingLoop<std::decay_t<decltype(rg_part_" << id << ")>::value_type"
-                << (sink.empty() ? "" : ", true") << "> rg_loop_" << id << "(rg_part_" << id
-                << ", ruleGroup.state());\n";
-            if (bs != nullptr && !skipInGroup) {
-                out << "rg_loop_" << id << ".setAlone(rg_bsqs_" << id << ");\n";
-            }
-            if (!sink.empty()) {
-                out << "rg_loop_" << id << ".setCostSink(" << sink << ");\n";
+            const std::string loopType = "souffle::SplittingLoop<std::decay_t<decltype(" + partExpr +
+                                         ")>::value_type" + (sink.empty() ? "" : ", true") + ">";
+            if (!synthesiser.outlineParts) {
+                out << "auto rg_part_" << id << " = " << prepS.str();
+                out << "souffle::SplittingLoop<std::decay_t<decltype(rg_part_" << id << ")>::value_type"
+                    << (sink.empty() ? "" : ", true") << "> rg_loop_" << id << "(rg_part_" << id
+                    << ", ruleGroup.state());\n";
+                if (bs != nullptr && !skipInGroup) {
+                    out << "rg_loop_" << id << ".setAlone(rg_bsqs_" << id << ");\n";
+                }
+                if (!sink.empty()) {
+                    out << "rg_loop_" << id << ".setCostSink(" << sink << ");\n";
+                }
+            } else {
+                // split output: the partition and the loop are set up in a part (the group's own
+                // function stays small); the partition lives in the group's frame (the loop refers
+                // to it), the loop on the heap, owned by the group
+                const std::string partType = "std::decay_t<decltype(" + partExpr + ")>";
+                const std::string ptr = "rg_part_ptr_" + id;
+                const std::string raw = "rg_loop_raw_" + id;
+                const std::string rawOut = "rg_loop_out_" + id;
+                out << partType << " rg_part_" << id << ";\n";
+                out << "void* " << raw << " = nullptr;\n";
+                // the part's pointers, also as locals (the code stays in place if it uses a variable)
+                out << "{\nvoid* " << ptr << " = &rg_part_" << id << ";\nvoid** " << rawOut << " = &" << raw
+                    << ";\n";
+                std::vector<PartParam> setupParams{
+                        {"void*", ptr, ptr}, {"void**", rawOut, rawOut}, {"souffle::RuleGroup&", "ruleGroup", "ruleGroup"}};
+                if (bs != nullptr) {
+                    out << "bool* rg_bsqs_ptr_" << id << " = &rg_bsqs_" << id << ";\n";
+                    setupParams.push_back({"bool*", "rg_bsqs_ptr_" + id, "rg_bsqs_ptr_" + id});
+                }
+                emitPart({&query},
+                        [&](std::ostream& o) {
+                            o << msgCode;
+                            if (bs != nullptr) {
+                                o << "*rg_bsqs_ptr_" << id << " = " << bsCode << ";\n";
+                                o << "[[maybe_unused]] const bool rg_bsqs_" << id << " = *rg_bsqs_ptr_" << id << ";\n";
+                            }
+                            o << "auto& rg_part_" << id << " = *static_cast<" << partType << "*>(" << ptr << ");\n";
+                            o << "rg_part_" << id << " = " << prepS.str();
+                            o << "auto* rg_loop_" << id << " = new " << loopType << "(rg_part_" << id
+                              << ", ruleGroup.state());\n";
+                            if (bs != nullptr && !skipInGroup) {
+                                o << "rg_loop_" << id << "->setAlone(rg_bsqs_" << id << ");\n";
+                            }
+                            if (!sink.empty()) {
+                                o << "rg_loop_" << id << "->setCostSink(" << sink << ");\n";
+                            }
+                            o << "*" << rawOut << " = rg_loop_" << id << ";\n";
+                        },
+                        out, setupParams, "", true);
+                out << "}\n";
+                out << "std::unique_ptr<" << loopType << "> rg_loop_own_" << id << "(static_cast<" << loopType
+                    << "*>(" << raw << "));\n";
+                out << "auto& rg_loop_" << id << " = *rg_loop_own_" << id << ";\n";
             }
             out << "auto rg_task_" << id << " = [&](int mode) {\n";
+            // split output: a large task body becomes a part; the group's locals it uses are
+            // parameters (the loop through a pointer, its type named from the partition)
+            std::vector<PartParam> taskParams{{"int", "mode", "mode"},
+                    {"void*", "rg_loop_ptr_" + id, "&rg_loop_" + id}};
+            if (bs != nullptr) {
+                taskParams.push_back({"bool", "rg_bsqs_" + id, "rg_bsqs_" + id});
+            }
+            const std::string taskPrologue = "auto& rg_loop_" + id + " = *static_cast<" + loopType +
+                                             "*>(rg_loop_ptr_" + id + ");\n";
+            emitPart({&query}, [&](std::ostream& out) { emitGroupTask(query, id, next, bs, skipInGroup, contexts, out); },
+                    out, taskParams, taskPrologue, true);
+            out << "};\n";
+        }
+
+        /** The per-thread body of a rule of a RuleGroup (see emitGroupLoop) */
+        void emitGroupTask(const Query& query, const std::string& id, const Operation* next,
+                const BatchSkipPlan* bs, bool skipInGroup, const std::string& contexts, std::ostream& out) {
             if (bs != nullptr && !skipInGroup) {
                 // mode 3: the skipping form on its own, with its own parallel region
                 out << "if (mode == 3) {\n";
@@ -2294,7 +2489,6 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             groupLoopName = "rg_loop_" + id;
             dispatch(*next, out);
             groupLoopName.clear();
-            out << "};\n";
         }
 
         /** Relations a statement of a merge run reads or writes (RAM names). */
@@ -2501,6 +2695,8 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 out << "{\n";
                 for (const auto& [name, buf, arity] : buffers) {
                     out << "souffle::bulk::InsertBuffer<Tuple<RamDomain," << arity << ">> " << buf << ";\n";
+                    scopeLocals.emplace_back(
+                            "souffle::bulk::InsertBuffer<Tuple<RamDomain," + std::to_string(arity) + ">>", buf);
                 }
             }
             const auto skipRules = planBatchSkip(loop);
@@ -2520,6 +2716,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             if (roundCounter) {
                 planRoundVars.push_back("autoplanRound" + std::to_string(planRoundVars.size()));
                 out << "{\nstd::uint64_t " << planRoundVars.back() << " = 0;\n";
+                scopeLocals.emplace_back("std::uint64_t", planRoundVars.back());
             }
             out << "iter = 0;\n";
             out << "for(;;) {\n";
@@ -2544,12 +2741,14 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             if (roundCounter) {
                 out << "}\n";
                 planRoundVars.pop_back();
+                scopeLocals.pop_back();
             }
             for (const auto& [field, msg] : skipRules) {
                 out << field << ".finish();\n";
             }
             if (!buffers.empty()) {
                 out << "}\n";
+                scopeLocals.resize(scopeLocals.size() - buffers.size());
             }
             PRINT_END_COMMENT(out);
         }
@@ -4899,6 +5098,7 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
     // ---------------------------------------------------------------
     const Program& prog = translationUnit.getProgram();
     auto& idxAnalysis = translationUnit.getAnalysis<IndexAnalysis>();
+    splitOutput = db.isSplit();
     Relation::probeMemoCode() = glb.config().has("probe-memo") && !glb.config().has("profile") &&
                                 !glb.config().has("provenance");
     // ---------------------------------------------------------------
@@ -5293,9 +5493,12 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
         for (const auto& r : frozenSealIn[sub.first]) {
             run.body() << getRelationName(lookup(r)) << "->frozenSeal();\n";
         }
-        // emit code for subroutine
+        // emit code for subroutine; split output outlines its large rules (not with a lock, which
+        // the subroutine's returns share)
         currentClass = &gen;
+        outlineParts = splitOutput && !needLock;
         emitCode(run.body(), *sub.second);
+        outlineParts = false;
         // issue end of subroutine
         UsingStdRegex |= SubroutineUsingStdRegex;
 

@@ -86,6 +86,15 @@ private:
     /** Pointer to the subroutine class currently being built */
     GenClass* currentClass = nullptr;
 
+    /** Split output (GenDb::setSplit): the code is written to several source files */
+    bool splitOutput = false;
+
+    /**
+     * Set while the body of a stratum is generated in split output: large rules and rule groups
+     * become methods of their own (part_N), which go to extra source files of the class
+     */
+    bool outlineParts = false;
+
     /** Set of packed and unpacked records arities */
     std::set<std::size_t> arities;
 
