@@ -112,6 +112,27 @@ inline int threadIndex() {
 #endif
 }
 
+/**
+ * True outside of any active parallel region. bulk::flush and bulk::merge open their own regions
+ * and need their relation to themselves: inside a region (for example from a task of a RuleGroup)
+ * other threads may insert into it while a bottom-up build replaces an index.
+ */
+inline bool outsideParallel() {
+#ifdef _OPENMP
+    return omp_in_parallel() == 0;
+#else
+    return true;
+#endif
+}
+
+/** Abort if called inside a parallel region (out of line and cold: no code in the callers' hot paths). */
+[[gnu::noinline, gnu::cold]] inline void requireOutsideParallel(const char* what) {
+    if (!outsideParallel()) {
+        std::fprintf(stderr, "%s inside a parallel region\n", what);
+        std::abort();
+    }
+}
+
 inline int maxThreads() {
 #ifdef _OPENMP
     return omp_get_max_threads();
@@ -1167,6 +1188,7 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
  */
 template <class Rel, class Tuple>
 void flush(Rel& rel, InsertBuffer<Tuple>& buf) {
+    requireOutsideParallel("bulk::flush");
     Times::Scope timeScope(Times::Flush);
     buf.drainAll(false);
     auto& lanes = buf.getLanes();
@@ -1197,6 +1219,7 @@ void flush(Rel& rel, InsertBuffer<Tuple>& buf) {
  */
 template <class Dst, class Src>
 void merge(Dst& dst, const Src& src) {
+    requireOutsideParallel("bulk::merge");
     Times::Scope timeScope(Times::Merge);
     using Tuple = typename Dst::t_tuple;
     const std::size_t minTuples = std::max<std::size_t>(minParallelTuples(), 2);

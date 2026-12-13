@@ -329,6 +329,16 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
         // the inserts that push into a buffer, and the buffers to flush before each loop exit.
         std::map<const Insert*, std::string> bufferedInserts;
 
+        /**
+         * Query buffers of the serial rules of the RuleGroup being generated: query -> buffer name.
+         * Such a buffer is declared before the group and flushed after its parallel region. A
+         * flush in the rule's task would run inside the region, while other rules of the group
+         * may insert into the same relation; a bulk flush needs the relation to itself (it
+         * bottom-up builds an empty index and replaces it), so their tuples were lost or the
+         * build found the index no longer empty (evaluation/concurrent_rules under load).
+         */
+        std::map<const Query*, std::string> groupQueryBuffers;
+
         /** Depth of loops around the statement being generated. */
         int loopDepth = 0;
         std::map<const Exit*, std::vector<std::pair<std::string, std::string>>> flushBeforeExit;
@@ -1560,11 +1570,19 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             if (auto qb = planQueryBuffer(query)) {
                 const auto& [name, buf, arity] = *qb;
                 synthesiser.currentClass->addInclude("\"souffle/datastructure/BulkInsert.h\"");
-                visit(query, [&](const Insert& ins) { bufferedInserts[&ins] = buf; });
-                out << "{\nsouffle::bulk::InsertBuffer<Tuple<RamDomain," << arity << ">> " << buf << ";\n";
-                emitPlainQuery(query, out);
-                out << "souffle::bulk::flush(*" << synthesiser.getRelationName(synthesiser.lookup(name)) << ", " << buf
-                    << ");\n}\n";
+                // a query of a RuleGroup: the group declares the buffer and flushes it after its
+                // parallel region (see emitRuleGroup)
+                const auto hoisted = groupQueryBuffers.find(&query);
+                const std::string bufName = hoisted != groupQueryBuffers.end() ? hoisted->second : buf;
+                visit(query, [&](const Insert& ins) { bufferedInserts[&ins] = bufName; });
+                if (hoisted != groupQueryBuffers.end()) {
+                    emitPlainQuery(query, out);
+                } else {
+                    out << "{\nsouffle::bulk::InsertBuffer<Tuple<RamDomain," << arity << ">> " << buf << ";\n";
+                    emitPlainQuery(query, out);
+                    out << "souffle::bulk::flush(*" << synthesiser.getRelationName(synthesiser.lookup(name)) << ", "
+                        << buf << ");\n}\n";
+                }
                 visit(query, [&](const Insert& ins) { bufferedInserts.erase(&ins); });
                 PRINT_END_COMMENT(out);
                 return;
@@ -1999,6 +2017,22 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
         void emitRuleGroup(const std::vector<RuleTask>& group, std::ostream& out) {
             out << "{\n";
             out << "souffle::RuleGroup ruleGroup;\n";
+            // query buffers of serial rules: declared here, flushed after the group's region
+            std::vector<std::pair<std::string, std::string>> groupFlushes;  // (relation, buffer)
+            for (std::size_t k = 0; k < group.size(); k++) {
+                const auto& t = group[k];
+                if (t.loop) {
+                    continue;
+                }
+                if (auto qb = planQueryBuffer(*t.query)) {
+                    const auto& [name, buf, arity] = *qb;
+                    synthesiser.currentClass->addInclude("\"souffle/datastructure/BulkInsert.h\"");
+                    const std::string bufName = buf + "_g" + std::to_string(k);
+                    out << "souffle::bulk::InsertBuffer<Tuple<RamDomain," << arity << ">> " << bufName << ";\n";
+                    groupQueryBuffers[t.query] = bufName;
+                    groupFlushes.emplace_back(synthesiser.getRelationName(synthesiser.lookup(name)), bufName);
+                }
+            }
             std::vector<std::string> tasks;
             for (std::size_t k = 0; k < group.size(); k++) {
                 const auto& t = group[k];
@@ -2022,6 +2056,26 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 tasks.push_back("souffle::groupTask(rg_loop_" + id + ", rg_task_" + id + ")");
             }
             out << "ruleGroup.run(" << join(tasks, ",\n") << ");\n";
+            // the hoisted query buffers, now that no rule of the group runs: flushes into different
+            // relations together, into one relation one after another
+            std::set<std::string> flushTargets;
+            for (const auto& f : groupFlushes) {
+                flushTargets.insert(f.first);
+            }
+            if (groupFlushes.size() >= 2 && flushTargets.size() == groupFlushes.size()) {
+                out << "{\nsouffle::bulk::Group bulkGroup;\n";
+                for (const auto& [rel, buf] : groupFlushes) {
+                    out << "bulkGroup.flush(*" << rel << ", " << buf << ");\n";
+                }
+                out << "bulkGroup.run();\n}\n";
+            } else {
+                for (const auto& [rel, buf] : groupFlushes) {
+                    out << "souffle::bulk::flush(*" << rel << ", " << buf << ");\n";
+                }
+            }
+            for (const auto& t : group) {
+                groupQueryBuffers.erase(t.query);
+            }
             // batch-skip bookkeeping, once per query and in order, as in the sequential program
             for (std::size_t k = 0; k < group.size(); k++) {
                 if (const auto* bs = group[k].bs) {

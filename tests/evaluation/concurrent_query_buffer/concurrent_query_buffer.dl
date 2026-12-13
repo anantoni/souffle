@@ -1,0 +1,37 @@
+// Concurrent rules and query buffers (docs/parallel-eval.md). A rule outside of loops with a
+// single scan inserts through a query buffer and one bulk flush. When it runs as a serial task
+// of a rule group whose other rules insert into the same relation, the flush must wait until the
+// group is done: a flush inside the group bottom-up built the still empty index while the other
+// rules inserted into it (tuples lost, or the build aborted on a non-empty index). The loop rules
+// below insert nothing until late in their scans (Late holds only the top of Big), so the flush
+// of E1(x, x + 1) :- Small(x) finds E1 empty and they insert while it builds. Two sizes.
+.pragma "jobs" "8"
+
+.decl Small1(x:number)
+Small1(x) :- x = range(0, 500000).
+.decl Big1(x:number)
+Big1(x) :- x = range(0, 4000000).
+.decl Late1(x:number)
+Late1(x) :- Big1(x), x >= 3000000.
+.decl E1(x:number, y:number)
+E1(x, x + 1) :- Small1(x).
+E1(x, y) :- Big1(x), Late1(x), y = x * 2.
+E1(x, y) :- Big1(x), Late1(x), x % 3 = 0, y = x * 2 + 1.
+
+.decl Small2(x:number)
+Small2(x) :- x = range(0, 300000).
+.decl Big2(x:number)
+Big2(x) :- x = range(0, 8000000).
+.decl Late2(x:number)
+Late2(x) :- Big2(x), x >= 7500000.
+.decl E2(x:number, y:number)
+E2(x, x + 1) :- Small2(x).
+E2(x, y) :- Big2(x), Late2(x), y = x * 2.
+E2(x, y) :- Big2(x), Late2(x), x % 3 = 0, y = x * 2 + 1.
+
+.decl Count(r:symbol, n:number)
+Count("E1", n) :- n = count : E1(_, _).
+Count("E2", n) :- n = count : E2(_, _).
+Count("E1 small", n) :- n = count : { E1(x, y), y = x + 1, x < 500000 }.
+Count("E2 small", n) :- n = count : { E2(x, y), y = x + 1, x < 300000 }.
+.output Count

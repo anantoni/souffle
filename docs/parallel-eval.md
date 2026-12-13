@@ -205,7 +205,15 @@ Which rules take part:
 - Rules whose outer operation is a splittable parallel scan or index scan run
   as loops of the group.
 - Rules without a parallel operation (for example nullary heads) run as a
-  task on one thread.
+  task on one thread. If such a rule inserts through a query buffer (a single
+  scan outside of loops, flushed in bulk), the group declares the buffer and
+  flushes it after its parallel region. A flush inside the region ran while
+  other rules of the group inserted into the same relation: the bulk build of
+  the still empty index lost their tuples or aborted (`BTree.h bulkLoad:
+  Assertion empty()`). `bulk::flush` and `bulk::merge` now abort with a
+  message unless they run outside of any parallel region (a cold out-of-line
+  check: an inline `assert` there cost cspa-httpd 7% through code layout).
+  Test: evaluation/concurrent_query_buffer.
 - Batch-skip queries (docs/batch-skip.md) take part since item 9.
 - These keep their own parallel region: other parallel operations
   (aggregates, existence checks) and scans with a `break`. Later rules that
@@ -227,7 +235,8 @@ How a group runs (`souffle::RuleGroup`, `souffle/utility/ParallelUtil.h`):
   work, ranges on offer). A thread that is through all rules is idle: it helps
   with ranges that working threads split off, in any rule, and leaves when no
   thread works and nothing is offered.
-- Rule bodies contain no parallel constructs, so there is no nested
+- Rule bodies contain no parallel constructs (query buffer flushes come after
+  the region), so there is no nested
   parallelism and no oversubscription. One shared pool was chosen over OpenMP
   tasks because a task cannot hand half of its range to idle threads while it
   runs, which is what keeps the skewed rules of item 5 balanced.

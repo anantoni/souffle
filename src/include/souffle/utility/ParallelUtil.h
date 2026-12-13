@@ -696,7 +696,8 @@ GroupTask<Obj, Fn> groupTask(Obj& obj, Fn& fn) {
  * thread that is through all rules is idle: it helps with ranges that working threads split
  * off and offer (SplittingLoop), in any rule, and leaves when nobody works and nothing is
  * offered. The team is the program's one team of threads, and rule bodies contain no parallel
- * constructs, so there is no nested parallelism.
+ * constructs, so there is no nested parallelism: the query buffers of serial rules are declared
+ * before the group and flushed after its region (a bulk flush needs its relation to itself).
  */
 class RuleGroup {
 public:
