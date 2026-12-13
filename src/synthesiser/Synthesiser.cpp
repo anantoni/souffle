@@ -2058,21 +2058,46 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
         void emitRuleGroup(const std::vector<RuleTask>& group, std::ostream& out) {
             out << "{\n";
             // live run data: the group is timed once per run (one clock read before, one after
-            // its flushes); each member gets an equal share, 1 evaluation and its tuples
+            // its flushes) and each distinct target is sized once before and once after; each
+            // member gets an equal time share, 1 evaluation and its share of its target's growth
             const bool live = !glb.config().has("no-live");
-            std::vector<std::string> liveTargets(group.size());
-            std::size_t liveMembers = 0;
+            // per member with a live id: (id, index of its target in liveTargets or -1)
+            std::vector<std::pair<std::size_t, int>> liveMembers;
+            std::vector<std::string> liveTargets;  // distinct countable targets
+            std::vector<std::size_t> liveTargetUses;
             if (live) {
-                out << "const std::int64_t liveGroup = souffle::live::groupBegin();\n";
                 for (std::size_t k = 0; k < group.size(); k++) {
-                    if (group[k].dbg != nullptr) {
-                        std::size_t liveId = 0;
-                        liveTargets[k] = liveRuleTarget(group[k].dbg->getMessage(), *group[k].query, liveId);
-                        out << "const auto liveRule" << k << " = souffle::live::memberBegin(" << liveId << ", "
-                            << liveTargets[k] << ", liveGroup);\n";
-                        liveMembers++;
+                    if (group[k].dbg == nullptr) {
+                        continue;
                     }
+                    std::size_t liveId = 0;
+                    const std::string target = liveRuleTarget(group[k].dbg->getMessage(), *group[k].query, liveId);
+                    int ti = -1;
+                    if (target.rfind("static_cast", 0) != 0) {
+                        auto it = std::find(liveTargets.begin(), liveTargets.end(), target);
+                        ti = static_cast<int>(it - liveTargets.begin());
+                        if (it == liveTargets.end()) {
+                            liveTargets.push_back(target);
+                            liveTargetUses.push_back(0);
+                        }
+                        liveTargetUses[ti]++;
+                    }
+                    liveMembers.emplace_back(liveId, ti);
                 }
+            }
+            if (!liveMembers.empty()) {
+                out << "const std::int64_t liveGroup = souffle::live::groupBegin();\n";
+                if (!liveTargets.empty()) {
+                    out << "std::size_t liveN0[" << liveTargets.size() << "] = {};\n";
+                }
+                out << "if (liveGroup != 0) {\n";
+                for (std::size_t j = 0; j < liveTargets.size(); j++) {
+                    out << "liveN0[" << j << "] = souffle::live::sizeOf(" << liveTargets[j] << ");\n";
+                }
+                for (const auto& [liveId, ti] : liveMembers) {
+                    out << "souffle::live::memberBegin(" << liveId << ", liveGroup);\n";
+                }
+                out << "}\n";
             }
             out << "souffle::RuleGroup ruleGroup;\n";
             // query buffers of serial rules: declared here, flushed after the group's region
@@ -2144,14 +2169,16 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     schedNote("batch-skip queries in groups");
                 }
             }
-            if (liveMembers > 0) {
-                out << "{\nconst std::int64_t liveShare = souffle::live::groupShare(liveGroup, " << liveMembers
-                    << ");\n";
-                for (std::size_t k = 0; k < group.size(); k++) {
-                    if (!liveTargets[k].empty()) {
-                        out << "souffle::live::memberEnd(liveRule" << k << ", " << liveTargets[k]
-                            << ", liveShare);\n";
-                    }
+            if (!liveMembers.empty()) {
+                out << "if (liveGroup != 0) {\nconst std::int64_t liveShare = souffle::live::groupShare(liveGroup, "
+                    << liveMembers.size() << ");\n";
+                for (std::size_t j = 0; j < liveTargets.size(); j++) {
+                    out << "const std::size_t liveD" << j << " = souffle::live::grown(" << liveTargets[j]
+                        << ", liveN0[" << j << "]) / " << liveTargetUses[j] << ";\n";
+                }
+                for (const auto& [liveId, ti] : liveMembers) {
+                    out << "souffle::live::memberEnd(" << liveId << ", liveShare, "
+                        << (ti < 0 ? std::string("0") : "liveD" + std::to_string(ti)) << ");\n";
                 }
                 out << "}\n";
             }

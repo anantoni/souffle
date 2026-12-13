@@ -21,10 +21,12 @@
  * Rule versions: each sample carries cumulative [seconds, tuples, evaluations]
  * per rule version. Seconds are wall time, read twice per evaluation (once
  * per iteration for rules in a loop). Rules that run together in one
- * RuleGroup (one parallel region) are timed once per group run: each member
- * gets an equal share of the group's wall time (members' seconds add up to
- * the group's time; the split among them is not measured). Tuples are the
- * target's size change when it has an O(1) size (else 0).
+ * RuleGroup (one parallel region) are timed and counted once per group run:
+ * each member gets an equal share of the group's wall time (members' seconds
+ * add up to the group's time; the split among them is not measured), and
+ * members with the same target split its growth equally. Tuples are the
+ * size change of the rule's target (or of its insert buffer: candidates)
+ * when that has an O(1) size, else 0.
  *
  * Off switches: souffle --no-live (no hooks generated), the compiled
  * program's --no-live, or SOUFFLE_LIVE=0 in the environment.
@@ -336,21 +338,20 @@ struct RuleMark {
 
 namespace detail {
 template <typename Rel>
-SOUFFLE_LIVE_COLD RuleMark ruleBeginSlow(std::size_t id, const Rel* rel, std::int64_t t0) {
+SOUFFLE_LIVE_COLD RuleMark ruleBeginSlow(std::size_t id, const Rel* rel) {
     auto& s = state();
     if (id >= s.ruleCount) return RuleMark{nullptr, 0, 0};
     RuleStat* stat = &s.ruleStats[id];
     const std::size_t n0 = rel != nullptr ? rel->size() : 0;
-    if (t0 == 0) t0 = nowNs();
+    const std::int64_t t0 = nowNs();
     stat->iteration.store(s.iteration.load(std::memory_order_relaxed), std::memory_order_relaxed);
     stat->since.store(t0, std::memory_order_relaxed);
     return RuleMark{stat, n0, t0};
 }
 
-/** ns < 0: measure from the mark's start; else add ns (a group member's share) */
 template <typename Rel>
-SOUFFLE_LIVE_COLD void ruleEndSlow(const RuleMark& m, const Rel* rel, std::int64_t ns) {
-    if (ns < 0) ns = nowNs() - m.t0;
+SOUFFLE_LIVE_COLD void ruleEndSlow(const RuleMark& m, const Rel* rel) {
+    const std::int64_t ns = nowNs() - m.t0;
     // one evaluation of a rule version at a time: plain relaxed updates, no locked adds
     m.stat->since.store(0, std::memory_order_relaxed);
     bump(m.stat->ns, static_cast<std::uint64_t>(ns));
@@ -361,48 +362,65 @@ SOUFFLE_LIVE_COLD void ruleEndSlow(const RuleMark& m, const Rel* rel, std::int64
     }
 }
 
-SOUFFLE_LIVE_COLD inline std::int64_t groupShareSlow(std::int64_t t0, std::size_t members) {
-    return (nowNs() - t0) / static_cast<std::int64_t>(members > 0 ? members : 1);
-}
 }  // namespace detail
 
 /** Start of one evaluation of rule version `id`; tuples = size change of rel (nullptr: none) */
 template <typename Rel>
 inline RuleMark ruleBegin(std::size_t id, const Rel* rel) {
     if (!on()) return RuleMark{nullptr, 0, 0};
-    return detail::ruleBeginSlow(id, rel, 0);
+    return detail::ruleBeginSlow(id, rel);
 }
 
 /** End of the evaluation started by m: adds wall time, 1 evaluation and the new tuples */
 template <typename Rel>
 inline void ruleEnd(const RuleMark& m, const Rel* rel) {
-    if (m.stat != nullptr) detail::ruleEndSlow(m, rel, -1);
+    if (m.stat != nullptr) detail::ruleEndSlow(m, rel);
 }
 
 /**
- * Rules of a RuleGroup run concurrently in one parallel region, so they are timed once per
- * group run, not per rule: groupBegin() reads the clock once (0 when off), memberBegin(..)
- * opens each member without a clock read, groupShare(..) reads the clock once after the
- * group (and its flushes) and gives each member an equal share of the group's wall time,
- * memberEnd(..) adds that share, 1 evaluation and the member's new tuples.
+ * Rules of a RuleGroup run concurrently in one parallel region, so they are timed and counted
+ * once per group run, not per rule: groupBegin() reads the clock once (0 when off); then, only
+ * when on, the generated code reads each distinct target's size once (sizeOf) and opens the
+ * members (memberBegin, no clock read). After the group and its flushes it reads the clock once
+ * (groupShare: the group's wall time / members) and each target's size once (grown), and
+ * memberEnd(..) gives each member its time share, 1 evaluation and an equal share of its
+ * target's growth (members with the same target split it).
  */
 inline std::int64_t groupBegin() {
     return on() ? detail::nowNs() : 0;
 }
 
 template <typename Rel>
-inline RuleMark memberBegin(std::size_t id, const Rel* rel, std::int64_t group) {
-    if (group == 0) return RuleMark{nullptr, 0, 0};
-    return detail::ruleBeginSlow(id, rel, group);
-}
-
-inline std::int64_t groupShare(std::int64_t group, std::size_t members) {
-    return group == 0 ? 0 : detail::groupShareSlow(group, members);
+inline std::size_t sizeOf(const Rel* rel) {
+    return rel != nullptr ? rel->size() : 0;
 }
 
 template <typename Rel>
-inline void memberEnd(const RuleMark& m, const Rel* rel, std::int64_t share) {
-    if (m.stat != nullptr) detail::ruleEndSlow(m, rel, share);
+inline std::size_t grown(const Rel* rel, std::size_t n0) {
+    const std::size_t n1 = sizeOf(rel);
+    return n1 > n0 ? n1 - n0 : 0;
+}
+
+SOUFFLE_LIVE_COLD inline void memberBegin(std::size_t id, std::int64_t group) {
+    auto& s = detail::state();
+    if (id >= s.ruleCount) return;
+    RuleStat& r = s.ruleStats[id];
+    r.iteration.store(s.iteration.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    r.since.store(group, std::memory_order_relaxed);
+}
+
+SOUFFLE_LIVE_COLD inline std::int64_t groupShare(std::int64_t group, std::size_t members) {
+    return (detail::nowNs() - group) / static_cast<std::int64_t>(members > 0 ? members : 1);
+}
+
+SOUFFLE_LIVE_COLD inline void memberEnd(std::size_t id, std::int64_t share, std::size_t tuples) {
+    auto& s = detail::state();
+    if (id >= s.ruleCount) return;
+    RuleStat& r = s.ruleStats[id];
+    r.since.store(0, std::memory_order_relaxed);
+    bump(r.ns, static_cast<std::uint64_t>(share));
+    bump(r.evals, 1);
+    bump(r.tuples, tuples);
 }
 
 /** A target without a cheap size: time and evaluations only */
