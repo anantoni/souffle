@@ -122,6 +122,9 @@
 #include <utility>
 #include <vector>
 
+#include "souffle/utility/FileUtil.h"
+#include "souffle/utility/LiveStats.h"
+
 #ifdef _MSC_VER
 #define dlopen(libname, flags) LoadLibrary((libname))
 #define dlsym(lib, fn) GetProcAddress(static_cast<HMODULE>(lib), (fn))
@@ -442,6 +445,61 @@ void Engine::resetIterationNumber() {
     iteration = 0;
 }
 
+std::function<std::size_t()> Engine::liveSizeOf(RelationWrapper* rel) const {
+    if (liveCheapRels.count(rel->getName()) == 0) {
+        return nullptr;
+    }
+    return [rel]() -> std::size_t { return rel->size(); };
+}
+
+std::unique_ptr<live::Session> Engine::startLive() {
+    if (global.config().has("no-live")) {
+        return nullptr;
+    }
+    live::enable();
+    if (!live::allowed()) {
+        return nullptr;
+    }
+    // relations whose size() is an O(1) count (B-tree based, nullary)
+    for (auto rel : tUnit.getProgram().getRelations()) {
+        bool cheap = rel->getAuxiliaryArity() > 0 || rel->isNullary();
+        switch (rel->getRepresentation()) {
+            case RelationRepresentation::BRIE:
+            case RelationRepresentation::EQREL:
+            case RelationRepresentation::SETLAYOUT:
+            case RelationRepresentation::INFO: break;
+            default: cheap = true;
+        }
+        if (cheap) {
+            liveCheapRels.insert(rel->getName());
+        }
+    }
+    // rule versions: time and evaluations (tuples are not counted here)
+    visit(tUnit.getProgram(), [&](const ram::DebugInfo& dbg) {
+        std::string target;
+        visit(dbg.getStatement(), [&](const ram::Insert& ins) {
+            if (target.empty()) target = ins.getRelation();
+        });
+        liveRuleIds.emplace(&dbg, liveRuleText.size());
+        liveRuleText.emplace_back(target, dbg.getMessage());
+    });
+    liveRuleInfo.clear();
+    for (const auto& [rel, text] : liveRuleText) {
+        liveRuleInfo.push_back({rel.c_str(), text.c_str()});
+    }
+    live::registerRules(liveRuleInfo.data(), liveRuleInfo.size());
+    std::vector<live::RelSize> rels;
+    for (auto& handle : relations) {
+        if (handle == nullptr || *handle == nullptr || liveCheapRels.count((*handle)->getName()) == 0) {
+            continue;
+        }
+        RelationHandle* h = handle.get();
+        rels.push_back({(*handle)->getName(), [h]() -> std::size_t { return *h ? (*h)->size() : 0; }});
+    }
+    return std::make_unique<live::Session>(global.config().get("output-dir"), std::move(rels),
+            baseName(global.config().get("")), numOfThreads);
+}
+
 void Engine::prefetchLoads() {
     const ram::Program& program = tUnit.getProgram();
     // files written by the program are not prefetched
@@ -462,6 +520,7 @@ void Engine::prefetchLoads() {
             asyncIO.prefetch(
                     reinterpret_cast<std::size_t>(&io), rel, directives,
                     [this, rel, directives]() {
+                        live::IoScope liveIo("load", rel->getName().c_str(), liveSizeOf(rel));
                         IOSystem::getInstance()
                                 .getReader(directives, getSymbolTable(), getRecordTable())
                                 ->readAll(*rel);
@@ -498,6 +557,8 @@ void Engine::executeMain() {
     generateIR();
     assert(main != nullptr && "Executing an empty program");
 
+    // live run data (LiveStats.h); started before the loads so they are recorded
+    auto liveSession = startLive();
     asyncIO.start(numOfIOJobs, numOfThreads);
     if (asyncIO.enabled()) {
         prefetchLoads();
@@ -507,6 +568,7 @@ void Engine::executeMain() {
         Context ctxt;
         execute(main.get(), ctxt);
         asyncIO.waitAll();
+        if (liveSession) liveSession->stop();
         asyncIO.stop();
     } else {
         ProfileEventSingleton::instance().setOutputFile(global.config().get("profile"));
@@ -1413,6 +1475,7 @@ RamDomain Engine::execute(const Node* node, Context& ctxt) {
             resetIterationNumber();
 
             while (execute(shadow.getChild(), ctxt)) {
+                if (live::on()) live::iterEnd(getIterationNumber());
                 incIterationNumber();
             }
 
@@ -1437,6 +1500,12 @@ RamDomain Engine::execute(const Node* node, Context& ctxt) {
 
         CASE(DebugInfo)
             SignalHandler::instance()->setMsg(cur.getMessage().c_str());
+            if (live::on()) {
+                const auto it = liveRuleIds.find(&cur);
+                live::RuleScope<live::NoSize> liveRule(
+                        it == liveRuleIds.end() ? ~std::size_t(0) : it->second, nullptr);
+                return execute(shadow.getChild(), ctxt);
+            }
             return execute(shadow.getChild(), ctxt);
         ESAC(DebugInfo)
 
@@ -1457,7 +1526,9 @@ RamDomain Engine::execute(const Node* node, Context& ctxt) {
 #undef ESTIMATEJOINSIZE
 
         CASE(Call)
+            if (live::on()) live::stratumBegin(cur.getName().c_str());
             execute(subroutine[shadow.getSubroutineName()].get(), ctxt);
+            if (live::on()) live::stratumEnd(cur.getName().c_str());
             return true;
         ESAC(Call)
 
@@ -1482,6 +1553,7 @@ RamDomain Engine::execute(const Node* node, Context& ctxt) {
                 asyncIO.waitRelation(&rel);
                 try {
                     asyncIO.runSync(true, [&]() {
+                        live::IoScope liveIo("load", rel.getName().c_str(), liveSizeOf(&rel));
                         IOSystem::getInstance()
                                 .getReader(directive, getSymbolTable(), getRecordTable())
                                 ->readAll(rel);
@@ -1495,6 +1567,7 @@ RamDomain Engine::execute(const Node* node, Context& ctxt) {
                     // write on the IO pool; evaluation goes on
                     auto* relPtr = &rel;
                     asyncIO.submitStore(relPtr, directive, [this, relPtr, directive]() {
+                        live::IoScope liveIo("store", relPtr->getName().c_str(), liveSizeOf(relPtr));
                         IOSystem::getInstance()
                                 .getWriter(directive, getSymbolTable(), getRecordTable())
                                 ->writeAll(*relPtr);
@@ -1504,6 +1577,7 @@ RamDomain Engine::execute(const Node* node, Context& ctxt) {
                 asyncIO.checkErrors();
                 try {
                     asyncIO.runSync(false, [&]() {
+                        live::IoScope liveIo("store", rel.getName().c_str(), liveSizeOf(&rel));
                         IOSystem::getInstance()
                                 .getWriter(directive, getSymbolTable(), getRecordTable())
                                 ->writeAll(rel);
@@ -1567,6 +1641,9 @@ RamDomain Engine::execute(const Node* node, Context& ctxt) {
             asyncIO.waitRelation(getRelationHandle(shadow.getSourceId()).get());
             asyncIO.waitRelation(getRelationHandle(shadow.getTargetId()).get());
             swapRelation(shadow.getSourceId(), shadow.getTargetId());
+            if (live::on() && liveCheapRels.count(cur.getFirstRelation()) > 0) {
+                live::noteDelta(cur.getFirstRelation().c_str(), getRelationHandle(shadow.getSourceId())->size());
+            }
             return true;
         ESAC(Swap)
 

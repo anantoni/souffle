@@ -94,6 +94,8 @@ private:
 
     /** Output relations */
     std::set<std::string> storeRelations;
+    /** live run data: rule versions (target relation, text), indexed by id (LiveStats.h) */
+    std::vector<std::pair<std::string, std::string>> liveRules;
 
     /** Clears of intermediate relations that are the last statements of the program (exit purges) */
     std::set<const ram::Clear*> exitClears;

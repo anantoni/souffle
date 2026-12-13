@@ -650,6 +650,10 @@ ${TEMPLATE}
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/souffle-compile.py" CONTENT "${SOUFFLE_COMPILE_PY}")
 install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/souffle-compile.py DESTINATION bin)
 
+# live run data viewer (souffle-live.jsonl, see utility/LiveStats.h), next to souffle
+configure_file(souffle-live ${CMAKE_CURRENT_BINARY_DIR}/souffle-live COPYONLY)
+install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/souffle-live DESTINATION bin)
+
 # ---------------------------------------
 
 # FIXME: Ideally, eventually we will move these out to the "tests" subdirectory

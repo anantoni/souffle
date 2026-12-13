@@ -283,6 +283,12 @@ public:
     double spentNs() const {
         return spent[0] + spent[1];
     }
+    /** Rounds that ran plan S and plan F so far (live stats sampler; takes the site lock) */
+    void roundCounts(std::uint64_t& s, std::uint64_t& f) {
+        std::lock_guard<std::mutex> lock(mutex);
+        s = rounds[0];
+        f = rounds[1];
+    }
 
 private:
     static constexpr double margin = 0.2;      // enter an override only if 20% cheaper

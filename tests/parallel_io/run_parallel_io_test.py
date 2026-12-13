@@ -82,13 +82,17 @@ def unique_sorted_lines(path):
     return sorted(set(read_bytes(path).split(b"\n")) | {b""})
 
 
+LIVE_FILE = "souffle-live.jsonl"
+
+
 def compare_dirs(ref, other, exact=()):
     """Every file in ref must exist in other with the same lines (same bytes for `exact` names)."""
     ref, other = pathlib.Path(ref), pathlib.Path(other)
-    names = sorted(p.name for p in ref.iterdir())
-    if names != sorted(p.name for p in other.iterdir()):
-        raise TestFailure("different output files: {} vs {}".format(
-            names, sorted(p.name for p in other.iterdir())))
+    # the live run data file (LiveStats.h) holds timings, not program output
+    names = sorted(p.name for p in ref.iterdir() if p.name != LIVE_FILE)
+    other_names = sorted(p.name for p in other.iterdir() if p.name != LIVE_FILE)
+    if names != other_names:
+        raise TestFailure("different output files: {} vs {}".format(names, other_names))
     for name in names:
         if name.endswith(".parquet"):
             continue  # compared through a CSV dump

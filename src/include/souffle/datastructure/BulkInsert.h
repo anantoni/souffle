@@ -511,6 +511,15 @@ public:
         return lanes;
     }
 
+    /** Candidates buffered since the last flush, over all lanes (live stats, read between rules) */
+    std::size_t size() const {
+        std::size_t n = 0;
+        for (const auto& l : lanes) {
+            n += l.v.size() + l.pend.size();
+        }
+        return n;
+    }
+
 private:
     /** Sort the lane's candidates in rel's master order, drop repeats, keep those not in rel. */
     template <class Rel>

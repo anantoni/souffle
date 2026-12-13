@@ -22,6 +22,7 @@
 #include "interpreter/Index.h"
 #include "interpreter/Node.h"
 #include "interpreter/Relation.h"
+#include "ram/DebugInfo.h"
 #include "ram/TranslationUnit.h"
 #include "ram/analysis/Index.h"
 #include "souffle/RamTypes.h"
@@ -32,13 +33,17 @@
 #include "souffle/datastructure/SymbolTableImpl.h"
 #include "souffle/io/AsyncIO.h"
 #include "souffle/utility/ContainerUtil.h"
+#include "souffle/utility/LiveStats.h"
 #include <atomic>
 #include <cstddef>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <regex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #ifdef _OPENMP
 #include <omp.h>
@@ -203,6 +208,13 @@ private:
     SpecializedRecordTable<0, 1, 2, 3, 4, 5, 6, 7, 8, 9> recordTable;
     /** Symbol table for relations */
     VecOwn<RelationHandle> relations;
+    /** Live run data (LiveStats.h): starts the sampler; the relations with an O(1) size() */
+    std::unique_ptr<live::Session> startLive();
+    std::function<std::size_t()> liveSizeOf(RelationWrapper* rel) const;
+    std::unordered_set<std::string> liveCheapRels;
+    std::unordered_map<const ram::DebugInfo*, std::size_t> liveRuleIds;
+    std::vector<std::pair<std::string, std::string>> liveRuleText;
+    std::vector<live::RuleInfo> liveRuleInfo;
     /** Symbol table */
     SymbolTableImpl symbolTable;
     /** A cache for regexes */
