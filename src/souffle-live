@@ -1,0 +1,463 @@
+#!/usr/bin/env python3
+"""souffle-live: view the live run data of a Souffle program (souffle-live.jsonl).
+
+  souffle-live FILE-OR-DIR              refreshing terminal view (q or Ctrl-C to quit)
+  souffle-live --once FILE-OR-DIR       print one snapshot and exit
+  souffle-live --html FILE-OR-DIR       print a self-contained HTML page (data embedded)
+  souffle-live --serve PORT FILE-OR-DIR serve a live HTML page that polls the file
+
+The file is written by every compiled Souffle program and the interpreter unless
+--no-live or SOUFFLE_LIVE=0 is given: <output-dir>/souffle-live.jsonl, or SOUFFLE_LIVE_FILE.
+Python 3 standard library only.
+"""
+
+import argparse
+import http.server
+import json
+import os
+import shutil
+import sys
+import time
+
+SPARK = "▁▂▃▄▅▆▇█"
+
+
+def resolve(path):
+    if os.path.isdir(path):
+        return os.path.join(path, "souffle-live.jsonl")
+    return path
+
+
+class Run:
+    """State of one run, folded from the JSON lines (incremental: call feed() again)."""
+
+    def __init__(self, path):
+        self.path = path
+        self.pos = 0
+        self.ino = None
+        self.reset()
+
+    def reset(self):
+        self.start = {}
+        self.end = None
+        self.t = 0.0
+        self.stratum = ""
+        self.k = 0
+        self.iteration = 0
+        self.rss = 0.0
+        self.peak = 0.0
+        self.sizes = {}        # relation -> latest size
+        self.series = {}       # relation -> [(t, size)] at every sample
+        self.rss_series = []   # [(t, rss_mb)]
+        self.strata = []       # [(name, t_begin, sec or None)]
+        self.last_iter = None
+        self.ap = {}           # site -> [S, F]
+        self.io = {}           # rel -> state
+        self.maxrss = 0.0
+        self.rule_info = {}    # id -> (target relation, rule text)
+        self.rules = {}        # id -> [seconds, tuples, evaluations] (cumulative)
+        self.active = []       # [[id, seconds evaluating, iteration]]
+        self.lines = 0
+        self.pos = 0
+
+    def feed(self):
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return False
+        if self.ino is not None and (st.st_ino != self.ino or st.st_size < self.pos):
+            self.reset()   # a new run rewrote the file
+        self.ino = st.st_ino
+        with open(self.path, "rb") as f:
+            f.seek(self.pos)
+            data = f.read()
+        if not data:
+            return True
+        cut = data.rfind(b"\n")
+        if cut < 0:
+            return True
+        self.pos += cut + 1
+        for raw in data[:cut].split(b"\n"):
+            try:
+                self.line(json.loads(raw))
+            except (ValueError, KeyError, TypeError):
+                pass
+        return True
+
+    def line(self, e):
+        self.lines += 1
+        ev = e.get("ev")
+        t = e.get("t", self.t)
+        self.t = max(self.t, t)
+        if ev == "start":
+            self.reset()
+            self.lines = 1
+            self.start = e
+        elif ev == "rules":
+            for rid, rel, text in e.get("rules", []):
+                self.rule_info[str(rid)] = (rel, text)
+        elif ev == "sample":
+            self.maxrss = max(self.maxrss, e.get("maxrss_mb", 0.0))
+            self.rules.update(e.get("rules", {}))
+            if "active" in e:
+                self.active = e["active"]
+            self.stratum = e.get("s", "")
+            self.k = e.get("k", 0)
+            self.iteration = e.get("i", 0)
+            self.rss = e.get("rss_mb", 0.0)
+            self.peak = max(self.peak, self.rss)
+            self.rss_series.append((t, self.rss))
+            self.sizes.update(e.get("sizes", {}))
+            for r, n in self.sizes.items():
+                self.series.setdefault(r, []).append((t, n))
+            for site, sf in e.get("ap", {}).items():
+                self.ap[site] = sf
+        elif ev == "stratum_begin":
+            self.strata.append([e.get("s", ""), t, None])
+            self.stratum = e.get("s", "")
+        elif ev == "stratum_end":
+            for s in reversed(self.strata):
+                if s[0] == e.get("s") and s[2] is None:
+                    s[2] = e.get("sec", 0.0)
+                    break
+        elif ev == "iter":
+            self.last_iter = e
+            self.iteration = e.get("i", 0) + 1
+        elif ev == "io":
+            op = e.get("op", "")
+            self.io[e.get("rel", "?")] = (op, t, e.get("n"), e.get("sec"))
+        elif ev == "end":
+            self.end = e
+            self.peak = max(self.peak, e.get("peak_rss_mb", 0.0))
+
+    def rule_label(self, rid, width=70):
+        rel, text = self.rule_info.get(str(rid), ("?", "?"))
+        text = " ".join(text.split("in file")[0].split())
+        where = ""
+        if "in file" in self.rule_info.get(str(rid), ("", ""))[1]:
+            where = " [" + self.rule_info[str(rid)][1].rsplit("[", 1)[-1].rstrip("]").split("-")[0] + "]"
+        label = text + where
+        return label if len(label) <= width else label[:width - 1] + "\u2026"
+
+    def top_rules(self, n):
+        """[(id, secs, tuples, evals, tuples/s, flag)] by time; flag = high time, low tuples."""
+        tot_s = sum(v[0] for v in self.rules.values()) or 1e-9
+        tot_t = sum(v[1] for v in self.rules.values())
+        avg = tot_t / tot_s
+        out = []
+        for rid, (secs, tup, ev) in sorted(self.rules.items(), key=lambda kv: -kv[1][0])[:n]:
+            tps = tup / secs if secs > 0 else 0.0
+            flag = secs >= 0.05 * tot_s and secs >= 0.5 and tps < 0.05 * avg
+            out.append((rid, secs, tup, ev, tps, flag, secs / tot_s))
+        return out
+
+    def rate(self, rel, window=5.0):
+        """Tuples per second over the last `window` seconds of samples."""
+        s = self.series.get(rel, [])
+        if len(s) < 2:
+            return 0.0
+        t1, n1 = s[-1]
+        j = len(s) - 1
+        while j > 0 and t1 - s[j - 1][0] <= window:
+            j -= 1
+        if j == len(s) - 1:
+            j -= 1
+        t0, n0 = s[j]
+        return (n1 - n0) / (t1 - t0) if t1 > t0 else 0.0
+
+
+def spark(values, width):
+    if not values:
+        return ""
+    if len(values) > width:
+        step = len(values) / width
+        values = [values[min(len(values) - 1, int((i + 1) * step) - 1)] for i in range(width)]
+    lo, hi = min(values), max(values)
+    if hi == lo:
+        return SPARK[0 if hi == 0 else 3] * len(values)
+    return "".join(SPARK[int((v - lo) / (hi - lo) * (len(SPARK) - 1))] for v in values)
+
+
+def human(n):
+    n = float(n)
+    for unit in ("", "k", "M", "G", "T"):
+        if abs(n) < 1000:
+            return ("%.0f%s" % (n, unit)) if unit == "" else ("%.1f%s" % (n, unit))
+        n /= 1000
+    return "%.1fP" % n
+
+
+def snapshot(run, top=20, show_temp=False, rules_top=10):
+    cols = shutil.get_terminal_size((120, 40)).columns
+    out = []
+    st = run.start
+    state = "finished" if run.end else "running"
+    if run.start and not run.end and st.get("pid"):
+        try:
+            os.kill(st["pid"], 0)
+        except ProcessLookupError:
+            state = "stopped (no end line)"
+        except PermissionError:
+            pass
+    age = time.time() - os.stat(run.path).st_mtime if os.path.exists(run.path) else 0
+    out.append("souffle-live  %s  program %s  jobs %s  %s" % (
+        run.path, st.get("program", "?"), st.get("jobs", "?"), state))
+    out.append("elapsed %.1f s   stratum %s (#%d)   iteration %d   RSS %.0f MB (max %.0f)   file age %.1f s" % (
+        run.t, run.stratum or "-", run.k, run.iteration, run.rss, max(run.peak, run.maxrss), age))
+    if run.active and not run.end:
+        out.append("active now: " + "; ".join("%s (%.1fs, it %d)" % (run.rule_label(a[0], 60), a[1], a[2])
+                                              for a in sorted(run.active, key=lambda a: -a[1])[:4]))
+    if run.last_iter:
+        d = run.last_iter.get("delta", {})
+        if d:
+            parts = sorted(d.items(), key=lambda kv: -kv[1])[:4]
+            out.append("last iteration %d of %s: delta %s" % (
+                run.last_iter.get("i", 0), run.last_iter.get("s", ""),
+                ", ".join("%s %s" % (k.replace("@delta_", ""), human(v)) for k, v in parts)))
+    loading = [r for r, v in run.io.items() if v[0].endswith("_begin")]
+    if loading:
+        out.append("io in progress: %s" % ", ".join(sorted(loading)[:8]))
+    if run.ap:
+        s = sum(v[0] for v in run.ap.values())
+        f = sum(v[1] for v in run.ap.values())
+        out.append("autoplan: %d sites, rounds S %d F %d" % (len(run.ap), s, f))
+    rels = [r for r in run.sizes if show_temp or not r.startswith("@")]
+    rels.sort(key=lambda r: -run.sizes[r])
+    namew = min(40, max([8] + [len(r) for r in rels[:top]]))
+    sparkw = max(10, cols - namew - 34)
+    out.append("")
+    out.append("%-*s %10s %12s  %s" % (namew, "relation", "size", "growth/s", "size over time"))
+    for r in rels[:top]:
+        vals = [n for _, n in run.series.get(r, [])]
+        out.append("%-*s %10s %12s  %s" % (namew, r[:namew], human(run.sizes[r]), human(run.rate(r)),
+                                          spark(vals, sparkw)))
+    if run.rules:
+        out.append("")
+        out.append("top rules by time so far (! = high time, few tuples)")
+        out.append("%7s %6s %10s %10s %7s  %s" % ("sec", "share", "tuples", "tuples/s", "evals", "rule"))
+        for rid, secs, tup, ev, tps, flag, share in run.top_rules(rules_top):
+            out.append("%7.2f %5.1f%% %10s %10s %7d %s%s" % (secs, 100 * share, human(tup), human(tps), ev,
+                                                     "!" if flag else " ", run.rule_label(rid, max(20, cols - 48))))
+    out.append("")
+    out.append("RSS  %s" % spark([v for _, v in run.rss_series], max(10, cols - 6)))
+    done = [s for s in run.strata if s[2] is not None]
+    if done:
+        slow = sorted(done, key=lambda s: -s[2])[:5]
+        out.append("slowest strata: " + ", ".join("%s %.1fs" % (s[0], s[2]) for s in slow))
+    if run.end:
+        out.append("end: %.1f s, peak RSS %.0f MB, %d events (%d dropped)" % (
+            run.end.get("t", 0), run.peak, run.end.get("events", 0), run.end.get("dropped", 0)))
+    return "\n".join(out)
+
+
+def terminal(path, interval, top, show_temp):
+    run = Run(path)
+    try:
+        while True:
+            run.feed()
+            text = snapshot(run, top, show_temp) if run.start else "waiting for %s ..." % path
+            sys.stdout.write("\x1b[H\x1b[2J" + text + "\n")
+            sys.stdout.flush()
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        pass
+
+
+HTML = r"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>souffle-live</title>
+<style>
+body{font:13px/1.4 system-ui,sans-serif;margin:16px;background:#fff;color:#222}
+@media (prefers-color-scheme:dark){body{background:#16181c;color:#ddd}canvas{background:#1d2026}}
+h1{font-size:16px;margin:0 0 6px}#hdr{margin-bottom:10px;white-space:pre}
+canvas{border:1px solid #8884;width:100%;height:420px}
+table{border-collapse:collapse;margin-top:10px}td,th{padding:2px 8px;text-align:right}td:first-child,th:first-child{text-align:left}
+.sw{display:inline-block;width:10px;height:10px;margin-right:6px}
+label{margin-right:12px}
+</style></head><body>
+<h1>souffle-live</h1><div id="hdr"></div>
+<div><label><input type="checkbox" id="log" checked> log scale</label>
+<label><input type="checkbox" id="temp"> show @delta/@new</label>
+<label>top <input type="number" id="top" value="12" min="1" max="60" style="width:4em"></label></div>
+<canvas id="c" width="1400" height="420"></canvas>
+<canvas id="m" width="1400" height="120" style="height:120px;margin-top:6px"></canvas>
+<div style="display:flex;gap:24px;flex-wrap:wrap"><table id="tab"></table><div><div id="act"></div><table id="rules"></table></div></div>
+<script>
+"use strict";
+const EMBED = __EMBED__;
+const POLL = __POLL__;
+let run = null, offset = 0, buf = "";
+function fresh(){return {start:{},end:null,t:0,s:"",k:0,i:0,rss:0,peak:0,maxrss:0,sizes:{},series:{},rssS:[],strata:[],ap:{},ruleInfo:{},rules:{},active:[]};}
+function feed(e){
+  const t = e.t || 0; run.t = Math.max(run.t, t);
+  switch(e.ev){
+  case "start": run = fresh(); run.start = e; break;
+  case "rules": for (const [id, rel, text] of e.rules || []) run.ruleInfo[id] = [rel, text]; break;
+  case "sample":
+    run.s = e.s; run.k = e.k; run.i = e.i; run.rss = e.rss_mb; run.peak = Math.max(run.peak, e.rss_mb);
+    run.rssS.push([t, e.rss_mb]);
+    Object.assign(run.sizes, e.sizes || {});
+    for (const r in run.sizes) (run.series[r] = run.series[r] || []).push([t, run.sizes[r]]);
+    Object.assign(run.ap, e.ap || {});
+    Object.assign(run.rules, e.rules || {});
+    if (e.active) run.active = e.active;
+    run.maxrss = Math.max(run.maxrss, e.maxrss_mb || 0);
+    break;
+  case "stratum_begin": run.strata.push([e.s, t, null]); break;
+  case "stratum_end": for (let j = run.strata.length - 1; j >= 0; j--) if (run.strata[j][0] === e.s && run.strata[j][2] === null) { run.strata[j][2] = e.sec; break; } break;
+  case "iter": run.i = e.i + 1; break;
+  case "end": run.end = e; break;
+  }
+}
+function ingest(text){
+  buf += text; const cut = buf.lastIndexOf("\n"); if (cut < 0) return;
+  for (const l of buf.slice(0, cut).split("\n")) { if (!l) continue; try { feed(JSON.parse(l)); } catch (x) {} }
+  buf = buf.slice(cut + 1);
+}
+function human(n){const u=["","k","M","G","T"];let i=0;while(Math.abs(n)>=1000&&i<4){n/=1000;i++;}return i?n.toFixed(1)+u[i]:String(Math.round(n));}
+function color(i){return "hsl("+((i*137.5)%360)+",65%,50%)";}
+function draw(){
+  if (!run) return;
+  const st = run.start, temp = document.getElementById("temp").checked, logs = document.getElementById("log").checked;
+  const top = +document.getElementById("top").value || 12;
+  document.getElementById("hdr").textContent =
+    "program " + (st.program||"?") + "   jobs " + (st.jobs||"?") + "   " + (run.end ? "finished" : "running") +
+    "\nelapsed " + run.t.toFixed(1) + " s   stratum " + (run.s||"-") + " (#" + run.k + ")   iteration " + run.i +
+    "   RSS " + run.rss.toFixed(0) + " MB (max " + Math.max(run.peak, run.maxrss).toFixed(0) + ")";
+  const rels = Object.keys(run.sizes).filter(r => temp || r[0] !== "@").sort((a,b) => run.sizes[b]-run.sizes[a]).slice(0, top);
+  const c = document.getElementById("c"), g = c.getContext("2d"), W = c.width, H = c.height, L = 60, B = 24;
+  g.clearRect(0,0,W,H); g.font = "11px sans-serif"; g.fillStyle = g.strokeStyle = "#888";
+  let ymax = 1; for (const r of rels) ymax = Math.max(ymax, run.sizes[r]);
+  const tmax = Math.max(run.t, 1e-3);
+  const y = v => { const f = logs ? Math.log10(1+v)/Math.log10(1+ymax) : v/ymax; return H-B-f*(H-B-10); };
+  const x = t => L + t/tmax*(W-L-10);
+  g.beginPath(); g.moveTo(L,10); g.lineTo(L,H-B); g.lineTo(W-10,H-B); g.stroke();
+  for (let k = 0; k <= 4; k++) { const v = logs ? Math.pow(1+ymax, k/4)-1 : ymax*k/4; g.fillText(human(v), 4, y(v)+4); }
+  for (let k = 0; k <= 5; k++) { const t = tmax*k/5; g.fillText(t.toFixed(1)+"s", x(t)-12, H-6); }
+  rels.forEach((r, i) => { const s = run.series[r] || []; g.strokeStyle = color(i); g.lineWidth = 1.6; g.beginPath();
+    s.forEach(([t,v], j) => j ? g.lineTo(x(t), y(v)) : g.moveTo(x(t), y(v))); g.stroke(); });
+  const m = document.getElementById("m"), h = m.getContext("2d"), MH = m.height;
+  h.clearRect(0,0,W,MH); h.font = "11px sans-serif"; h.fillStyle = h.strokeStyle = "#888";
+  const rmax = Math.max(1, run.peak);
+  h.fillText("RSS " + run.rss.toFixed(0) + " MB", 4, 14);
+  h.strokeStyle = "#c63"; h.beginPath();
+  run.rssS.forEach(([t,v], j) => { const px = x(t), py = MH-4-(v/rmax)*(MH-20); j ? h.lineTo(px,py) : h.moveTo(px,py); }); h.stroke();
+  let rows = "<tr><th>relation</th><th>size</th><th>growth/s (5 s)</th></tr>";
+  rels.forEach((r, i) => { const s = run.series[r] || []; let rate = 0;
+    if (s.length > 1) { const [t1,n1] = s[s.length-1]; let j = s.length-2; while (j > 0 && t1 - s[j-1][0] <= 5) j--; const [t0,n0] = s[j]; rate = t1 > t0 ? (n1-n0)/(t1-t0) : 0; }
+    const esc = r.replace(/[&<>]/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;"})[ch]);
+    rows += "<tr><td><span class=sw style=\"background:"+color(i)+"\"></span>"+esc+"</td><td>"+human(run.sizes[r])+"</td><td>"+human(rate)+"</td></tr>"; });
+  document.getElementById("tab").innerHTML = rows;
+  const esc = x => String(x).replace(/[&<>]/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;"})[ch]);
+  const label = id => { const ri = run.ruleInfo[id] || ["?", "?"]; const t = ri[1].split("in file"); const l = t[0].replace(/\s+/g, " ").trim();
+    const w = t.length > 1 ? " [" + t[1].split("[").pop().split("-")[0] + "]" : ""; return (l.length > 90 ? l.slice(0, 89) + "\u2026" : l) + w; };
+  document.getElementById("act").innerHTML = run.end || !run.active.length ? "" :
+    "<b>active now:</b> " + run.active.slice().sort((a,b) => b[1]-a[1]).slice(0, 5).map(a => esc(label(a[0])) + " (" + a[1].toFixed(1) + " s, it " + a[2] + ")").join("; ");
+  const ids = Object.keys(run.rules); let totS = 0, totT = 0;
+  for (const id of ids) { totS += run.rules[id][0]; totT += run.rules[id][1]; }
+  const avg = totT / Math.max(totS, 1e-9);
+  let rr = ids.length ? "<tr><th>rule (top by time; ! = high time, few tuples)</th><th>sec</th><th>share</th><th>tuples</th><th>tuples/s</th><th>evals</th></tr>" : "";
+  ids.sort((a,b) => run.rules[b][0]-run.rules[a][0]).slice(0, 15).forEach(id => { const [sec, tup, ev] = run.rules[id]; const tps = sec > 0 ? tup/sec : 0;
+    const flag = sec >= 0.05*totS && sec >= 0.5 && tps < 0.05*avg;
+    rr += "<tr><td title=\"" + esc((run.ruleInfo[id]||["",""])[1]) + "\">" + (flag ? "<b>!</b> " : "") + esc(label(id)) + "</td><td>" + sec.toFixed(2) + "</td><td>" + (100*sec/Math.max(totS,1e-9)).toFixed(1) + "%</td><td>" + human(tup) + "</td><td>" + human(tps) + "</td><td>" + ev + "</td></tr>"; });
+  document.getElementById("rules").innerHTML = rr;
+}
+async function poll(){
+  try {
+    const r = await fetch("data?from=" + offset, {cache: "no-store"});
+    const restart = r.headers.get("X-Restart") === "1";
+    if (restart) { run = fresh(); offset = 0; buf = ""; }
+    const text = await r.text();
+    offset = +(r.headers.get("X-Offset") || offset);
+    ingest(text); draw();
+  } catch (x) {}
+  setTimeout(poll, POLL);
+}
+for (const id of ["log","temp","top"]) document.getElementById(id).addEventListener("input", draw);
+run = fresh();
+if (EMBED !== null) { ingest(EMBED); draw(); } else { poll(); }
+</script></body></html>
+"""
+
+
+def html_page(embed_text, poll_ms=1000):
+    embed = "null" if embed_text is None else json.dumps(embed_text).replace("</", "<\\/")
+    return HTML.replace("__EMBED__", embed).replace("__POLL__", str(int(poll_ms)))
+
+
+def serve(port, path, bind):
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            if self.path.startswith("/data"):
+                frm = 0
+                if "from=" in self.path:
+                    try:
+                        frm = int(self.path.split("from=", 1)[1].split("&")[0])
+                    except ValueError:
+                        frm = 0
+                restart = "0"
+                try:
+                    size = os.path.getsize(path)
+                    if frm > size:
+                        frm, restart = 0, "1"
+                    with open(path, "rb") as f:
+                        f.seek(frm)
+                        data = f.read()
+                    cut = data.rfind(b"\n") + 1
+                    data = data[:cut]
+                except OSError:
+                    data = b""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Offset", str(frm + len(data)))
+                self.send_header("X-Restart", restart)
+                self.end_headers()
+                self.wfile.write(data)
+            elif self.path in ("/", "/index.html"):
+                body = html_page(None).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_error(404)
+
+    httpd = http.server.ThreadingHTTPServer((bind, port), Handler)
+    print("serving %s on http://%s:%d/" % (path, bind, port), file=sys.stderr)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+def main():
+    ap = argparse.ArgumentParser(description="View a Souffle live run file (souffle-live.jsonl).")
+    ap.add_argument("path", help="souffle-live.jsonl or the output directory that holds it")
+    ap.add_argument("--html", action="store_true", help="print a self-contained HTML page to stdout")
+    ap.add_argument("--serve", type=int, metavar="PORT", help="serve a live HTML page on PORT")
+    ap.add_argument("--bind", default="127.0.0.1", help="address for --serve (default 127.0.0.1)")
+    ap.add_argument("--once", action="store_true", help="print one terminal snapshot and exit")
+    ap.add_argument("--top", type=int, default=20, help="relations shown (default 20)")
+    ap.add_argument("--temp", action="store_true", help="also show @delta/@new relations")
+    ap.add_argument("--interval", type=float, default=1.0, help="terminal refresh seconds")
+    a = ap.parse_args()
+    path = resolve(a.path)
+    if a.serve:
+        serve(a.serve, path, a.bind)
+    elif a.html:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            sys.stdout.write(html_page(f.read()))
+    elif a.once:
+        run = Run(path)
+        if not run.feed():
+            sys.exit("souffle-live: cannot read %s" % path)
+        print(snapshot(run, a.top, a.temp))
+    else:
+        terminal(path, a.interval, a.top, a.temp)
+
+
+if __name__ == "__main__":
+    main()

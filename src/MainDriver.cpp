@@ -803,6 +803,7 @@ std::vector<MainOption> getMainOptions() {
       {"magic-transform-exclude", nextOptChar++, "RELATIONS", "", false,
           "Disable magic set transformation changes on the given relations. Overrides "
           "`magic-transform`. Implies `inline-exclude` for the given relations."},
+      {"no-live", nextOptChar++, "", "", false, "Do not record live run data (<output-dir>/souffle-live.jsonl)."},
       {"no-preprocessor", nextOptChar++, "", "", false,
           "Do not use a C preprocessor."},
       {"no-warn", 'w', "", "", false,

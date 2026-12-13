@@ -259,6 +259,35 @@ std::string raw_str(const std::string& str) {
     }
 }
 
+namespace {
+/** Whether the generated type of a relation has an O(1) size() (B-tree count or nullary) */
+bool liveSizeCheap(const ram::Relation& rel) {
+    if (rel.getAuxiliaryArity() > 0 || rel.isNullary()) {
+        return true;
+    }
+    switch (rel.getRepresentation()) {
+        case RelationRepresentation::BRIE:
+        case RelationRepresentation::EQREL:
+        case RelationRepresentation::SETLAYOUT:
+        case RelationRepresentation::INFO: return false;
+        default: return true;
+    }
+}
+
+/** Live load/store events around one read or write of a relation (LiveStats.h) */
+std::string liveIoScope(const char* kind, const std::string& rel, const std::string& ptr, bool cheapSize) {
+    std::string code = "souffle::live::IoScope liveIo(\"";
+    code += kind;
+    code += "\", " + raw_str(rel) + ", ";
+    if (cheapSize) {
+        code += "[liveRel = " + ptr + "]() -> std::size_t { return liveRel->size(); }";
+    } else {
+        code += "nullptr";
+    }
+    return code + ");\n";
+}
+}  // namespace
+
 void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
     class CodeEmitter : public ram::Visitor<void, Node const, std::ostream&> {
         using ram::Visitor<void, Node const, std::ostream&>::visit_;
@@ -1470,6 +1499,10 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 out << R"_(directiveMap["fact-dir"] = inputDirectory;)_";
                 out << "}\n";
                 out << "asyncIO.runSync(true, [&]() {\n";
+                if (!glb.config().has("no-live")) {
+                    out << liveIoScope("load", io.getRelation(), "&*" + relName,
+                            liveSizeCheap(*synthesiser.lookup(io.getRelation())));
+                }
                 out << "IOSystem::getInstance().getReader(";
                 out << "directiveMap, symTable, recordTable";
                 out << ")->readAll(*" << relName;
@@ -1496,12 +1529,20 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 out << "if (asyncIO.enabled() && AsyncIO::deferrable(directiveMap)) {\n";
                 out << "auto* relPtr = &*" << relName << ";\n";
                 out << "asyncIO.submitStore(relPtr, directiveMap, [this, relPtr, directiveMap]() {\n";
+                if (!glb.config().has("no-live")) {
+                    out << liveIoScope("store", io.getRelation(), "relPtr",
+                            liveSizeCheap(*synthesiser.lookup(io.getRelation())));
+                }
                 out << "IOSystem::getInstance().getWriter(directiveMap, symTable, recordTable)"
                        "->writeAll(*relPtr);\n";
                 out << "});\n";
                 out << "} else {\n";
                 out << "asyncIO.checkErrors();\n";
                 out << "asyncIO.runSync(false, [&]() {\n";
+                if (!glb.config().has("no-live")) {
+                    out << liveIoScope("store", io.getRelation(), "&*" + relName,
+                            liveSizeCheap(*synthesiser.lookup(io.getRelation())));
+                }
                 out << "IOSystem::getInstance().getWriter(";
                 out << "directiveMap, symTable, recordTable";
                 out << ")->writeAll(*" << relName << ");\n";
@@ -2016,6 +2057,48 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
          */
         void emitRuleGroup(const std::vector<RuleTask>& group, std::ostream& out) {
             out << "{\n";
+            // live run data: the group is timed once per run (one clock read before, one after
+            // its flushes) and each distinct target is sized once before and once after; each
+            // member gets an equal time share, 1 evaluation and its share of its target's growth
+            const bool live = !glb.config().has("no-live");
+            // per member with a live id: (id, index of its target in liveTargets or -1)
+            std::vector<std::pair<std::size_t, int>> liveMembers;
+            std::vector<std::string> liveTargets;  // distinct countable targets
+            std::vector<std::size_t> liveTargetUses;
+            if (live) {
+                for (std::size_t k = 0; k < group.size(); k++) {
+                    if (group[k].dbg == nullptr) {
+                        continue;
+                    }
+                    std::size_t liveId = 0;
+                    const std::string target = liveRuleTarget(group[k].dbg->getMessage(), *group[k].query, liveId);
+                    int ti = -1;
+                    if (target.rfind("static_cast", 0) != 0) {
+                        auto it = std::find(liveTargets.begin(), liveTargets.end(), target);
+                        ti = static_cast<int>(it - liveTargets.begin());
+                        if (it == liveTargets.end()) {
+                            liveTargets.push_back(target);
+                            liveTargetUses.push_back(0);
+                        }
+                        liveTargetUses[ti]++;
+                    }
+                    liveMembers.emplace_back(liveId, ti);
+                }
+            }
+            if (!liveMembers.empty()) {
+                out << "const std::int64_t liveGroup = souffle::live::groupBegin();\n";
+                if (!liveTargets.empty()) {
+                    out << "std::size_t liveN0[" << liveTargets.size() << "] = {};\n";
+                }
+                out << "if (liveGroup != 0) {\n";
+                for (std::size_t j = 0; j < liveTargets.size(); j++) {
+                    out << "liveN0[" << j << "] = souffle::live::sizeOf(" << liveTargets[j] << ");\n";
+                }
+                for (const auto& [liveId, ti] : liveMembers) {
+                    out << "souffle::live::memberBegin(" << liveId << ", liveGroup);\n";
+                }
+                out << "}\n";
+            }
             out << "souffle::RuleGroup ruleGroup;\n";
             // query buffers of serial rules: declared here, flushed after the group's region
             std::vector<std::pair<std::string, std::string>> groupFlushes;  // (relation, buffer)
@@ -2085,6 +2168,19 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     out << bs->field << ".endQuery();\n";
                     schedNote("batch-skip queries in groups");
                 }
+            }
+            if (!liveMembers.empty()) {
+                out << "if (liveGroup != 0) {\nconst std::int64_t liveShare = souffle::live::groupShare(liveGroup, "
+                    << liveMembers.size() << ");\n";
+                for (std::size_t j = 0; j < liveTargets.size(); j++) {
+                    out << "const std::size_t liveD" << j << " = souffle::live::grown(" << liveTargets[j]
+                        << ", liveN0[" << j << "]) / " << liveTargetUses[j] << ";\n";
+                }
+                for (const auto& [liveId, ti] : liveMembers) {
+                    out << "souffle::live::memberEnd(" << liveId << ", liveShare, "
+                        << (ti < 0 ? std::string("0") : "liveD" + std::to_string(ti)) << ");\n";
+                }
+                out << "}\n";
             }
             out << "}\n";
         }
@@ -2436,6 +2532,9 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             }
             dispatch(loop.getBody(), out);
             loopDepth--;
+            if (!glb.config().has("no-live")) {
+                out << "if (souffle::live::on()) souffle::live::iterEnd(iter);\n";
+            }
             out << "iter++;\n";
             out << "}\n";
             out << "iter = 0;\n";
@@ -2474,6 +2573,11 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     synthesiser.getRelationName(synthesiser.lookup(swap.getSecondRelation()));
 
             out << "std::swap(" << deltaKnowledge << ", " << newKnowledge << ");\n";
+            if (!glb.config().has("no-live") &&
+                    liveSizeCheap(*synthesiser.lookup(swap.getFirstRelation()))) {
+                out << "if (souffle::live::on()) souffle::live::noteDelta("
+                    << raw_str(swap.getFirstRelation()) << ", " << deltaKnowledge << "->size());\n";
+            }
             if (auto streams = synthesiser.streamSwaps.find(&swap); streams != synthesiser.streamSwaps.end()) {
                 // streamed outputs: this round's new tuples
                 out << "try {\n";
@@ -2521,7 +2625,16 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             PRINT_BEGIN_COMMENT(out);
             out << "{\n";
             out << " std::vector<RamDomain> args, ret;\n";
+            const bool live = !glb.config().has("no-live");
+            if (live) {
+                out << "if (souffle::live::on()) souffle::live::stratumBegin(" << raw_str(call.getName())
+                    << ");\n";
+            }
             out << synthesiser.convertStratumIdent(call.getName()) << ".run(args, ret);\n";
+            if (live) {
+                out << "if (souffle::live::on()) souffle::live::stratumEnd(" << raw_str(call.getName())
+                    << ");\n";
+            }
             out << "}\n";
             PRINT_END_COMMENT(out);
         }
@@ -2564,14 +2677,55 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             PRINT_END_COMMENT(out);
         }
 
+        /**
+         * Live run data: registers a rule version and returns the pointer the live hooks count
+         * tuples on (LiveStats.h): its insert buffer, its target relation if its size is cheap,
+         * else a null NoSize pointer (time and evaluations only).
+         */
+        std::string liveRuleTarget(const std::string& message, const Node& stmt, std::size_t& id) {
+            std::string target;
+            std::string buffer;
+            visit(stmt, [&](const Insert& ins) {
+                if (target.empty()) {
+                    target = ins.getRelation();
+                    if (auto it = bufferedInserts.find(&ins); it != bufferedInserts.end()) {
+                        buffer = it->second;
+                    }
+                }
+            });
+            id = synthesiser.liveRules.size();
+            synthesiser.liveRules.emplace_back(target, message);
+            if (!buffer.empty()) {
+                // insert buffer (flushed after the rule): count the candidates it received
+                return "&" + buffer;
+            }
+            if (!target.empty() && liveSizeCheap(*synthesiser.lookup(target))) {
+                return "&*" + synthesiser.getRelationName(synthesiser.lookup(target));
+            }
+            return "static_cast<const souffle::live::NoSize*>(nullptr)";
+        }
+
         void visit_(type_identity<DebugInfo>, const DebugInfo& dbg, std::ostream& out) override {
             PRINT_BEGIN_COMMENT(out);
             out << "signalHandler->setMsg(";
             out << raw_str(dbg.getMessage());
             out << ");\n";
 
+            // live run data: time and tuples of this rule version (LiveStats.h); plain values, no
+            // scope object (no cleanup path in the generated function)
+            const bool live = !glb.config().has("no-live");
+            std::string liveTarget;
+            if (live) {
+                std::size_t id = 0;
+                liveTarget = liveRuleTarget(dbg.getMessage(), dbg.getStatement(), id);
+                out << "{const auto liveRule = souffle::live::ruleBegin(" << id << ", " << liveTarget << ");\n";
+            }
+
             // insert statements of the rule
             dispatch(dbg.getStatement(), out);
+            if (live) {
+                out << "souffle::live::ruleEnd(liveRule, " << liveTarget << ");}\n";
+            }
             PRINT_END_COMMENT(out);
         }
 
@@ -4834,6 +4988,11 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
 
     db.addGlobalInclude("\"souffle/utility/MiscUtil.h\"");
     db.addGlobalInclude("\"souffle/io/AsyncIO.h\"");
+    if (!glb.config().has("no-live")) {
+        // live run data (LiveStats.h); --no-live generates no hooks
+        db.addGlobalInclude(glb.config().has("autoplan") ? "\"souffle/utility/LiveAutoPlan.h\""
+                                                         : "\"souffle/utility/LiveStats.h\"");
+    }
     if (glb.config().has("profile") || glb.config().has("live-profile")) {
         db.addGlobalInclude("\"souffle/profile/Logger.h\"");
         db.addGlobalInclude("\"souffle/profile/ProfileEvent.h\"");
@@ -5347,6 +5506,28 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
         runFunction.body() << "signalHandler->enableLogging();\n";
     }
 
+    // live run data (LiveStats.h): sizes of the relations with an O(1) size(), sampled by a
+    // background thread; the program starts it only when run standalone (main) and not disabled
+    const bool liveOn = !glb.config().has("no-live");
+    if (liveOn) {
+        auto& body = runFunction.body();
+        body << "std::unique_ptr<souffle::live::Session> liveSession;\n";
+        body << "if (souffle::live::allowed()) {\n";
+        body << "liveRegisterRules();\n";
+        body << "std::vector<souffle::live::RelSize> liveRels;\n";
+        for (auto rel : prog.getRelations()) {
+            if (!liveSizeCheap(*rel)) {
+                continue;
+            }
+            body << "liveRels.push_back({" << raw_str(rel->getName()) << ", [this]() -> std::size_t { return "
+                 << getRelationName(*rel) << "->size(); }});\n";
+        }
+        body << "liveSession = std::make_unique<souffle::live::Session>(outputDirectory, std::move(liveRels), "
+             << raw_str(baseName(glb.config().get(""))) << ", getNumThreads()"
+             << (glb.config().has("autoplan") ? ", souffle::live::autoplanCounts()" : "") << ");\n";
+        body << "}\n";
+    }
+
     // parallel IO (--io-jobs): start the IO threads and queue all loads
     {
         auto printDirectives = [&](std::ostream& out, const std::map<std::string, std::string>& registry) {
@@ -5421,6 +5602,8 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
             body << "auto* relPtr = &*" << relName << ";\n";
             body << "asyncIO.prefetch(" << loadIds.at(io) << ", relPtr, directiveMap, "
                  << "[this, relPtr, directiveMap]() {\n"
+                 << (glb.config().has("no-live") ? std::string() : liveIoScope("load", io->getRelation(), "relPtr",
+                                     liveSizeCheap(*lookup(io->getRelation()))))
                  << "IOSystem::getInstance().getReader(directiveMap, symTable, recordTable)"
                  << "->readAll(*relPtr);\n"
                  << "}, " << raw_str(io->getRelation()) << ");}\n";
@@ -5456,6 +5639,9 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
     emitCode(runFunction.body(), prog.getMain());
     // join pending parallel IO (stores still being written)
     runFunction.body() << "asyncIO.waitAll();\n";
+    if (liveOn) {
+        runFunction.body() << "if (liveSession) liveSession->stop();\n";
+    }
     // frozen lookups end with the run (the interface may change the relations afterwards)
     for (const auto& r : frozenRels) {
         runFunction.body() << getRelationName(lookup(r)) << "->frozenDrop();\n";
@@ -5689,6 +5875,21 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
     factory_hook << "#endif\n";
     factory_hook << "} // namespace souffle\n";
 
+    if (!glb.config().has("no-live")) {
+        // the rule versions met while emitting the code (DebugInfo), for the live data header
+        GenFunction& reg = mainClass.addFunction("liveRegisterRules", Visibility::Private);
+        reg.setRetType("void");
+        if (liveRules.empty()) {
+            reg.body() << "souffle::live::registerRules(nullptr, 0);\n";
+        } else {
+            reg.body() << "static const souffle::live::RuleInfo table[] = {\n";
+            for (const auto& [rel, text] : liveRules) {
+                reg.body() << "{" << raw_str(rel) << ", " << raw_str(text) << "},\n";
+            }
+            reg.body() << "};\n";
+            reg.body() << "souffle::live::registerRules(table, " << liveRules.size() << ");\n";
+        }
+    }
     hook << "\n#ifndef __EMBEDDED_SOUFFLE__\n";
     hook << "#include \"souffle/CompiledOptions.h\"\n";
 
@@ -5713,6 +5914,10 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
     }
     hook << ");\n";
 
+    if (!glb.config().has("no-live")) {
+        // live run data on unless --no-live (removed before parsing) or SOUFFLE_LIVE=0
+        hook << "argc = souffle::live::stripArgs(argc, argv);\n";
+    }
     hook << "if (!opt.parse(argc,argv)) return 1;\n";
 
     const std::string qualifiedClass =
