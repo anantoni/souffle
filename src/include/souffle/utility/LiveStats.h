@@ -62,9 +62,23 @@
 namespace souffle::live {
 
 /** A relation the sampler reports: its name and an O(1) size reader */
+/** O(1) size of a relation object of type T, through a plain function pointer (generated code:
+ *  one instantiation per relation type, not one std::function per relation) */
+template <typename T>
+std::size_t sizeThunk(const void* obj) {
+    return static_cast<const T*>(obj)->size();
+}
+
+/** A relation the sampler reports: its name and an O(1) size reader (std::function, or an
+ *  object with a sizeThunk) */
 struct RelSize {
     std::string name;
     std::function<std::size_t()> size;
+    const void* obj = nullptr;
+    std::size_t (*fn)(const void*) = nullptr;
+    std::size_t get() const {
+        return fn != nullptr ? fn(obj) : size();
+    }
 };
 
 /** One rule version of the program: its target relation and its text */
@@ -533,14 +547,21 @@ struct IoScope {
     const char* kind;
     const char* rel;
     std::function<std::size_t()> size;
+    const void* obj = nullptr;
+    std::size_t (*fn)(const void*) = nullptr;
     double t0 = 0;
     bool active;
     IoScope(const char* kind, const char* rel, std::function<std::size_t()> size)
             : kind(kind), rel(rel), size(std::move(size)), active(on()) {
         if (active) t0 = ioBegin(kind, rel);
     }
+    /** generated code: size through a sizeThunk (obj nullptr: no size) */
+    IoScope(const char* kind, const char* rel, const void* obj, std::size_t (*fn)(const void*))
+            : kind(kind), rel(rel), obj(obj), fn(fn), active(on()) {
+        if (active) t0 = ioBegin(kind, rel);
+    }
     ~IoScope() {
-        if (active && on()) ioEnd(kind, rel, size ? size() : 0, t0);
+        if (active && on()) ioEnd(kind, rel, fn != nullptr ? fn(obj) : (size ? size() : 0), t0);
     }
 };
 
@@ -697,7 +718,7 @@ private:
         l += ",\"sizes\":{";
         bool first = true;
         for (std::size_t i = 0; i < rels.size(); i++) {
-            const std::size_t n = rels[i].size();
+            const std::size_t n = rels[i].get();
             if (!full && n == last[i]) continue;
             last[i] = n;
             if (!first) l += ',';
