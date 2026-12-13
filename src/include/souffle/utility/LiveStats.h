@@ -482,8 +482,10 @@ inline void stratumEnd(const char* name) {
     s.stratum.store("", std::memory_order_relaxed);
 }
 
-/** After a swap: the delta relation now holds the tuples new in this iteration */
+/** After a swap: the delta relation now holds the tuples new in this iteration (empty deltas
+ *  are left out of the iteration event: they made most of the file in long fixpoints) */
 inline void noteDelta(const char* name, std::size_t n) {
+    if (n == 0) return;
     auto& s = detail::state();
     std::lock_guard<std::mutex> lock(s.serial);
     if (s.pendingCount++ > 0) s.pendingDelta += ',';
