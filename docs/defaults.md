@@ -13,6 +13,7 @@ measured with (it used to need `--parallel-merge --autoplan` when compiling and
 | parallel merge of new tuples into full relations | on | `--no-parallel-merge` |
 | IO threads (docs/parallel-io.md) | `--io-jobs`, else `SOUFFLE_IO_JOBS`, else the number of evaluation threads (`-j`) | `--io-jobs=1` or `SOUFFLE_IO_JOBS=1` |
 | replacement allocator, installed compiler only | `souffle-compile.py` links `<prefix>/lib/souffle-malloc/libsouffle-malloc.so` (or `.a`) when that file exists and `SOUFFLE_MALLOC` is unset | `SOUFFLE_MALLOC=none` |
+| link-time optimisation of compiled programs (GCC, release builds) | `souffle-compile.py` adds `-flto=N -flto-partition=balanced`, N = min(16, CPUs it may run on) or `SOUFFLE_LTO=N` | `SOUFFLE_LTO=0` |
 | user `.plan` orders | followed exactly, with or without `--autoplan` | `--autoplan-userplans` |
 
 `--autoplan` and `--parallel-merge` are still accepted (they change nothing). Giving a feature
