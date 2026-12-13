@@ -15,6 +15,7 @@ compares CSV outputs. Usage:
 """
 
 import argparse
+import os
 import pathlib
 import re
 import shutil
@@ -188,10 +189,16 @@ def case_errors(args, work):
            "file has 1 columns")
     expect("float_as_int", '.decl Flt(x:number)\n.input Flt(IO=parquet)\n.output Flt\n',
            "has Soufflé type number")
-    expect("record_out", '.type R = [a:number]\n.decl X(r:R)\nX([1]).\n.output X(IO=parquet)\n',
-           "does not support record or ADT attributes")
-    expect("adt_in", '.type T = A {} | B {x:number}\n.decl X(t:T)\n.input X(IO=parquet)\n.output X\n',
-           "does not support record or ADT attributes")
+    # records and ADTs are stored as their CSV text and read back
+    rec_types = ('.type R = [a:number, s:symbol, r:R]\n.type T = A {} | B {x:number, y:symbol}\n'
+                 '.decl X(n:number, r:R, t:T)\n')
+    expect("record_out", rec_types + 'X(1, [2, "two", [3, "three", nil]], $B(4, "four")).\nX(5, nil, $A()).\n'
+           '.output X(IO=parquet)\n.output X(IO=file, filename="X.ref.csv")\n', None, ok=True)
+    expect("record_in", rec_types + '.input X(IO=parquet, filename="' + str(work / "X.parquet") + '")\n'
+           '.output X(IO=file, filename="X.back.csv")\n', None, ok=True)
+    if sorted_lines(work / "X.ref.csv") != sorted_lines(work / "X.back.csv") or \
+            len(sorted_lines(work / "X.ref.csv")) < 3:
+        raise TestFailure("record/ADT round trip differs")
     expect("missing_file", '.decl Nope(x:number)\n.input Nope(IO=parquet)\n.output Nope\n',
            "Cannot open fact file")
     expect("missing_file_nowarn", '.decl Nope(x:number)\n.input Nope(IO=parquet)\n.output Nope\n',
@@ -243,6 +250,128 @@ def case_interop(args, work):
                 expect_error="does not fit")
 
 
+def run_souffle_env(args, program, workdir, env, extra=(), compile_flags=()):
+    """Run Soufflé with extra environment variables; in compiled mode build with -o and run the binary."""
+    full_env = dict(os.environ)
+    for k in ("SOUFFLE_IO_DEFAULT", "SOUFFLE_IO_DEFAULT_INPUT", "SOUFFLE_IO_DEFAULT_OUTPUT"):
+        full_env.pop(k, None)
+    full_env.update(env)
+    base = [args.souffle] + (["-M", "WIDE=1"] if args.wide else []) + list(compile_flags)
+    if args.mode == "compiled":
+        exe = pathlib.Path(workdir) / (pathlib.Path(program).stem + "_bin")
+        build = base + ["-o", str(exe), str(program)]
+        proc = subprocess.run(build, cwd=workdir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                              errors="replace", env=full_env)
+        if proc.returncode != 0:
+            raise TestFailure("compile failed:\n{}\n{}".format(" ".join(build), proc.stdout + proc.stderr))
+        cmd = [str(exe)] + list(extra)
+    else:
+        cmd = base + list(extra) + [str(program)]
+    proc = subprocess.run(cmd, cwd=workdir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          errors="replace", env=full_env)
+    if proc.returncode != 0:
+        raise TestFailure("souffle failed ({}) env={}:\n{}\n{}".format(proc.returncode, env, " ".join(cmd),
+                                                                     proc.stdout + proc.stderr))
+    return proc.stdout + proc.stderr
+
+
+IODEFAULT_RELATIONS = ["Num", "Uns", "Flt", "Sym", "Mixed", "Sub", "Empty", "NullTrue", "NullFalse"]
+
+
+def case_iodefault(args, work):
+    """Plain .input/.output directives switched to Parquet by SOUFFLE_IO_DEFAULT* and --io-default."""
+    shutil.copy(pathlib.Path(args.src) / "types.dl", work / "types.dl")
+    instantiate(pathlib.Path(args.src) / "roundtrip_write.dl", work / "ref.dl", COMPRESSION="snappy",
+                ROW_GROUP_SIZE=1000)
+    ref = fresh_dir(work / "ref")  # reference CSV outputs
+    run_souffle(args, work / "ref.dl", work, ["-D", str(ref)])
+
+    # 1. plain .output switched to Parquet at run time; explicit IO=file stays CSV; a .csv filename
+    #    becomes .parquet
+    facts = (work / "ref.dl").read_text(encoding="utf-8").split("#define OUT")[0]
+    write = facts + "".join(".output {}\n".format(r) for r in IODEFAULT_RELATIONS)
+    write += ".decl Explicit(x:number)\nExplicit(1).\n.output Explicit(IO=file)\n"
+    write += '.decl NumCopy(x:number)\nNumCopy(x) :- Num(x).\n.output NumCopy(filename="Copy.csv")\n'
+    (work / "w.dl").write_text(write, encoding="utf-8")
+    pq = fresh_dir(work / "pq")
+    run_souffle_env(args, work / "w.dl", work, {"SOUFFLE_IO_DEFAULT": "parquet"}, ["-D", str(pq)])
+    for r in IODEFAULT_RELATIONS + ["Copy"]:
+        if not (pq / (r + ".parquet")).exists():
+            raise TestFailure("missing {}.parquet".format(r))
+        if (pq / (r + ".csv")).exists():
+            raise TestFailure("unexpected {}.csv".format(r))
+    if not (pq / "Explicit.csv").exists() or (pq / "Explicit.parquet").exists():
+        raise TestFailure("explicit IO=file output was changed")
+
+    # 2. plain .input (Uns with a .facts filename) read as Parquet; outputs as CSV
+    read = '#include "types.dl"\n'
+    for r in IODEFAULT_RELATIONS:
+        read += '.input Uns(filename="Uns.facts")\n' if r == "Uns" else ".input {}\n".format(r)
+        read += ".output {}\n".format(r)
+    (work / "r.dl").write_text(read, encoding="utf-8")
+    back = fresh_dir(work / "back")
+    run_souffle_env(args, work / "r.dl", work, {"SOUFFLE_IO_DEFAULT_INPUT": "parquet"},
+                    ["-F", str(pq), "-D", str(back)])
+    compare_csv(ref, back, IODEFAULT_RELATIONS)
+
+    # 3. mixed fact dir: Num and Uns only as CSV -> CSV fallback; specific variable beats the general one
+    mixed = fresh_dir(work / "mixed")
+    for r in IODEFAULT_RELATIONS:
+        if r == "Num":
+            shutil.copy(ref / "Num.csv", mixed / "Num.facts")
+        elif r == "Uns":
+            shutil.copy(ref / "Uns.csv", mixed / "Uns.facts")
+        else:
+            shutil.copy(pq / (r + ".parquet"), mixed / (r + ".parquet"))
+    back2 = fresh_dir(work / "back2")
+    run_souffle_env(args, work / "r.dl", work,
+                    {"SOUFFLE_IO_DEFAULT": "parquet", "SOUFFLE_IO_DEFAULT_OUTPUT": "csv"},
+                    ["-F", str(mixed), "-D", str(back2)])
+    compare_csv(ref, back2, IODEFAULT_RELATIONS)
+
+    # 4. compile-time --io-default=parquet; SOUFFLE_IO_DEFAULT_OUTPUT=csv switches outputs back to CSV
+    back3 = fresh_dir(work / "back3")
+    run_souffle_env(args, work / "r.dl", work, {"SOUFFLE_IO_DEFAULT_OUTPUT": "csv"},
+                    ["-F", str(pq), "-D", str(back3)], compile_flags=["--io-default=parquet"])
+    compare_csv(ref, back3, IODEFAULT_RELATIONS)
+    back4 = fresh_dir(work / "back4")
+    run_souffle_env(args, work / "r.dl", work, {}, ["-F", str(pq), "-D", str(back4)],
+                    compile_flags=["--io-default-input=parquet"])
+    compare_csv(ref, back4, IODEFAULT_RELATIONS)
+
+    # 5. -D- still prints text to stdout
+    out = run_souffle_env(args, work / "w.dl", work, {"SOUFFLE_IO_DEFAULT": "parquet"}, ["-D-"])
+    if "plain" not in out:
+        raise TestFailure("-D- did not print to stdout:\n" + out)
+
+    # 6. SOUFFLE_IO_OVERRIDE also switches a directive that names IO=file
+    ov = fresh_dir(work / "ov")
+    (work / "ov.dl").write_text(write, encoding="utf-8")
+    run_souffle_env(args, work / "ov.dl", work, {"SOUFFLE_IO_OVERRIDE_OUTPUT": "parquet"}, ["-D", str(ov)])
+    if not (ov / "Explicit.parquet").exists() or (ov / "Explicit.csv").exists():
+        raise TestFailure("SOUFFLE_IO_OVERRIDE_OUTPUT did not switch IO=file outputs")
+    ov2 = fresh_dir(work / "ov2")
+    run_souffle_env(args, work / "ov.dl", work, {}, ["-D", str(ov2)], compile_flags=["--io-override=parquet"])
+    if not (ov2 / "Explicit.parquet").exists() or not (ov2 / "Mixed.parquet").exists():
+        raise TestFailure("--io-override did not switch IO=file outputs")
+    rd = '#include "types.dl"\n.input Num(IO=file, filename="Num.facts")\n.output Num\n'
+    (work / "ovr.dl").write_text(rd, encoding="utf-8")
+    ov3 = fresh_dir(work / "ov3")
+    run_souffle_env(args, work / "ovr.dl", work, {"SOUFFLE_IO_OVERRIDE": "parquet",
+                    "SOUFFLE_IO_OVERRIDE_OUTPUT": "csv"}, ["-F", str(pq), "-D", str(ov3)])
+    compare_csv(ref, ov3, ["Num"])
+
+    # 7. outputs switched this way use zstd (checked with pyarrow when available)
+    try:
+        import pyarrow.parquet as pqmod
+    except ImportError:
+        pqmod = None
+    if pqmod is not None:
+        codec = pqmod.ParquetFile(str(pq / "Mixed.parquet")).metadata.row_group(0).column(0).compression
+        if codec.upper() != "ZSTD":
+            raise TestFailure("Mixed.parquet codec is {}, expected ZSTD".format(codec))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--souffle", required=True)
@@ -270,6 +399,8 @@ def main():
             case_csv_equivalence(args, work, case[len("csv_equivalence_"):])
         elif case == "errors":
             case_errors(args, work)
+        elif case == "iodefault":
+            case_iodefault(args, work)
         elif case == "interop":
             case_interop(args, work)
         else:

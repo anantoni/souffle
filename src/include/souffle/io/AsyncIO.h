@@ -432,7 +432,9 @@ public:
     }
 
     /** Start streaming output `id` to the store with directives `d`. False if it is not streamed. */
-    bool streamBegin(std::size_t id, const Directives& d, const SymbolTable& symbols, const RecordTable& records) {
+    bool streamBegin(std::size_t id, const Directives& directives, const SymbolTable& symbols,
+            const RecordTable& records) {
+        const Directives d = IODefault::resolve(directives);
         if (!enabled() || !streamingEnabled() || !deferrable(d) || d.at("IO") != "file" ||
                 d.count("compress") > 0) {
             return false;
@@ -564,7 +566,8 @@ public:
     }
 
     /** Path of the file a load/store reads or writes (best effort; used to detect conflicts). */
-    static std::string targetPath(const Directives& d, bool input) {
+    static std::string targetPath(const Directives& directives, bool input) {
+        const Directives d = IODefault::resolve(directives);
         auto get = [&](const std::string& key, const std::string& def) {
             auto it = d.find(key);
             return it == d.end() ? def : it->second;

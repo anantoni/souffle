@@ -31,7 +31,8 @@ namespace parquetio {
 
 /**
  * Build the column list of a relation from its type attributes and the
- * attribute names in the IO `params` JSON. Records and ADTs are refused.
+ * attribute names in the IO `params` JSON. Records and ADTs are stored as their
+ * CSV text form (e.g. `[1, "a"]`, `$Branch(2)`, `nil`) in a UTF-8 column.
  */
 inline std::vector<ColumnSpec> relationColumns(const std::map<std::string, std::string>& rwOperation,
         const std::vector<std::string>& typeAttributes, std::size_t arity, const json11::Json& params) {
@@ -50,14 +51,28 @@ inline std::vector<ColumnSpec> relationColumns(const std::map<std::string, std::
             case 'u': kind = ColumnKind::Unsigned; break;
             case 'f': kind = ColumnKind::Float; break;
             case 's': kind = ColumnKind::Symbol; break;
+            case 'r':  // records and ADTs: their text form (as in CSV) in a UTF-8 column
+            case '+': kind = ColumnKind::Symbol; break;
             default:
                 throw std::invalid_argument(
-                        "Parquet IO does not support record or ADT attributes: relation " + relation +
-                        ", attribute '" + name + "' has type " + type + ". Use IO=file for this relation.\n");
+                        "Parquet IO: relation " + relation + ", attribute '" + name + "' has unsupported type " +
+                        type + ". Use IO=file for this relation.\n");
         }
         columns.push_back({name, kind});
     }
     return columns;
+}
+
+/** Indices of the record and ADT attributes (stored as text). */
+inline std::vector<std::size_t> recordColumns(const std::vector<std::string>& typeAttributes, std::size_t arity) {
+    std::vector<std::size_t> result;
+    for (std::size_t i = 0; i < arity; ++i) {
+        const std::string& type = typeAttributes.at(i);
+        if (!type.empty() && (type[0] == 'r' || type[0] == '+')) {
+            result.push_back(i);
+        }
+    }
+    return result;
 }
 
 inline bool parseBoolParameter(

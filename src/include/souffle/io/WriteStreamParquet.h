@@ -32,6 +32,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -46,6 +47,7 @@ public:
                   return this->symbolTable.decode(index);
               }) {
         const auto columns = parquetio::relationColumns(rwOperation, typeAttributes, arity, params);
+        recordCols = parquetio::recordColumns(typeAttributes, arity);
 
         parquetio::WriterOptions options;
         options.compression = getOr(rwOperation, "compression", options.compression);
@@ -95,6 +97,13 @@ protected:
         return batchRows;
     }
     void formatBlock(Block& block) const override {
+        if (!recordCols.empty()) {
+            std::vector<std::string> text;
+            recordsToText(block.data.data(), block.rows, text);
+            block.payload = writer->prepare(block.data.data(), block.rows, arity, textDecoder(text));
+            std::vector<RamDomain>().swap(block.data);
+            return;
+        }
         block.payload = writer->prepare(block.data.data(), block.rows, arity, decoder);
         std::vector<RamDomain>().swap(block.data);
     }
@@ -113,7 +122,11 @@ protected:
     }
 
     void flush() {
-        if (pending > 0) {
+        if (pending > 0 && !recordCols.empty()) {
+            std::vector<std::string> text;
+            recordsToText(buffer.data(), pending, text);
+            writer->write(buffer.data(), pending, arity, textDecoder(text));
+        } else if (pending > 0) {
             writer->write(buffer.data(), pending, arity, decoder);
         }
         buffer.clear();
@@ -132,6 +145,37 @@ protected:
         return name;
     }
 
+    /**
+     * Replace each record/ADT value in `rows` tuples by -(k+1), where text[k] is its CSV text form.
+     * Symbol indices are never negative, so textDecoder() can tell the two apart.
+     */
+    void recordsToText(RamDomain* data, std::size_t rows, std::vector<std::string>& text) const {
+        auto* self = const_cast<WriteStreamParquet*>(this);  // outputRecord/outputADT only read
+        text.reserve(rows * recordCols.size());
+        std::ostringstream os;
+        for (std::size_t r = 0; r < rows; ++r) {
+            for (std::size_t c : recordCols) {
+                RamDomain& value = data[r * arity + c];
+                const std::string& type = typeAttributes[c];
+                os.str("");
+                if (type[0] == 'r') {
+                    self->outputRecord(os, value, type);
+                } else {
+                    self->outputADT(os, value, type);
+                }
+                text.push_back(os.str());
+                value = -static_cast<RamDomain>(text.size());
+            }
+        }
+    }
+
+    std::function<const std::string&(RamDomain)> textDecoder(const std::vector<std::string>& text) const {
+        return [this, &text](RamDomain index) -> const std::string& {
+            return index < 0 ? text[static_cast<std::size_t>(-(index + 1))] : symbolTable.decode(index);
+        };
+    }
+
+    std::vector<std::size_t> recordCols;
     const std::function<const std::string&(RamDomain)> decoder;
     std::unique_ptr<parquetio::Writer> writer;
     std::vector<RamDomain> buffer;

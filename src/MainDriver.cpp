@@ -95,6 +95,7 @@
 #include "ram/transform/TupleId.h"
 #include "reports/DebugReport.h"
 #include "reports/ErrorReport.h"
+#include "souffle/io/IODefault.h"
 #include "souffle/RamTypes.h"
 #ifndef _MSC_VER
 #include "souffle/profile/Tui.h"
@@ -769,6 +770,23 @@ std::vector<MainOption> getMainOptions() {
           "Load and write relations in parallel using N IO threads (separate from -j). "
           "Default: the SOUFFLE_IO_JOBS environment variable, else the number of evaluation "
           "threads (-j). --io-jobs=1 does all IO on the evaluation thread (stock Souffle)."},
+      {"io-default", nextOptChar++, "TYPE", "", false,
+          "Default IO type (file|csv, parquet, json, sqlite) of .input/.output directives that do not "
+          "name IO=. The file name defaults to <relation>.<ext>; an explicit CSV-like filename gets "
+          "the extension .parquet. Parquet outputs chosen this way use zstd; Parquet inputs fall back "
+          "to CSV when only <name>.facts/.csv exists. At run time the environment variables "
+          "SOUFFLE_IO_DEFAULT, SOUFFLE_IO_DEFAULT_INPUT and SOUFFLE_IO_DEFAULT_OUTPUT override it."},
+      {"io-default-input", nextOptChar++, "TYPE", "", false,
+          "Like --io-default, for .input directives only (takes precedence over --io-default)."},
+      {"io-default-output", nextOptChar++, "TYPE", "", false,
+          "Like --io-default, for .output directives only (takes precedence over --io-default)."},
+      {"io-override", nextOptChar++, "TYPE", "", false,
+          "Like --io-default, but also for directives that name IO=file (e.g. Doop's outputs). "
+          "Run time: SOUFFLE_IO_OVERRIDE, SOUFFLE_IO_OVERRIDE_INPUT, SOUFFLE_IO_OVERRIDE_OUTPUT."},
+      {"io-override-input", nextOptChar++, "TYPE", "", false,
+          "Like --io-override, for .input directives only."},
+      {"io-override-output", nextOptChar++, "TYPE", "", false,
+          "Like --io-override, for .output directives only."},
       {"legacy", nextOptChar++, "", "", false,
           "Enable legacy support."},
       {"libraries", 'l', "FILE", "", true,
@@ -890,6 +908,21 @@ int main(Global& glb, const char* souffle_executable) {
         /* check that datalog program exists */
         if (!existFile(glb.config().get(""))) {
             throw std::runtime_error("cannot open file " + std::string(glb.config().get("")));
+        }
+
+        for (const char* opt : {"io-default", "io-default-input", "io-default-output", "io-override",
+                 "io-override-input", "io-override-output"}) {
+            if (glb.config().has(opt) && !glb.config().get(opt).empty()) {
+                const std::string t = IODefault::normalise(glb.config().get(opt));
+                if (t != "file" && t != "parquet" && t != "json" && t != "sqlite") {
+                    throw std::runtime_error(std::string("--") + opt + " must be one of file, csv, parquet, json, sqlite.");
+                }
+#ifndef USE_PARQUET
+                if (t == "parquet") {
+                    throw std::runtime_error(std::string("--") + opt + "=parquet: this Souffle was built without Parquet.");
+                }
+#endif
+            }
         }
 
         if (glb.config().has("io-jobs") && !glb.config().get("io-jobs").empty()) {

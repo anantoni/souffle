@@ -17,6 +17,7 @@ set(PARQUET_TEST_CASES
     large_zstd
     errors
     interop
+    iodefault                 # --io-default / SOUFFLE_IO_DEFAULT*
 )
 
 # Existing evaluation tests run once with CSV facts and once with the same facts as Parquet.

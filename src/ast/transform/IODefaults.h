@@ -22,6 +22,7 @@
 #include "ast/QualifiedName.h"
 #include "ast/TranslationUnit.h"
 #include "ast/transform/Transformer.h"
+#include "souffle/io/IODefault.h"
 #include "souffle/utility/StreamUtil.h"
 #include "souffle/utility/StringUtil.h"
 #include <string>
@@ -74,10 +75,43 @@ private:
             // is not an I/O directive
             if (io->getType() == ast::DirectiveType::limitsize) continue;
 
-            // Set a default IO of file
+            // Set a default IO: --io-default-input/--io-default-output, else --io-default, else file.
+            // Directives that do not name IO are marked, so that the SOUFFLE_IO_DEFAULT* environment
+            // variables can change their type at run time (see souffle/io/IODefault.h).
             if (!io->hasParameter("IO")) {
-                io->addParameter("IO", "file");
+                const bool isInput = io->getType() == ast::DirectiveType::input;
+                const bool isOutput = io->getType() == ast::DirectiveType::output;
+                std::string type = "file";
+                if (isInput || isOutput) {
+                    const std::string specific = isInput ? "io-default-input" : "io-default-output";
+                    if (glb.config().has(specific) && !glb.config().get(specific).empty()) {
+                        type = glb.config().get(specific);
+                    } else if (glb.config().has("io-default") && !glb.config().get("io-default").empty()) {
+                        type = glb.config().get("io-default");
+                    }
+                    type = IODefault::normalise(type);
+                    io->addParameter(IODefault::marker(), "true");
+                }
+                io->addParameter("IO", type);
                 changed = true;
+            } else if (io->getParameter("IO") == "file" && (io->getType() == ast::DirectiveType::input ||
+                                                                io->getType() == ast::DirectiveType::output)) {
+                // named IO=file: only --io-override / SOUFFLE_IO_OVERRIDE* change it
+                io->addParameter(IODefault::marker(), "file");
+                changed = true;
+            }
+            if (io->hasParameter(IODefault::marker())) {
+                const bool isInput = io->getType() == ast::DirectiveType::input;
+                const std::string specific = isInput ? "io-override-input" : "io-override-output";
+                std::string type;
+                if (glb.config().has(specific) && !glb.config().get(specific).empty()) {
+                    type = glb.config().get(specific);
+                } else if (glb.config().has("io-override") && !glb.config().get("io-override").empty()) {
+                    type = glb.config().get("io-override");
+                }
+                if (!type.empty()) {
+                    io->addParameter("IO", IODefault::normalise(type));
+                }
             }
 
             // Set the relation name

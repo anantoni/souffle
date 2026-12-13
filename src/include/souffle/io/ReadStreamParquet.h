@@ -46,6 +46,7 @@ public:
               width(typeAttributes.size()),
               encoder([this](const std::string& symbol) { return this->symbolTable.encode(symbol); }) {
         const auto columns = parquetio::relationColumns(rwOperation, typeAttributes, arity, params);
+        recordCols = parquetio::recordColumns(typeAttributes, arity);
 
         if (!std::ifstream(fileName).good()) {
             // Like CSV input: a missing file is an error unless warnings are disabled (-w).
@@ -83,6 +84,7 @@ protected:
     void parseBlock(Block& block) const override {
         const auto raw = std::static_pointer_cast<parquetio::RawBatch>(block.payload);
         block.rows = reader->convert(*raw, block.data, width, encoder);
+        textToRecords(block.data.data(), block.rows);
         block.payload.reset();
     }
 
@@ -92,6 +94,7 @@ protected:
                 return nullptr;
             }
             rows = reader->next(buffer, width, encoder);
+            textToRecords(buffer.data(), rows);
             position = 0;
             if (rows == 0) {
                 reader.reset();
@@ -116,6 +119,29 @@ protected:
         return name;
     }
 
+    /** Record/ADT columns were read as symbols: parse their text into records. */
+    void textToRecords(RamDomain* data, std::size_t rows) const {
+        if (recordCols.empty()) {
+            return;
+        }
+        auto* self = const_cast<ReadStreamParquet*>(this);  // readRecord/readADT only pack records
+        for (std::size_t r = 0; r < rows; ++r) {
+            for (std::size_t c : recordCols) {
+                RamDomain& value = data[r * width + c];
+                const std::string text = symbolTable.decode(value);
+                const std::string& type = typeAttributes[c];
+                std::size_t consumed = 0;
+                value = type[0] == 'r' ? self->readRecord(text, type, 0, &consumed)
+                                       : self->readADT(text, type, 0, &consumed);
+                if (text.find_first_not_of(' ', consumed) != std::string::npos) {
+                    throw std::invalid_argument("Parquet file " + fileName + ": cannot parse '" + text +
+                                                "' as " + type + "\n");
+                }
+            }
+        }
+    }
+
+    std::vector<std::size_t> recordCols;
     const std::string fileName;
     const std::size_t width;
     const std::function<RamDomain(const std::string&)> encoder;
