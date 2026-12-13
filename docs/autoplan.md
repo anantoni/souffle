@@ -101,7 +101,11 @@ The size test is O(1) (B-tree element counter), unlike the old `sizeAtMost(D, N)
    round cannot gain enough to pay for one wrong round, and the cost measured on such short
    loops is mostly noise. On Doop h2-1cs this cut the sites with overrides from ~60 to ~10.
 2. Predict both. F's model is trusted only up to G = 4 x the largest d at which F was measured;
-   above that, F is predicted pessimistically as 2 x (largest cost/d ever seen for F) x d.
+   above that, F is predicted pessimistically: up to 64 x that d as a + 2b x d (intercept plus
+   twice the slope of F's fit; 2 x proportional without a usable fit), farther as
+   2 x (largest cost/d ever seen for F) x d. S's prediction is multiplied by
+   max(1, |outer| / |outer| at S's last measured round): S scans its outer relation, and while F
+   runs S's model in d alone goes stale as that relation grows.
 3. Hysteresis. If the last round ran `default`, switch to `other` only if
    `pred_other * 1.2 < pred_default` and the saving is at least 10 us x team size.
    If the last round ran `other`, stay on it while `pred_other <= pred_default`.
@@ -109,11 +113,34 @@ The size test is O(1) (B-tree element counter), unlike the old `sizeAtMost(D, N)
 So the chooser starts from the memfix choice and leaves it only on measured evidence, with a
 margin to enter and none to stay (no flapping around the break-even point).
 
+Why not 2 x the worst cost/d for every extrapolation (main9): F is mostly measured at d <= 64,
+where a fixed per-round cost dominates (the longest range x team size, the start of a parallel
+region). On Doop pmd (all `.plan` removed) CallGraphEdge's F cost ~50 us at d = 2, so above
+d = 256 F was predicted ~100x too high and S ran in 333 rounds (6.3 s thread time vs 0.07 s for
+F's 158 rounds). Intercept + 2 x slope keeps the fixed cost fixed.
+
+### Only the plan that ran is measured
+
+Loops that time their whole region (batch-skip forms; rule-group loops that run alone) record a
+cost even when their plan was not chosen: the empty region costs a few us at any d. main9 folded
+those samples into the other plan's model, so on Doop a batch-skip F looked free at d = 10^4
+(VarPointsTo via HeapInterproceduralAssign: ~6 us predicted, tens of ms real); the overrides it
+caused failed and backed off, and S ran most big rounds (spring: autoplan 32 s on that rule vs
+21 s hand). Now only the cost of the plan chosen for the round is folded; the other is dropped.
+
 ## Bounded exploration
 
 A plan is predicted only from its own measured rounds, and the memfix default supplies most of
 them (F at small deltas, S at large ones). F moves to larger deltas in steps of at most 4x its
 largest measured delta, unless even a pessimistic F is clearly cheaper.
+
+Probes. While S is the default but costs under the stakes, no override can happen, so F's
+measured range would stay at d <= 64 until S becomes costly, and then F is predicted from far
+away. So when d is more than twice both F's largest measured delta and the last probed delta,
+d <= 4 x F's largest measured delta, and F is predicted under the stakes (1 ms x team size), F
+runs once (a probe). F's measured range thus doubles step by step while it is cheap; at most
+log2(max d) probes per site, each under the stakes. A probe is not an override: a worse F is not
+a failure and causes no back-off.
 
 One case needs a trial: every delta is above the limit, so F is never measured (FlowLog andersen:
 delta-first always is 16x faster, and the chooser without a trial never finds out). A site whose

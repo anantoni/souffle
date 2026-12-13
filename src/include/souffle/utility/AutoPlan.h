@@ -114,6 +114,27 @@ public:
         return constantShape ? mt : proportional();
     }
 
+    /**
+     * Pessimistic cost at d far above the measured deltas: the fitted per-round cost (intercept)
+     * plus k x the fitted per-tuple cost (slope). Without a usable fit: k x proportional. Unlike
+     * k x the worst cost per tuple, this does not multiply the fixed cost of a round (which
+     * dominates rounds of a few tuples) by d.
+     */
+    double upper(double d, double k) const {
+        const double md = s1 / s0;
+        const double mt = t0 / s0;
+        const double var = s2 / s0 - md * md;
+        const double prop = s2 > 0 ? t1 / s2 : (dmax > 0 ? mt / dmax : mt);
+        if (var > 0.01 * md * md && var > 0) {
+            const double b = (t1 / s0 - md * mt) / var;
+            const double a = mt - b * md;
+            if (b > 0) {
+                return std::max(a, 0.0) + k * b * d;
+            }
+        }
+        return k * prop * d;
+    }
+
     double maxD() const {
         return dmax;
     }
@@ -155,18 +176,28 @@ public:
         decided = true;
         lastRound = round;
         lastD = static_cast<double>(d);
+        lastOuter = static_cast<double>(outer);
         const bool def = d <= limit;
         bool f = def;
         override = false;
+        probe = false;
         double predS = 0, predF = 0;    // for the trace only
         if (cooldown > 0) {
             cooldown--;
         } else if (!model[0].empty() && !model[1].empty()) {
             const double dd = lastD;
-            const double pS = model[0].predict(dd, true);
+            // S scans its outer relation: when that relation has grown since S last ran, S's
+            // cost has grown with it (its model in |D| alone is stale while F runs)
+            double pS = model[0].predict(dd, true);
+            if (sOuter > 0) {
+                pS *= std::max(1.0, lastOuter / sOuter);
+            }
+            // F beyond growth x its largest measured delta: pessimistic. Up to reach x, intercept
+            // + 2 x slope of its fit; farther, 2 x the worst cost per tuple ever seen.
             double pF = model[1].predict(dd, false);
             if (dd > growth * model[1].maxD()) {
-                pF = std::max(pF, 2 * model[1].worstPerTuple() * dd);
+                pF = std::max(pF, dd <= reach * model[1].maxD() ? model[1].upper(dd, 2)
+                                                                : 2 * model[1].worstPerTuple() * dd);
             }
             const double pDef = def ? pF : pS;
             const double pOther = def ? pS : pF;
@@ -183,6 +214,17 @@ public:
                 override = true;
                 predDefault = pDef;
                 overrides++;
+            } else if (!def && dd > 2 * std::max(model[1].maxD(), probedD) && dd <= growth * model[1].maxD() &&
+                       pF <= minStakesNs * team()) {
+                // probe: while F is cheap in absolute terms (predicted under the stakes), run it once
+                // at each doubling of its largest measured delta, so that when S becomes costly F is
+                // predicted from nearby deltas, not from deltas of a few tuples whose cost is mostly
+                // a fixed per-round cost. At most log2(max |D|) probes per site, each under the
+                // stakes; a probe is not an override (no failure, no back-off if F was worse).
+                f = true;
+                probe = true;
+                probedD = dd;
+                probes++;
             }
         } else if (model[1].empty() && !explored && !def && model[0].count() >= 1) {
             // F was never measured (every delta was above the limit). Try it once, in a round
@@ -213,8 +255,8 @@ public:
         lastF = f;
         rounds[f ? 1 : 0]++;
         if (trace()) {
-            std::fprintf(stderr, "aptrace %zu r%llu d%zu o%zu def%d f%d ov%d pS %.0f pF %.0f nS %llu nF %llu maxDF %.0f cd %llu\n",
-                    id, (unsigned long long)round, d, outer, (int)def, (int)f, (int)override, predS, predF,
+            std::fprintf(stderr, "aptrace %zu r%llu d%zu o%zu def%d f%d ov%d pr%d pS %.0f pF %.0f nS %llu nF %llu maxDF %.0f cd %llu\n",
+                    id, (unsigned long long)round, d, outer, (int)def, (int)f, (int)override, (int)probe, predS, predF,
                     (unsigned long long)model[0].count(), (unsigned long long)model[1].count(), model[1].maxD(),
                     (unsigned long long)cooldown);
         }
@@ -222,10 +264,10 @@ public:
     }
 
     void report(std::FILE* out) const {
-        std::fprintf(out, "autoplan site %zu\t%s\tlimit %zu\trounds S %llu F %llu\toverrides %llu (trial %llu) failed %llu\t"
+        std::fprintf(out, "autoplan site %zu\t%s\tlimit %zu\trounds S %llu F %llu\toverrides %llu (trial %llu) failed %llu probes %llu\t"
                           "cost ms S %.3f F %.3f\n",
                 id, label.c_str(), limit, (unsigned long long)rounds[0], (unsigned long long)rounds[1],
-                (unsigned long long)overrides, (unsigned long long)trials, (unsigned long long)failures,
+                (unsigned long long)overrides, (unsigned long long)trials, (unsigned long long)failures, (unsigned long long)probes,
                 spent[0] / 1e6, spent[1] / 1e6);
     }
 
@@ -244,6 +286,7 @@ private:
     static constexpr double minGainNs = 1e4;   // ... and at least 10 us per thread of the team
     static constexpr double minStakesNs = 1e6; // no override where the default costs < 1 ms per thread
     static constexpr double growth = 4;        // trust F's model up to 4x its largest measured delta
+    static constexpr double reach = 64;        // ... and its intercept + 2 x slope up to 64x
     static constexpr int maxBackoffLog = 10;   // failed override: default for up to 1024 rounds
     static constexpr double exploreRatio = 8;  // one trial of a never-measured F (after one S round): |D| <= |outer of S| / 8
     static constexpr double trialShrink = 4;   // ... and |D| <= 1/4 of the largest delta S was measured at
@@ -265,8 +308,18 @@ private:
             const std::uint64_t ns = cost[p].ns.exchange(0, std::memory_order_relaxed);
             const std::uint64_t mx = cost[p].maxRangeNs.exchange(0, std::memory_order_relaxed);
             if (r == 0) continue;
+            // only the plan chosen last round ran; a cost recorded by the other plan is the empty run
+            // of a loop that times its whole region (batch-skip and alone forms): a few us at any
+            // |D|. Folding it made that plan look free at large deltas (Doop: overrides that failed)
+            if (p != (lastF ? 1 : 0)) {
+                if (trace()) {
+                    std::fprintf(stderr, "apjunk %zu p%d d%.0f cost %llu\n", id, p, lastD, (unsigned long long)ns);
+                }
+                continue;
+            }
             const double c = std::max(static_cast<double>(ns), static_cast<double>(mx) * team());
             model[p].add(lastD, c);
+            if (p == 0) sOuter = lastOuter;
             spent[p] += c;
             if (trace()) {
                 std::fprintf(stderr, "apfold %zu p%d d%.0f cost %.0f ranges %llu\n", id, p, lastD, c, (unsigned long long)r);
@@ -298,6 +351,11 @@ private:
     std::uint64_t failures = 0;
     std::uint64_t trials = 0;
     bool explored = false;
+    bool probe = false;
+    double probedD = 0;
+    double lastOuter = 0;
+    double sOuter = 0;
+    std::uint64_t probes = 0;
     double spent[2] = {0, 0};
 };
 
