@@ -2161,11 +2161,13 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
         void emitRuleGroup(const std::vector<RuleTask>& group, std::ostream& out) {
             out << "{\n";
             // live run data: the group is timed once per run (one clock read before, one after
-            // its flushes) and each distinct target is sized once before and once after; each
-            // member gets an equal time share, 1 evaluation and its share of its target's growth
+            // its flushes) and each distinct target is sized once before and once after; the
+            // group (BasicRuleGroup<N>) measures each member's thread time in ticks, and each
+            // member gets its share of the group's wall time in proportion to its ticks, 1
+            // evaluation and its share of its target's growth
             const bool live = !glb.config().has("no-live");
-            // per member with a live id: (id, index of its target in liveTargets or -1)
-            std::vector<std::pair<std::size_t, int>> liveMembers;
+            // per member with a live id: (id, index of its target in liveTargets or -1, task index)
+            std::vector<std::tuple<std::size_t, int, std::size_t>> liveMembers;
             std::vector<std::string> liveTargets;  // distinct countable targets
             std::vector<std::size_t> liveTargetUses;
             if (live) {
@@ -2185,7 +2187,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                         }
                         liveTargetUses[ti]++;
                     }
-                    liveMembers.emplace_back(liveId, ti);
+                    liveMembers.emplace_back(liveId, ti, k);
                 }
             }
             if (!liveMembers.empty()) {
@@ -2197,12 +2199,16 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 for (std::size_t j = 0; j < liveTargets.size(); j++) {
                     out << "liveN0[" << j << "] = souffle::live::sizeOf(" << liveTargets[j] << ");\n";
                 }
-                for (const auto& [liveId, ti] : liveMembers) {
+                for (const auto& [liveId, ti, k] : liveMembers) {
                     out << "souffle::live::memberBegin(" << liveId << ", liveGroup);\n";
                 }
                 out << "}\n";
             }
-            out << "souffle::RuleGroup ruleGroup;\n";
+            if (liveMembers.empty()) {
+                out << "souffle::RuleGroup ruleGroup;\n";
+            } else {
+                out << "souffle::BasicRuleGroup<" << group.size() << "> ruleGroup;\n";
+            }
             // query buffers of serial rules: declared here, flushed after the group's region
             std::vector<std::pair<std::string, std::string>> groupFlushes;  // (relation, buffer)
             for (std::size_t k = 0; k < group.size(); k++) {
@@ -2287,14 +2293,15 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 }
             }
             if (!liveMembers.empty()) {
-                out << "if (liveGroup != 0) {\nconst std::int64_t liveShare = souffle::live::groupShare(liveGroup, "
-                    << liveMembers.size() << ");\n";
+                out << "if (liveGroup != 0) {\nconst std::int64_t liveWall = souffle::live::groupWall(liveGroup);\n";
+                out << "const std::uint64_t liveTicks = ruleGroup.costTotal();\n";
                 for (std::size_t j = 0; j < liveTargets.size(); j++) {
                     out << "const std::size_t liveD" << j << " = souffle::live::grown(" << liveTargets[j]
                         << ", liveN0[" << j << "]) / " << liveTargetUses[j] << ";\n";
                 }
-                for (const auto& [liveId, ti] : liveMembers) {
-                    out << "souffle::live::memberEnd(" << liveId << ", liveShare, "
+                for (const auto& [liveId, ti, k] : liveMembers) {
+                    out << "souffle::live::memberCost(" << liveId << ", liveWall, ruleGroup.cost(" << k
+                        << "), liveTicks, " << liveMembers.size() << ", "
                         << (ti < 0 ? std::string("0") : "liveD" + std::to_string(ti)) << ");\n";
                 }
                 out << "}\n";

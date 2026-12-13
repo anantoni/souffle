@@ -21,12 +21,17 @@
  * Rule versions: each sample carries cumulative [seconds, tuples, evaluations]
  * per rule version. Seconds are wall time, read twice per evaluation (once
  * per iteration for rules in a loop). Rules that run together in one
- * RuleGroup (one parallel region) are timed and counted once per group run:
- * each member gets an equal share of the group's wall time (members' seconds
- * add up to the group's time; the split among them is not measured), and
- * members with the same target split its growth equally. Tuples are the
- * size change of the rule's target (or of its insert buffer: candidates)
- * when that has an O(1) size, else 0.
+ * RuleGroup (one parallel region) are timed once per group run, and the
+ * group's wall time is split among its members in proportion to their
+ * measured thread time: the group reads a tick counter (rdtsc) once per task
+ * visit of each thread and sums per thread, so members' seconds add up to the
+ * group's wall time and rank by the work each did (a member that ran on its
+ * own, before the group's region, counts its wall time times the team size).
+ * The start event says so ("member_sec":"measured"); samples list the rule
+ * versions first seen as group members ("grouped"). Members with the same
+ * target split its growth equally. Tuples are the size change of the rule's
+ * target (or of its insert buffer: candidates) when that has an O(1) size,
+ * else 0.
  *
  * Off switches: souffle --no-live (no hooks generated), the compiled
  * program's --no-live, or SOUFFLE_LIVE=0 in the environment.
@@ -88,13 +93,15 @@ struct RuleInfo {
 };
 
 /** Cumulative cost of one rule version (relaxed atomics: one evaluation at a time per rule);
- *  ns: wall time (RuleGroup members: equal shares of the group's wall time) */
+ *  ns: wall time (RuleGroup members: their share of the group's wall time, in proportion to
+ *  their measured thread time) */
 struct RuleStat {
     std::atomic<std::uint64_t> ns{0};
     std::atomic<std::uint64_t> tuples{0};
     std::atomic<std::uint64_t> evals{0};
     std::atomic<std::int64_t> since{0};  // start (ns since session start) while evaluating, else 0
     std::atomic<std::uint64_t> iteration{0};
+    std::atomic<bool> grouped{false};  // evaluated as a RuleGroup member (seconds: measured share)
 };
 
 namespace detail {
@@ -291,6 +298,7 @@ inline void registerRules(const RuleInfo* table, std::size_t n) {
             s.ruleStats[i].tuples = 0;
             s.ruleStats[i].evals = 0;
             s.ruleStats[i].since = 0;
+            s.ruleStats[i].grouped = false;
         }
     }
     s.ruleInfo = table;
@@ -395,10 +403,12 @@ inline void ruleEnd(const RuleMark& m, const Rel* rel) {
  * Rules of a RuleGroup run concurrently in one parallel region, so they are timed and counted
  * once per group run, not per rule: groupBegin() reads the clock once (0 when off); then, only
  * when on, the generated code reads each distinct target's size once (sizeOf) and opens the
- * members (memberBegin, no clock read). After the group and its flushes it reads the clock once
- * (groupShare: the group's wall time / members) and each target's size once (grown), and
- * memberEnd(..) gives each member its time share, 1 evaluation and an equal share of its
- * target's growth (members with the same target split it).
+ * members (memberBegin, no clock read). The group (souffle::BasicRuleGroup<N>) measures each
+ * member's thread time in ticks. After the group and its flushes the generated code reads the
+ * clock once (groupWall) and each target's size once (grown), and memberCost(..) gives each
+ * member its share of the group's wall time in proportion to its ticks (equal shares if no
+ * ticks were counted), 1 evaluation and an equal share of its target's growth (members with
+ * the same target split it).
  */
 inline std::int64_t groupBegin() {
     return on() ? detail::nowNs() : 0;
@@ -421,18 +431,32 @@ SOUFFLE_LIVE_COLD inline void memberBegin(std::size_t id, std::int64_t group) {
     RuleStat& r = s.ruleStats[id];
     r.iteration.store(s.iteration.load(std::memory_order_relaxed), std::memory_order_relaxed);
     r.since.store(group, std::memory_order_relaxed);
+    if (!r.grouped.load(std::memory_order_relaxed)) r.grouped.store(true, std::memory_order_relaxed);
 }
 
-SOUFFLE_LIVE_COLD inline std::int64_t groupShare(std::int64_t group, std::size_t members) {
-    return (detail::nowNs() - group) / static_cast<std::int64_t>(members > 0 ? members : 1);
+/** Wall time of the group run that started at `group` (ns) */
+SOUFFLE_LIVE_COLD inline std::int64_t groupWall(std::int64_t group) {
+    return detail::nowNs() - group;
 }
 
-SOUFFLE_LIVE_COLD inline void memberEnd(std::size_t id, std::int64_t share, std::size_t tuples) {
+/**
+ * End of a group member: its share of the group's wall time `wall` is wall * ticks / total
+ * (wall / members if total is 0), plus 1 evaluation and `tuples`
+ */
+SOUFFLE_LIVE_COLD inline void memberCost(std::size_t id, std::int64_t wall, std::uint64_t ticks,
+        std::uint64_t total, std::size_t members, std::size_t tuples) {
     auto& s = detail::state();
     if (id >= s.ruleCount) return;
+    std::uint64_t share;
+    if (total > 0) {
+        share = static_cast<std::uint64_t>(static_cast<long double>(wall > 0 ? wall : 0) *
+                                           static_cast<long double>(ticks) / static_cast<long double>(total));
+    } else {
+        share = static_cast<std::uint64_t>(wall > 0 ? wall : 0) / (members > 0 ? members : 1);
+    }
     RuleStat& r = s.ruleStats[id];
     r.since.store(0, std::memory_order_relaxed);
-    bump(r.ns, static_cast<std::uint64_t>(share));
+    bump(r.ns, share);
     bump(r.evals, 1);
     bump(r.tuples, tuples);
 }
@@ -620,6 +644,7 @@ public:
         l += ",\"pid\":";
         detail::appendU(l, static_cast<std::uint64_t>(::getpid()));
 #endif
+        l += ",\"member_sec\":\"measured\"";
         l += ",\"unix_time\":";
         detail::appendU(l, static_cast<std::uint64_t>(std::time(nullptr)));
         l += "}\n";
@@ -638,6 +663,7 @@ public:
             }
             l += "]}\n";
             lastRule.assign(s.ruleCount, 0);
+            shownGrouped.assign(s.ruleCount, 0);
         }
         std::fwrite(l.data(), 1, l.size(), file);
         std::fflush(file);
@@ -766,6 +792,20 @@ private:
             l += "},\"active\":[";
             l += active;
             l += ']';
+            // rule versions first seen as RuleGroup members since the last sample
+            std::string grouped;
+            for (std::size_t i = 0; i < s.ruleCount; i++) {
+                if (shownGrouped[i] == 0 && s.ruleStats[i].grouped.load(std::memory_order_relaxed)) {
+                    shownGrouped[i] = 1;
+                    if (!grouped.empty()) grouped += ',';
+                    detail::appendU(grouped, i);
+                }
+            }
+            if (!grouped.empty()) {
+                l += ",\"grouped\":[";
+                l += grouped;
+                l += ']';
+            }
         }
         if (extra) extra(l, full);
         l += "}\n";
@@ -800,6 +840,7 @@ private:
     Extra extra;
     std::vector<std::size_t> last;
     std::vector<std::uint64_t> lastRule;
+    std::vector<char> shownGrouped;
     std::FILE* file = nullptr;
     long intervalMs = 500;
     std::uint64_t samples = 0;

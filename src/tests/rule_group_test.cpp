@@ -14,7 +14,8 @@
  * parallel region. Every tuple of every loop is passed exactly once, every
  * serial task runs exactly once, a loop whose cost sits at its end is split
  * and helped by threads that are through with the other rules, and each task
- * can also run on its own (the SOUFFLE_CONCURRENT_RULES=0 path).
+ * can also run on its own (the SOUFFLE_CONCURRENT_RULES=0 path). A timed
+ * group (BasicRuleGroup<N>, live run data) charges each task its thread time.
  *
  ***********************************************************************/
 
@@ -167,6 +168,46 @@ TEST(RuleGroup, ManyRepeats) {
     // many short groups in a row, as in a fixpoint loop
     for (int r = 0; r < 300; r++) {
         EXPECT_EQ(0, runGroup(r % 7, 50, r * 13 % 500, 400, 2, 8, 0, false));
+    }
+}
+
+TEST(RuleGroup, TimedGroupRanksTasks) {
+    // a cheap loop, a loop with 20 us per tuple and a serial task of 2 ms: the costs rank them
+#ifdef _OPENMP
+    omp_set_num_threads(4);
+#endif
+    for (int r = 0; r < 3; r++) {
+        test_set s0 = makeSet(4000), s1 = makeSet(2000);
+        Counts c0(4000), c1(2000);
+        auto p0 = s0.getChunks(64);
+        auto p1 = s1.getChunks(64);
+        using Chunk = std::decay_t<decltype(p0)>::value_type;
+        BasicRuleGroup<3> group;
+        SplittingLoop<Chunk> l0(p0, group.state(), 2);
+        SplittingLoop<Chunk> l1(p1, group.state(), 2);
+        SerialTask sa;
+        auto t0 = [&](int mode) {
+            l0.step(mode, [&](auto& blk) {
+                for (const auto& x : blk) c0.seen[x]++;
+            });
+        };
+        auto t1 = [&](int mode) {
+            l1.step(mode, [&](auto& blk) {
+                for (const auto& x : blk) {
+                    c1.seen[x]++;
+                    spin(20);
+                }
+            });
+        };
+        auto ta = [&](int mode) {
+            if (sa.take(mode)) spin(2000);
+        };
+        group.run(groupTask(l0, t0), groupTask(l1, t1), groupTask(sa, ta));
+        EXPECT_EQ(0, c0.bad() + c1.bad());
+        EXPECT_TRUE(group.cost(1) > group.cost(0));
+        EXPECT_TRUE(group.cost(1) > group.cost(2));
+        EXPECT_TRUE(group.cost(2) > group.cost(0));
+        EXPECT_EQ(group.costTotal(), group.cost(0) + group.cost(1) + group.cost(2));
     }
 }
 

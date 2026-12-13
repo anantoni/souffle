@@ -687,6 +687,28 @@ GroupTask<Obj, Fn> groupTask(Obj& obj, Fn& fn) {
 }
 
 /**
+ * Thread-local tick counter for the per-member cost of RuleGroups: the time stamp counter on
+ * x86 (constant rate, synchronised across cores on current CPUs; a few ns per read), else the
+ * monotonic clock in ns. Only ratios of ticks within one group run are used.
+ */
+inline std::uint64_t groupTicks() {
+#if defined(__x86_64__) || defined(__i386__)
+    return __builtin_ia32_rdtsc();
+#else
+    return static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+#endif
+}
+
+/** Threads of a parallel region opened now (the factor for a task that runs alone). */
+inline std::uint64_t groupTeamSize() {
+#ifdef _OPENMP
+    return static_cast<std::uint64_t>(omp_get_max_threads());
+#else
+    return 1;
+#endif
+}
+
+/**
  * Rules of one round that run concurrently in one parallel region (docs/parallel-eval.md).
  *
  * The synthesiser puts rules into a group only if none of them reads a relation that another
@@ -698,24 +720,71 @@ GroupTask<Obj, Fn> groupTask(Obj& obj, Fn& fn) {
  * offered. The team is the program's one team of threads, and rule bodies contain no parallel
  * constructs, so there is no nested parallelism: the query buffers of serial rules are declared
  * before the group and flushed after its region (a bulk flush needs its relation to itself).
+ *
+ * Timed = N > 0 (live run data, N = number of tasks): the group measures the thread time of
+ * each task in ticks (groupTicks): one tick read per task visit of a thread, summed in locals
+ * and added to cost(k) once per thread and task at the end of the region. A task that runs
+ * alone (its own region, or concurrent rules off) is charged its wall time times the team size.
+ * Spinning and sleeping between tasks is charged to no task. Timed = 0 (RuleGroup) compiles
+ * with no timing code at all.
  */
-class RuleGroup {
+template <std::size_t Timed = 0>
+class BasicRuleGroup {
 public:
     SplitState& state() {
         return st;
     }
 
+    /** Ticks of thread time task k of the last run() took (Timed > 0 only). */
+    std::uint64_t cost(std::size_t k) const {
+        return costs[k].load(std::memory_order_relaxed);
+    }
+
+    /** Sum of cost(k) over all tasks. */
+    std::uint64_t costTotal() const {
+        std::uint64_t t = 0;
+        for (std::size_t k = 0; k < Timed; k++) {
+            t += cost(k);
+        }
+        return t;
+    }
+
     template <class... Tasks>
     void run(Tasks&&... tasks) {
+        static_assert(Timed == 0 || Timed == sizeof...(Tasks), "a timed RuleGroup needs one slot per task");
+        if constexpr (Timed > 0) {
+            for (auto& c : costs) {
+                c.store(0, std::memory_order_relaxed);
+            }
+        }
         if (!concurrentRulesOn()) {
-            (tasks.obj.runAlone(tasks.fn), ...);
+            std::size_t k = 0;
+            auto alone = [&](auto& t) {
+                if constexpr (Timed > 0) {
+                    const std::uint64_t t0 = ticks();
+                    t.obj.runAlone(t.fn);
+                    addCost(k, (ticks() - t0) * groupTeamSize());
+                } else {
+                    t.obj.runAlone(t.fn);
+                }
+                ++k;
+            };
+            (alone(tasks), ...);
             return;
         }
         // tasks that must run on their own go first; they conflict with no task of the group
-        auto aloneFirst = [](auto& t) {
+        std::size_t k = 0;
+        auto aloneFirst = [&](auto& t) {
             if (!t.obj.joins()) {
-                t.obj.runAlone(t.fn);
+                if constexpr (Timed > 0) {
+                    const std::uint64_t t0 = ticks();
+                    t.obj.runAlone(t.fn);
+                    addCost(k, (ticks() - t0) * groupTeamSize());
+                } else {
+                    t.obj.runAlone(t.fn);
+                }
             }
+            ++k;
         };
         (aloneFirst(tasks), ...);
         const bool fork = ((tasks.obj.joins() && tasks.obj.worthForking()) || ...);
@@ -726,11 +795,35 @@ public:
 private:
     template <class... Tasks>
     void team(Tasks&... tasks) {
+        // Timed: ticks per task of this thread (unused when not timed)
+        [[maybe_unused]] std::uint64_t local[Timed > 0 ? Timed : 1] = {};
+        [[maybe_unused]] std::uint64_t last = 0;
+        if constexpr (Timed > 0) {
+            last = groupTicks();
+        }
         st.working.fetch_add(1);
-        auto take = [](auto& t) {
+        std::size_t k = 0;
+        auto take = [&](auto& t) {
             if (t.obj.joins()) {
+#ifdef SOUFFLE_LIVE_MEMBER_TRUTH
+                // validation build: a full clock read around every task call, added at once
+                if constexpr (Timed > 0) {
+                    const std::uint64_t t0 = truthNs();
+                    t.fn(0);
+                    addCost(k, truthNs() - t0);
+                } else {
+                    t.fn(0);
+                }
+#else
                 t.fn(0);
+                if constexpr (Timed > 0) {
+                    const std::uint64_t now = groupTicks();
+                    local[k] += now - last;
+                    last = now;
+                }
+#endif
             }
+            ++k;
         };
         (take(tasks), ...);
         st.stopWorking();
@@ -739,13 +832,27 @@ private:
         while (true) {
             if (st.offered.load() > 0) {
                 bool any = false;
+                std::size_t h = 0;
                 auto help = [&](auto& t) {
                     if (t.obj.joins() && t.obj.hasOffers()) {
                         st.idle.fetch_sub(1);
-                        t.fn(1);
+                        if constexpr (Timed > 0) {
+#ifdef SOUFFLE_LIVE_MEMBER_TRUTH
+                            const std::uint64_t t0 = truthNs();
+                            t.fn(1);
+                            addCost(h, truthNs() - t0);
+#else
+                            const std::uint64_t t0 = groupTicks();
+                            t.fn(1);
+                            local[h] += groupTicks() - t0;
+#endif
+                        } else {
+                            t.fn(1);
+                        }
                         st.idle.fetch_add(1);
                         any = true;
                     }
+                    ++h;
                 };
                 (help(tasks), ...);
                 if (any) {
@@ -765,10 +872,47 @@ private:
             st.sleepUntil([&] { return st.offered.load() > 0 || st.working.load() == 0; });
         }
         st.idle.fetch_sub(1);
+        if constexpr (Timed > 0) {
+            publish(local);
+        }
+    }
+
+    /** Adds one thread's task ticks to the shared slots: once per thread and task per run. */
+    __attribute__((noinline)) void publish(const std::uint64_t* local) {
+        for (std::size_t k = 0; k < Timed; k++) {
+            if (local[k] != 0) {
+                costs[k].fetch_add(local[k], std::memory_order_relaxed);
+            }
+        }
+    }
+
+#ifdef SOUFFLE_LIVE_MEMBER_TRUTH
+    static std::uint64_t truthNs() {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                                                  .count());
+    }
+#endif
+
+    /** Ticks for tasks that run alone (the validation build: ns, as its in-region times). */
+    static std::uint64_t ticks() {
+#ifdef SOUFFLE_LIVE_MEMBER_TRUTH
+        return truthNs();
+#else
+        return groupTicks();
+#endif
+    }
+
+    void addCost(std::size_t k, std::uint64_t t) {
+        costs[k].fetch_add(t, std::memory_order_relaxed);
     }
 
     SplitState st;
+    std::atomic<std::uint64_t> costs[Timed > 0 ? Timed : 1] = {};
 };
+
+/** A RuleGroup without timing. */
+using RuleGroup = BasicRuleGroup<0>;
 }  // namespace souffle
 
 namespace souffle {

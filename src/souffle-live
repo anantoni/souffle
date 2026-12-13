@@ -56,6 +56,7 @@ class Run:
         self.maxrss = 0.0
         self.rule_info = {}    # id -> (target relation, rule text)
         self.rules = {}        # id -> [seconds, tuples, evaluations] (cumulative)
+        self.grouped = set()   # ids of rule versions that ran as RuleGroup members
         self.active = []       # [[id, seconds evaluating, iteration]]
         self.lines = 0
         self.pos = 0
@@ -99,6 +100,7 @@ class Run:
         elif ev == "sample":
             self.maxrss = max(self.maxrss, e.get("maxrss_mb", 0.0))
             self.rules.update(e.get("rules", {}))
+            self.grouped.update(str(i) for i in e.get("grouped", []))
             if "active" in e:
                 self.active = e["active"]
             self.stratum = e.get("s", "")
@@ -129,6 +131,13 @@ class Run:
         elif ev == "end":
             self.end = e
             self.peak = max(self.peak, e.get("peak_rss_mb", 0.0))
+
+    def member_note(self):
+        """How the seconds of RuleGroup members were obtained (start event "member_sec")."""
+        how = self.start.get("member_sec")
+        if how == "measured":
+            return "g = group member, sec = its share of the group's wall time by measured thread time"
+        return "g = group member, sec = equal share of the group's wall time (not measured)"
 
     def rule_label(self, rid, width=70):
         rel, text = self.rule_info.get(str(rid), ("?", "?"))
@@ -233,11 +242,12 @@ def snapshot(run, top=20, show_temp=False, rules_top=10):
                                           spark(vals, sparkw)))
     if run.rules:
         out.append("")
-        out.append("top rules by time so far (! = high time, few tuples)")
-        out.append("%7s %6s %10s %10s %7s  %s" % ("sec", "share", "tuples", "tuples/s", "evals", "rule"))
+        out.append("top rules by time so far (! = high time, few tuples; %s)" % run.member_note())
+        out.append("%7s %6s %10s %10s %7s    %s" % ("sec", "share", "tuples", "tuples/s", "evals", "rule"))
         for rid, secs, tup, ev, tps, flag, share in run.top_rules(rules_top):
-            out.append("%7.2f %5.1f%% %10s %10s %7d %s%s" % (secs, 100 * share, human(tup), human(tps), ev,
-                                                     "!" if flag else " ", run.rule_label(rid, max(20, cols - 48))))
+            out.append("%7.2f %5.1f%% %10s %10s %7d %s%s %s" % (secs, 100 * share, human(tup), human(tps), ev,
+                                                       "!" if flag else " ", "g" if str(rid) in run.grouped else " ",
+                                                       run.rule_label(rid, max(20, cols - 50))))
     out.append("")
     out.append("RSS  %s" % spark([v for _, v in run.rss_series], max(10, cols - 6)))
     done = [s for s in run.strata if s[2] is not None]
@@ -286,7 +296,7 @@ label{margin-right:12px}
 const EMBED = __EMBED__;
 const POLL = __POLL__;
 let run = null, offset = 0, buf = "";
-function fresh(){return {start:{},end:null,t:0,s:"",k:0,i:0,rss:0,peak:0,maxrss:0,sizes:{},series:{},rssS:[],strata:[],ap:{},ruleInfo:{},rules:{},active:[]};}
+function fresh(){return {start:{},end:null,t:0,s:"",k:0,i:0,rss:0,peak:0,maxrss:0,sizes:{},series:{},rssS:[],strata:[],ap:{},ruleInfo:{},rules:{},grouped:{},active:[]};}
 function feed(e){
   const t = e.t || 0; run.t = Math.max(run.t, t);
   switch(e.ev){
@@ -296,6 +306,7 @@ function feed(e){
     run.s = e.s; run.k = e.k; run.i = e.i; run.rss = e.rss_mb; run.peak = Math.max(run.peak, e.rss_mb);
     run.rssS.push([t, e.rss_mb]);
     Object.assign(run.sizes, e.sizes || {});
+    for (const id of e.grouped || []) run.grouped[id] = 1;
     for (const r in run.sizes) (run.series[r] = run.series[r] || []).push([t, run.sizes[r]]);
     Object.assign(run.ap, e.ap || {});
     Object.assign(run.rules, e.rules || {});
@@ -355,10 +366,11 @@ function draw(){
   const ids = Object.keys(run.rules); let totS = 0, totT = 0;
   for (const id of ids) { totS += run.rules[id][0]; totT += run.rules[id][1]; }
   const avg = totT / Math.max(totS, 1e-9);
-  let rr = ids.length ? "<tr><th>rule (top by time; ! = high time, few tuples)</th><th>sec</th><th>share</th><th>tuples</th><th>tuples/s</th><th>evals</th></tr>" : "";
+  const gnote = run.start.member_sec === "measured" ? "g = group member, sec = its share of the group's wall time by measured thread time" : "g = group member, sec = equal share of the group's wall time (not measured)";
+  let rr = ids.length ? "<tr><th>rule (top by time; ! = high time, few tuples; " + gnote + ")</th><th>sec</th><th>share</th><th>tuples</th><th>tuples/s</th><th>evals</th></tr>" : "";
   ids.sort((a,b) => run.rules[b][0]-run.rules[a][0]).slice(0, 15).forEach(id => { const [sec, tup, ev] = run.rules[id]; const tps = sec > 0 ? tup/sec : 0;
     const flag = sec >= 0.05*totS && sec >= 0.5 && tps < 0.05*avg;
-    rr += "<tr><td title=\"" + esc((run.ruleInfo[id]||["",""])[1]) + "\">" + (flag ? "<b>!</b> " : "") + esc(label(id)) + "</td><td>" + sec.toFixed(2) + "</td><td>" + (100*sec/Math.max(totS,1e-9)).toFixed(1) + "%</td><td>" + human(tup) + "</td><td>" + human(tps) + "</td><td>" + ev + "</td></tr>"; });
+    rr += "<tr><td title=\"" + esc((run.ruleInfo[id]||["",""])[1]) + "\">" + (flag ? "<b>!</b> " : "") + (run.grouped[id] ? "<i>g</i> " : "") + esc(label(id)) + "</td><td>" + sec.toFixed(2) + "</td><td>" + (100*sec/Math.max(totS,1e-9)).toFixed(1) + "%</td><td>" + human(tup) + "</td><td>" + human(tps) + "</td><td>" + ev + "</td></tr>"; });
   document.getElementById("rules").innerHTML = rr;
 }
 async function poll(){
