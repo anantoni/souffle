@@ -2055,29 +2055,22 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
          * body task(mode) that creates the thread's operation contexts and calls loop.step(mode, ..).
          * Rules without a parallel loop become SerialTasks.
          */
-        /** The task body of rule k of a group, wrapped in a live TaskTimer if it has a live id */
-        std::string liveTask(std::size_t liveId, const std::string& id, std::ostream& out) {
-            if (liveId == ~std::size_t(0)) {
-                return "rg_task_" + id;
-            }
-            out << "auto rg_live_" << id << " = [&](int mode) {\n";
-            out << "souffle::live::TaskTimer liveTimer(" << liveId << ");\n";
-            out << "rg_task_" << id << "(mode);\n";
-            out << "};\n";
-            return "rg_live_" + id;
-        }
-
         void emitRuleGroup(const std::vector<RuleTask>& group, std::ostream& out) {
             out << "{\n";
-            // live run data: per rule, evaluations and tuples over the group (scopes end after the
-            // flushes below), thread time of its task bodies (TaskTimer)
+            // live run data: the group is timed once per run (one clock read before, one after
+            // its flushes); each member gets an equal share, 1 evaluation and its tuples
             const bool live = !glb.config().has("no-live");
-            std::vector<std::size_t> liveIds(group.size(), ~std::size_t(0));
+            std::vector<std::string> liveTargets(group.size());
+            std::size_t liveMembers = 0;
             if (live) {
+                out << "const std::int64_t liveGroup = souffle::live::groupBegin();\n";
                 for (std::size_t k = 0; k < group.size(); k++) {
                     if (group[k].dbg != nullptr) {
-                        out << liveRuleScope("GroupRuleScope", ("liveRule" + std::to_string(k)).c_str(),
-                                group[k].dbg->getMessage(), *group[k].query, liveIds[k]);
+                        std::size_t liveId = 0;
+                        liveTargets[k] = liveRuleTarget(group[k].dbg->getMessage(), *group[k].query, liveId);
+                        out << "const auto liveRule" << k << " = souffle::live::memberBegin(" << liveId << ", "
+                            << liveTargets[k] << ", liveGroup);\n";
+                        liveMembers++;
                     }
                 }
             }
@@ -2114,11 +2107,11 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     dispatch(*t.query, out);
                     out << "} catch(std::exception &e) { signalHandler->error(e.what());}\n";
                     out << "};\n";
-                    tasks.push_back("souffle::groupTask(rg_serial_" + id + ", " + liveTask(liveIds[k], id, out) + ")");
+                    tasks.push_back("souffle::groupTask(rg_serial_" + id + ", rg_task_" + id + ")");
                     continue;
                 }
                 emitGroupLoop(*t.query, id, out, t.bs);
-                tasks.push_back("souffle::groupTask(rg_loop_" + id + ", " + liveTask(liveIds[k], id, out) + ")");
+                tasks.push_back("souffle::groupTask(rg_loop_" + id + ", rg_task_" + id + ")");
             }
             out << "ruleGroup.run(" << join(tasks, ",\n") << ");\n";
             // the hoisted query buffers, now that no rule of the group runs: flushes into different
@@ -2150,6 +2143,17 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     out << bs->field << ".endQuery();\n";
                     schedNote("batch-skip queries in groups");
                 }
+            }
+            if (liveMembers > 0) {
+                out << "{\nconst std::int64_t liveShare = souffle::live::groupShare(liveGroup, " << liveMembers
+                    << ");\n";
+                for (std::size_t k = 0; k < group.size(); k++) {
+                    if (!liveTargets[k].empty()) {
+                        out << "souffle::live::memberEnd(liveRule" << k << ", " << liveTargets[k]
+                            << ", liveShare);\n";
+                    }
+                }
+                out << "}\n";
             }
             out << "}\n";
         }
@@ -2647,11 +2651,11 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
         }
 
         /**
-         * Live run data: registers a rule version and returns the declaration of its scope object
-         * (LiveStats.h), counting tuples on its insert buffer or its target relation if cheap.
+         * Live run data: registers a rule version and returns the pointer the live hooks count
+         * tuples on (LiveStats.h): its insert buffer, its target relation if its size is cheap,
+         * else a null NoSize pointer (time and evaluations only).
          */
-        std::string liveRuleScope(const char* scopeType, const char* var, const std::string& message,
-                const Node& stmt, std::size_t& id) {
+        std::string liveRuleTarget(const std::string& message, const Node& stmt, std::size_t& id) {
             std::string target;
             std::string buffer;
             visit(stmt, [&](const Insert& ins) {
@@ -2664,18 +2668,14 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             });
             id = synthesiser.liveRules.size();
             synthesiser.liveRules.emplace_back(target, message);
-            const std::string head = std::string("souffle::live::") + scopeType;
             if (!buffer.empty()) {
                 // insert buffer (flushed after the rule): count the candidates it received
-                return head + "<std::decay_t<decltype(" + buffer + ")>> " + var + "(" + std::to_string(id) + ", &" +
-                       buffer + ");\n";
+                return "&" + buffer;
             }
             if (!target.empty() && liveSizeCheap(*synthesiser.lookup(target))) {
-                const std::string rel = synthesiser.getRelationName(synthesiser.lookup(target));
-                return head + "<std::decay_t<decltype(*" + rel + ")>> " + var + "(" + std::to_string(id) + ", &*" +
-                       rel + ");\n";
+                return "&*" + synthesiser.getRelationName(synthesiser.lookup(target));
             }
-            return head + "<souffle::live::NoSize> " + var + "(" + std::to_string(id) + ", nullptr);\n";
+            return "static_cast<const souffle::live::NoSize*>(nullptr)";
         }
 
         void visit_(type_identity<DebugInfo>, const DebugInfo& dbg, std::ostream& out) override {
@@ -2684,17 +2684,20 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             out << raw_str(dbg.getMessage());
             out << ");\n";
 
-            // live run data: time and tuples of this rule version (LiveStats.h)
+            // live run data: time and tuples of this rule version (LiveStats.h); plain values, no
+            // scope object (no cleanup path in the generated function)
             const bool live = !glb.config().has("no-live");
+            std::string liveTarget;
             if (live) {
                 std::size_t id = 0;
-                out << "{" << liveRuleScope("RuleScope", "liveRule", dbg.getMessage(), dbg.getStatement(), id);
+                liveTarget = liveRuleTarget(dbg.getMessage(), dbg.getStatement(), id);
+                out << "{const auto liveRule = souffle::live::ruleBegin(" << id << ", " << liveTarget << ");\n";
             }
 
             // insert statements of the rule
             dispatch(dbg.getStatement(), out);
             if (live) {
-                out << "}\n";
+                out << "souffle::live::ruleEnd(liveRule, " << liveTarget << ");}\n";
             }
             PRINT_END_COMMENT(out);
         }

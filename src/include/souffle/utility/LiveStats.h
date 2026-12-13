@@ -18,6 +18,14 @@
  * begin/end) to a lock-free list; the sampler thread does all file output.
  * Nothing is printed to stdout/stderr.
  *
+ * Rule versions: each sample carries cumulative [seconds, tuples, evaluations]
+ * per rule version. Seconds are wall time, read twice per evaluation (once
+ * per iteration for rules in a loop). Rules that run together in one
+ * RuleGroup (one parallel region) are timed once per group run: each member
+ * gets an equal share of the group's wall time (members' seconds add up to
+ * the group's time; the split among them is not measured). Tuples are the
+ * target's size change when it has an O(1) size (else 0).
+ *
  * Off switches: souffle --no-live (no hooks generated), the compiled
  * program's --no-live, or SOUFFLE_LIVE=0 in the environment.
  * Environment: SOUFFLE_LIVE_MS (interval), SOUFFLE_LIVE_FILE (output path).
@@ -63,10 +71,10 @@ struct RuleInfo {
     const char* text;
 };
 
-/** Cumulative cost of one rule version (relaxed atomics: one evaluation at a time per rule) */
+/** Cumulative cost of one rule version (relaxed atomics: one evaluation at a time per rule);
+ *  ns: wall time (RuleGroup members: equal shares of the group's wall time) */
 struct RuleStat {
     std::atomic<std::uint64_t> ns{0};
-    std::atomic<std::uint64_t> threadNs{0};  // rules of a RuleGroup: summed over the team's threads
     std::atomic<std::uint64_t> tuples{0};
     std::atomic<std::uint64_t> evals{0};
     std::atomic<std::int64_t> since{0};  // start (ns since session start) while evaluating, else 0
@@ -264,7 +272,6 @@ inline void registerRules(const RuleInfo* table, std::size_t n) {
     } else {
         for (std::size_t i = 0; i < n; i++) {
             s.ruleStats[i].ns = 0;
-            s.ruleStats[i].threadNs = 0;
             s.ruleStats[i].tuples = 0;
             s.ruleStats[i].evals = 0;
             s.ruleStats[i].since = 0;
@@ -310,56 +317,93 @@ struct RuleScope {
     RuleScope& operator=(const RuleScope&) = delete;
 };
 
+#if defined(__GNUC__) || defined(__clang__)
+#define SOUFFLE_LIVE_COLD __attribute__((noinline, cold))
+#else
+#define SOUFFLE_LIVE_COLD
+#endif
+
 /**
- * A rule of a RuleGroup (rules running concurrently): evaluations and tuples over the group;
- * its time comes from the TaskTimers of its task bodies (thread time, reported / jobs).
+ * One evaluation of a rule version in generated code, as a plain value (no destructor, so no
+ * cleanup path in the generated functions): ruleBegin(..) before the rule, ruleEnd(..) after it.
+ * Off: one relaxed load and a branch each; the work is in out-of-line cold functions.
  */
-template <typename Rel>
-struct GroupRuleScope {
-    RuleStat* stat = nullptr;
-    const Rel* rel;
-    std::size_t n0 = 0;
-    GroupRuleScope(std::size_t id, const Rel* rel) : rel(rel) {
-        if (!on()) return;
-        auto& s = detail::state();
-        if (id >= s.ruleCount) return;
-        stat = &s.ruleStats[id];
-        if (rel != nullptr) n0 = rel->size();
-        stat->iteration.store(s.iteration.load(std::memory_order_relaxed), std::memory_order_relaxed);
-        stat->since.store(detail::nowNs(), std::memory_order_relaxed);
-    }
-    ~GroupRuleScope() {
-        if (stat == nullptr) return;
-        stat->since.store(0, std::memory_order_relaxed);
-        bump(stat->evals, 1);
-        if (rel != nullptr) {
-            const std::size_t n1 = rel->size();
-            if (n1 > n0) bump(stat->tuples, n1 - n0);
-        }
-    }
-    GroupRuleScope(const GroupRuleScope&) = delete;
-    GroupRuleScope& operator=(const GroupRuleScope&) = delete;
+struct RuleMark {
+    RuleStat* stat;
+    std::size_t n0;
+    std::int64_t t0;
 };
 
-/** Thread time of one call of a RuleGroup task body (a few calls per thread and group) */
-struct TaskTimer {
-    RuleStat* stat = nullptr;
-    std::int64_t t0 = 0;
-    explicit TaskTimer(std::size_t id) {
-        if (!on()) return;
-        auto& s = detail::state();
-        if (id >= s.ruleCount) return;
-        stat = &s.ruleStats[id];
-        t0 = detail::nowNs();
+namespace detail {
+template <typename Rel>
+SOUFFLE_LIVE_COLD RuleMark ruleBeginSlow(std::size_t id, const Rel* rel, std::int64_t t0) {
+    auto& s = state();
+    if (id >= s.ruleCount) return RuleMark{nullptr, 0, 0};
+    RuleStat* stat = &s.ruleStats[id];
+    const std::size_t n0 = rel != nullptr ? rel->size() : 0;
+    if (t0 == 0) t0 = nowNs();
+    stat->iteration.store(s.iteration.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    stat->since.store(t0, std::memory_order_relaxed);
+    return RuleMark{stat, n0, t0};
+}
+
+/** ns < 0: measure from the mark's start; else add ns (a group member's share) */
+template <typename Rel>
+SOUFFLE_LIVE_COLD void ruleEndSlow(const RuleMark& m, const Rel* rel, std::int64_t ns) {
+    if (ns < 0) ns = nowNs() - m.t0;
+    // one evaluation of a rule version at a time: plain relaxed updates, no locked adds
+    m.stat->since.store(0, std::memory_order_relaxed);
+    bump(m.stat->ns, static_cast<std::uint64_t>(ns));
+    bump(m.stat->evals, 1);
+    if (rel != nullptr) {
+        const std::size_t n1 = rel->size();
+        if (n1 > m.n0) bump(m.stat->tuples, n1 - m.n0);
     }
-    ~TaskTimer() {
-        if (stat != nullptr) {
-            stat->threadNs.fetch_add(static_cast<std::uint64_t>(detail::nowNs() - t0), std::memory_order_relaxed);
-        }
-    }
-    TaskTimer(const TaskTimer&) = delete;
-    TaskTimer& operator=(const TaskTimer&) = delete;
-};
+}
+
+SOUFFLE_LIVE_COLD inline std::int64_t groupShareSlow(std::int64_t t0, std::size_t members) {
+    return (nowNs() - t0) / static_cast<std::int64_t>(members > 0 ? members : 1);
+}
+}  // namespace detail
+
+/** Start of one evaluation of rule version `id`; tuples = size change of rel (nullptr: none) */
+template <typename Rel>
+inline RuleMark ruleBegin(std::size_t id, const Rel* rel) {
+    if (!on()) return RuleMark{nullptr, 0, 0};
+    return detail::ruleBeginSlow(id, rel, 0);
+}
+
+/** End of the evaluation started by m: adds wall time, 1 evaluation and the new tuples */
+template <typename Rel>
+inline void ruleEnd(const RuleMark& m, const Rel* rel) {
+    if (m.stat != nullptr) detail::ruleEndSlow(m, rel, -1);
+}
+
+/**
+ * Rules of a RuleGroup run concurrently in one parallel region, so they are timed once per
+ * group run, not per rule: groupBegin() reads the clock once (0 when off), memberBegin(..)
+ * opens each member without a clock read, groupShare(..) reads the clock once after the
+ * group (and its flushes) and gives each member an equal share of the group's wall time,
+ * memberEnd(..) adds that share, 1 evaluation and the member's new tuples.
+ */
+inline std::int64_t groupBegin() {
+    return on() ? detail::nowNs() : 0;
+}
+
+template <typename Rel>
+inline RuleMark memberBegin(std::size_t id, const Rel* rel, std::int64_t group) {
+    if (group == 0) return RuleMark{nullptr, 0, 0};
+    return detail::ruleBeginSlow(id, rel, group);
+}
+
+inline std::int64_t groupShare(std::int64_t group, std::size_t members) {
+    return group == 0 ? 0 : detail::groupShareSlow(group, members);
+}
+
+template <typename Rel>
+inline void memberEnd(const RuleMark& m, const Rel* rel, std::int64_t share) {
+    if (m.stat != nullptr) detail::ruleEndSlow(m, rel, share);
+}
 
 /** A target without a cheap size: time and evaluations only */
 struct NoSize {
@@ -511,7 +555,6 @@ public:
         }
 #endif
         if (file == nullptr) return;  // silently off: no printing from the engine
-        team = jobs > 0 ? jobs : 1;
         intervalMs = 500;
         if (const char* ms = std::getenv("SOUFFLE_LIVE_MS"); ms != nullptr) {
             const long v = std::atol(ms);
@@ -672,11 +715,7 @@ private:
                 l += '"';
                 detail::appendU(l, i);
                 l += "\":[";
-                detail::appendNum(l,
-                        (r.ns.load(std::memory_order_relaxed) +
-                                r.threadNs.load(std::memory_order_relaxed) / static_cast<double>(team)) *
-                                1e-9,
-                        "%.4f");
+                detail::appendNum(l, r.ns.load(std::memory_order_relaxed) * 1e-9, "%.4f");
                 l += ',';
                 detail::appendU(l, r.tuples.load(std::memory_order_relaxed));
                 l += ',';
@@ -722,7 +761,6 @@ private:
     std::vector<std::uint64_t> lastRule;
     std::FILE* file = nullptr;
     long intervalMs = 500;
-    std::size_t team = 1;
     std::uint64_t samples = 0;
     static constexpr std::uint64_t fullEvery = 60;
     std::size_t peakRss = 0;
