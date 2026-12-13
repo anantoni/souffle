@@ -309,6 +309,12 @@ void MainConfig::unset(std::string_view key) {
     _explicitly_set.erase(_explicitly_set.find(key));
 }
 
+void MainConfig::setDefault(const std::string& key, Single value) {
+    if (!has(key)) {
+        _map[key] = {std::move(value)};
+    }
+}
+
 MainConfig::State MainConfig::state(std::string_view key) const {
     if (contains(_explicitly_set, key)) return State::set;
     if (has(key)) return State::default_;

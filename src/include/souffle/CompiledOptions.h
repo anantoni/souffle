@@ -68,7 +68,7 @@ protected:
     std::size_t num_jobs;
 
     /**
-     * number of IO threads (0 = SOUFFLE_IO_JOBS environment variable, else 1)
+     * number of IO threads (0 = SOUFFLE_IO_JOBS environment variable, else the number of threads)
      */
     std::size_t num_io_jobs;
 
@@ -246,7 +246,7 @@ private:
         }
 #endif
         std::cerr << "    --io-jobs=<NUM>              -- Load and write relations with NUM IO threads\n";
-        std::cerr << "                                    (default: SOUFFLE_IO_JOBS or 1)\n";
+        std::cerr << "                                    (default: SOUFFLE_IO_JOBS, else -j; 1 = no IO threads)\n";
         std::cerr << "    -h                           -- prints this help page.\n";
         std::cerr << "--------------------------------------------------------------------\n";
 #ifdef SOUFFLE_GENERATOR_VERSION

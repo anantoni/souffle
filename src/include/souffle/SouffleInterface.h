@@ -740,7 +740,7 @@ protected:
     std::size_t numThreads = 1;
 
     /**
-     * The number of IO threads (--io-jobs); 0 = SOUFFLE_IO_JOBS environment variable, else 1
+     * The number of IO threads (--io-jobs); 0 = SOUFFLE_IO_JOBS environment variable, else numThreads
      */
     std::size_t numIOJobs = 0;
 

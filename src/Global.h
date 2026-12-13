@@ -78,6 +78,8 @@ public:
     void set(std::string key, Many value);
     /* Erase the entry in the table for the specified key. */
     void unset(std::string_view key);
+    /* Give an unset key a value without flagging it as explicitly set (a pragma may still change it). */
+    void setDefault(const std::string& key, Single value = {});
 
     enum class State { unset, default_, set };
 

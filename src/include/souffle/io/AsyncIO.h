@@ -178,7 +178,8 @@ public:
 
     /**
      * Number of IO threads: `requested` if positive, otherwise the SOUFFLE_IO_JOBS
-     * environment variable, otherwise 1; but not more than the number of CPUs the process
+     * environment variable, otherwise `evalThreads` (the -j value; 0 = OpenMP's default, so
+     * IO gets as many threads as evaluation, docs/defaults.md); but not more than the number of CPUs the process
      * may run on (its affinity mask), or 2 if that is less. Always 1 without OpenMP, because
      * the symbol table is then not thread-safe.
      *
@@ -191,9 +192,9 @@ public:
      * the number of CPUs in that list (IO threads run there, see IOPool::ioCpus()), so IO
      * may use more threads than evaluation (-j).
      */
-    static std::size_t resolveJobs(std::size_t requested) {
+    static std::size_t resolveJobs(std::size_t requested, std::size_t evalThreads = 1) {
 #ifdef IS_PARALLEL
-        std::size_t jobs = 1;
+        std::size_t jobs = evaluationLanes(evalThreads);
         if (requested > 0) {
             jobs = requested;
         } else if (const char* env = std::getenv("SOUFFLE_IO_JOBS")) {
@@ -206,6 +207,7 @@ public:
         return std::min(jobs, std::max<std::size_t>(2, cpusAvailable()));
 #else
         (void)requested;
+        (void)evalThreads;
         return 1;
 #endif
     }

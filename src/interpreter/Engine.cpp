@@ -312,7 +312,8 @@ Engine::Engine(ram::TranslationUnit& tUnit, const std::size_t numberOfThreadsOrZ
           numOfIOJobs(AsyncIO::resolveJobs(
                   global.config().has("io-jobs") && !global.config().get("io-jobs").empty()
                           ? std::stoul(global.config().get("io-jobs"))
-                          : 0)),
+                          : 0,
+                  numOfThreads)),
           isa(tUnit.getAnalysis<ram::analysis::IndexAnalysis>()),
           // IO threads use their own symbol/record table lanes after the evaluation threads' lanes
           recordTable(numOfThreads + (numOfIOJobs > 1 ? numOfIOJobs : 0)),

@@ -863,10 +863,10 @@ Own<ram::Statement> ClauseTranslator::tryDeltaFirst(const ast::Clause& clause) {
     if (delta == atoms.size() || !isPrefix("@delta_", atomNames[delta])) {
         return nullptr;
     }
-    // --autoplan: a version with a user .plan runs exactly the user's order (as stock Souffle),
-    // with no delta-first variant and no chooser site; --autoplan-userplans lets the chooser
-    // override user plans too. Without --autoplan the size rule applies to every version.
-    if (config.has("autoplan") && !config.has("autoplan-userplans") && !orderOverride.has_value()) {
+    // A version with a user .plan runs exactly the user's order (as stock Souffle), with no
+    // delta-first variant and no chooser site; --autoplan-userplans gives such versions the
+    // variant too (and with --autoplan, the chooser may then override the user's order).
+    if (!config.has("autoplan-userplans") && !orderOverride.has_value()) {
         const auto* plan = clause.getExecutionPlan();
         if (plan != nullptr && contains(plan->getOrders(), version)) {
             return nullptr;

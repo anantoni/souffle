@@ -663,7 +663,10 @@ std::vector<MainOption> getMainOptions() {
       {"auto-schedule", 'a', "FILE", "", false,
           "Use profile auto-schedule <FILE> for auto-scheduling."},
       {"parallel-merge", nextOptChar++, "", "", false,
-          "Merge new tuples into full relations with a parallel loop."},
+          "Merge new tuples into full relations with a parallel loop (on by default; "
+          "--no-parallel-merge turns it off)."},
+      {"no-parallel-merge", nextOptChar++, "", "", false,
+          "Merge new tuples into full relations with a serial loop (stock Souffle)."},
       {"no-partitioned-merge", nextOptChar++, "", "", false,
           "Compiled programs: merge relations (e.g. new into full) tuple by tuple instead of "
           "by key-range partitions."},
@@ -713,11 +716,14 @@ std::vector<MainOption> getMainOptions() {
       {"autoplan", nextOptChar++, "", "", false,
           "Compiled programs: choose between the two plans of --delta-first per rule version and "
           "round from measured costs, starting from the --delta-first size rule (docs/autoplan.md). "
-          "Uses only the plans and indexes that --delta-first already compiles. "
+          "Uses only the plans and indexes that --delta-first already compiles. On by default; "
+          "--no-autoplan turns it off. "
           "(.pragma \"autoplan\" \"flip\": the plans take turns, for tests.)"},
+      {"no-autoplan", nextOptChar++, "", "", false,
+          "Compiled programs: no measured plan choice; the --delta-first size rule alone picks the plan."},
       {"autoplan-userplans", nextOptChar++, "", "", false,
-          "With --autoplan: also choose for rule versions that have a user .plan (by default such "
-          "versions run exactly the user's order, with no delta-first variant)."},
+          "Also give rule versions that have a user .plan a delta-first variant (and, with "
+          "--autoplan, a plan choice). By default such versions run exactly the user's order."},
       {"adaptive-join", nextOptChar++, "", "", false,
           "Compile two join orders for semi-naive rule versions and pick one per iteration by relation sizes."},
       {"RamSIPS", nextOptChar++, "NAME", "", false,
@@ -761,7 +767,8 @@ std::vector<MainOption> getMainOptions() {
           "default."},
       {"io-jobs", nextOptChar++, "N", "", false,
           "Load and write relations in parallel using N IO threads (separate from -j). "
-          "Default: the SOUFFLE_IO_JOBS environment variable, else 1."},
+          "Default: the SOUFFLE_IO_JOBS environment variable, else the number of evaluation "
+          "threads (-j). --io-jobs=1 does all IO on the evaluation thread (stock Souffle)."},
       {"legacy", nextOptChar++, "", "", false,
           "Enable legacy support."},
       {"libraries", 'l', "FILE", "", true,
@@ -832,6 +839,19 @@ int main(Global& glb, const char* souffle_executable) {
     auto souffle_start = std::chrono::high_resolution_clock::now();
 
     try {
+        // Defaults of this release (docs/defaults.md): features measured as wins are on unless
+        // switched off. They are defaults, not explicit settings, so pragmas may still change them.
+        for (const auto& [feature, off] : {std::pair<const char*, const char*>{"autoplan", "no-autoplan"},
+                     {"parallel-merge", "no-parallel-merge"}}) {
+            if (glb.config().state(feature) == MainConfig::State::set && glb.config().has(off)) {
+                throw std::runtime_error(
+                        std::string("--") + feature + " and --" + off + " cannot be used together.");
+            }
+            if (!glb.config().has(off)) {
+                glb.config().setDefault(feature);
+            }
+        }
+
         // Take in pragma options from the command line
         if (glb.config().has("pragma")) {
             ast::transform::PragmaChecker::Merger merger(glb);

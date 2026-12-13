@@ -119,9 +119,24 @@ if conf.get('parquet_lib'):
 #   SOUFFLE_MALLOC=/path/libmimalloc.so  -> linked first (with an rpath), so it replaces malloc
 #   SOUFFLE_MALLOC=/path/libmimalloc.a   -> linked whole-archive; SOUFFLE_MALLOC=/path/mimalloc.o also works
 # Large pages are a property of the allocator build/runtime (mimalloc: MIMALLOC_ALLOW_LARGE_OS_PAGES=1,
-# or built with -DMI_DEFAULT_ALLOW_LARGE_OS_PAGES=1). Unset or empty: nothing changes.
+# or built with -DMI_DEFAULT_ALLOW_LARGE_OS_PAGES=1).
+# Unset: the allocator installed next to this script as lib/souffle-malloc/libsouffle-malloc.so
+# (or .a), if there is one (see docs/defaults.md); otherwise nothing changes.
+# Empty or "none": no replacement allocator (the system malloc).
 malloc_link = ""
-malloc_lib = os.environ.get("SOUFFLE_MALLOC", "").strip()
+malloc_lib = os.environ.get("SOUFFLE_MALLOC")
+if malloc_lib is None:
+    malloc_lib = ""
+    for d in [scriptdir / ".." / "lib" / "souffle-malloc", scriptdir / "souffle-malloc"]:
+        for name in ["libsouffle-malloc.so", "libsouffle-malloc.a"]:
+            if (d / name).exists():
+                malloc_lib = str((d / name).resolve())
+                break
+        if malloc_lib:
+            break
+malloc_lib = malloc_lib.strip()
+if malloc_lib.lower() == "none":
+    malloc_lib = ""
 if malloc_lib:
     mp = pathlib.Path(malloc_lib).absolute()
     if not mp.exists():

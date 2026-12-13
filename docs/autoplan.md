@@ -1,7 +1,8 @@
 # Automatic join plans (`--autoplan`)
 
-Branch `autoplan`, off `memfix` c0b1a1c25. Compiled programs only. Off by default; when off the
-generated code is the same as before (byte for byte, checked).
+Branch `autoplan`, off `memfix` c0b1a1c25. Compiled programs only. On by default since release1
+(`--no-autoplan` turns it off; see docs/defaults.md); when off the generated code is the same as
+before (byte for byte, checked).
 
 ## Problem
 
@@ -187,9 +188,9 @@ Souffle would: no delta-first variant, no chooser site, no size rule. `--autopla
 lets the chooser handle such versions like all others (the size rule and the chooser apply to
 their two plans).
 
-Without `--autoplan`, `--delta-first` (the memfix size rule, default 64) applies to every
-version, user plans included: a planned version whose plan does not start with its delta runs
-the delta-first plan when |D| <= 64. That is unchanged.
+Since release1 this holds with `--no-autoplan` too: a version with a user `.plan` gets no
+delta-first variant unless `--autoplan-userplans` is given (before, without `--autoplan` the
+memfix size rule applied to every version, user plans included).
 
 On the Doop programs used here (souffle-plan.dl, 19 `.plan` directives) only one rule has a
 planned version that does not start with its delta (MethodHandleCallGraphEdge_Candidate, versions
@@ -209,10 +210,11 @@ on the thread that sets up the round, under a per-site mutex.
 
 ## Switches
 
-- `--autoplan` (souffle option): emit chooser sites. Needs `--delta-first` > 0 (default 64).
-  Ignored by the interpreter (it keeps the static size test).
-- `--autoplan-userplans` (souffle option, with `--autoplan`): also choose for versions with a user
-  `.plan` (see User plans).
+- `--autoplan` (souffle option, on by default): emit chooser sites. Needs `--delta-first` > 0
+  (default 64). Ignored by the interpreter (it keeps the static size test).
+- `--no-autoplan` (souffle option): no chooser sites; the size rule alone picks the plan.
+- `--autoplan-userplans` (souffle option): also give versions with a user `.plan` the delta-first
+  variant and, with `--autoplan`, a chooser site (see User plans).
 - `SOUFFLE_AUTOPLAN` (run time): unset or `1` = choose; `0` = the memfix rule (d <= N);
   `alt` = delta-first always (for measurements).
 - `SOUFFLE_AUTOPLAN_REPORT=3`: as 2, plus one stderr line per decision (`aptrace`) and per measured

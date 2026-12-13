@@ -3,8 +3,9 @@
 This branch lets Soufflé load input relations and write output relations on a
 pool of IO threads, separate from the evaluation threads of `-j`. It works for
 `IO=file` (CSV, also gzip) and `IO=parquet`, in the interpreter and in
-compiled programs (`-o`, `-c`). With one IO thread (the default) nothing
-changes.
+compiled programs (`-o`, `-c`). Since release1 the default number of IO
+threads is the number of evaluation threads (`-j`); with one IO thread
+(`--io-jobs=1`, or `-j1`) nothing changes.
 
 ## Usage
 
@@ -16,7 +17,8 @@ SOUFFLE_IO_JOBS=16 ./analysis -F facts -D out            # default when no --io-
 ```
 
 Precedence: `--io-jobs` of the binary > `--io-jobs` given to `souffle` when
-compiling > `SOUFFLE_IO_JOBS` > 1. Without OpenMP the symbol table is not
+compiling > `SOUFFLE_IO_JOBS` > the number of evaluation threads (`-j`;
+before release1: 1). Without OpenMP the symbol table is not
 thread-safe and IO always runs on one thread. Embedded programs
 (`SouffleProgram`) have `setNumIOJobs(n)`.
 

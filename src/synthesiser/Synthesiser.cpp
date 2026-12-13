@@ -5360,7 +5360,7 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
         };
         auto& body = runFunction.body();
         body << "{\n";
-        body << "const std::size_t ioJobs = performIO ? AsyncIO::resolveJobs(getNumIOJobs()) : 1;\n";
+        body << "const std::size_t ioJobs = performIO ? AsyncIO::resolveJobs(getNumIOJobs(), getNumThreads()) : 1;\n";
         body << "const std::size_t evalLanes = AsyncIO::evaluationLanes(getNumThreads());\n";
         body << "if (ioJobs > 1) {\n";
         body << "symTable.setNumLanes(evalLanes + ioJobs);\n";
