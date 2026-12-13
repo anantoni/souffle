@@ -170,6 +170,16 @@ runs `default` for 2^k rounds (k = number of failures, capped at 1024 rounds). W
 thus cost at most one round each, and their number grows only logarithmically with the number of
 rounds.
 
+An override also failed when its plan cost more than the default's prediction by any amount and
+more than 2x its own prediction: then the chosen plan's model no longer describes it, and the
+next round's prediction is no better. FlowLog cspa-httpd, ValueAlias via delta ValueFlow: F's
+cost per delta tuple rises from 2 to 119 us over rounds 3-10 as the relations it probes grow,
+while d stays near 15k. F at round 9 cost 569 ms, 6x its prediction and 17% above S's prediction
+(484 ms, scaled by S's grown outer relation), so it passed the 20% test; round 10 then ran F
+again at 1.8 s, predicted 53 ms, against 1.25 s for S. main10 flipped between the two paths from
+run to run (round 9 failed or passed by chance: 1.1 or 3.4 s of thread time on that rule); now it
+fails, and cspa-httpd takes main10's fast path every time.
+
 ## User plans
 
 A rule version with a user `.plan` runs exactly the user's order under `--autoplan`, as stock

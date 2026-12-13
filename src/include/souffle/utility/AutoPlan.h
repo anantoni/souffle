@@ -36,6 +36,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -213,6 +214,7 @@ public:
                 f = !def;
                 override = true;
                 predDefault = pDef;
+                predChosen = pOther;
                 overrides++;
             } else if (!def && dd > 2 * std::max(model[1].maxD(), probedD) && dd <= growth * model[1].maxD() &&
                        pF <= minStakesNs * team()) {
@@ -245,6 +247,7 @@ public:
                 f = true;
                 override = true;
                 predDefault = pS;
+                predChosen = std::numeric_limits<double>::infinity();
                 explored = true;
                 overrides++;
                 trials++;
@@ -324,7 +327,12 @@ private:
             if (trace()) {
                 std::fprintf(stderr, "apfold %zu p%d d%.0f cost %.0f ranges %llu\n", id, p, lastD, c, (unsigned long long)r);
             }
-            if (lastOverride && p == (lastF ? 1 : 0) && c > predDefault * (1 + margin)) {
+            // a failed override: the chosen plan cost more than the default was predicted to, by the
+            // margin; or by any amount when the chosen plan's own prediction was off by more than
+            // 2x (its model has stopped describing it, e.g. F's cost per delta tuple rising with
+            // the relations it probes, so its next prediction is no better)
+            if (lastOverride && p == (lastF ? 1 : 0) &&
+                    (c > predDefault * (1 + margin) || (c > predDefault && c > 2 * predChosen))) {
                 failures++;
                 cooldown = std::uint64_t(1) << std::min<std::uint64_t>(failures, maxBackoffLog);
             }
@@ -345,6 +353,7 @@ private:
     bool lastOverride = false;
     bool override = false;
     double predDefault = 0;
+    double predChosen = 0;
     std::uint64_t cooldown = 0;
     std::uint64_t rounds[2] = {0, 0};
     std::uint64_t overrides = 0;
