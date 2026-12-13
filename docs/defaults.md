@@ -1,9 +1,27 @@
-# Defaults of this fork (release1)
+# Defaults of this fork (release1 to release4)
 
 Everything that was measured as a win is on by default. Each feature keeps an off-switch.
 Plain `souffle -jN -o prog program.dl` gives the configuration all our adopted numbers were
 measured with (it used to need `--parallel-merge --autoplan` when compiling and
 `--io-jobs=N` when running).
+
+## Changed in release4
+
+| feature | default | off-switch |
+|---|---|---|
+| split output for `-o` / `-c`: large rules, rule-group setups and stratum tasks go to extra source files, bundled into N translation units under `<binary>.src/` | on for programs with at least 400 queries; `SOUFFLE_SPLIT=1` forces it for any program | `SOUFFLE_SPLIT=0` (one source file, as before) |
+| number of translation units of split output | `SOUFFLE_SPLIT_UNITS=N`, else min(16, CPUs `souffle` may run on) | `SOUFFLE_SPLIT_UNITS=1` |
+| parallel compile of several sources in `souffle-compile.py` (split output, or `-G`/`-C` sources) | `SOUFFLE_COMPILE_JOBS=N`, else min(16, CPUs it may run on), at most one job per source | `SOUFFLE_COMPILE_JOBS=1` |
+
+With LTO on (the default) each unit is compiled to an LTO object in parallel and the link runs
+the code generation in `-flto=N` partitions.
+
+The allocator is now part of the install: configure with
+`-DSOUFFLE_MALLOC_LIBRARY=/path/to/libmimalloc.so.2` (a shared or static allocator build) and
+`cmake --install` places it in `<prefix>/lib/souffle-malloc/` with its soname link, the
+`libsouffle-malloc.so` link that `souffle-compile.py` looks for, and its licence
+(`SOUFFLE_MALLOC_LICENSE`, else a `LICENSE` next to the library or one directory up). Without
+that option nothing is installed there and compiled programs use the system malloc.
 
 ## Changed in release1
 

@@ -654,6 +654,68 @@ install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/souffle-compile.py DESTINATION bin)
 configure_file(souffle-live ${CMAKE_CURRENT_BINARY_DIR}/souffle-live COPYONLY)
 install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/souffle-live DESTINATION bin)
 
+# Replacement allocator for compiled programs (docs/defaults.md). SOUFFLE_MALLOC_LIBRARY names a
+# built allocator library (a shared one such as libmimalloc.so.2, or a static .a); `cmake --install`
+# then places it in <prefix>/lib/souffle-malloc/ with its soname link and the libsouffle-malloc.so
+# (or .a) name that the installed souffle-compile.py looks for, plus its licence file
+# (SOUFFLE_MALLOC_LICENSE, else a LICENSE file next to the library or one directory up).
+# Empty (the default): nothing is installed and compiled programs use the system malloc.
+set(SOUFFLE_MALLOC_LIBRARY "" CACHE FILEPATH
+    "Allocator library (e.g. a mimalloc build's libmimalloc.so.2) installed as lib/souffle-malloc for compiled programs")
+set(SOUFFLE_MALLOC_LICENSE "" CACHE FILEPATH "Licence file installed with SOUFFLE_MALLOC_LIBRARY")
+if (SOUFFLE_MALLOC_LIBRARY)
+    get_filename_component(MALLOC_REAL "${SOUFFLE_MALLOC_LIBRARY}" REALPATH)
+    if (NOT EXISTS "${MALLOC_REAL}")
+        message(FATAL_ERROR "SOUFFLE_MALLOC_LIBRARY: cannot find '${SOUFFLE_MALLOC_LIBRARY}'")
+    endif ()
+    get_filename_component(MALLOC_NAME "${MALLOC_REAL}" NAME)
+    get_filename_component(MALLOC_DIR "${MALLOC_REAL}" DIRECTORY)
+    set(MALLOC_DEST "lib/souffle-malloc")
+    if (MALLOC_NAME MATCHES "\\.a$")
+        install(FILES "${MALLOC_REAL}" DESTINATION ${MALLOC_DEST} RENAME libsouffle-malloc.a)
+    else ()
+        # the soname is what compiled programs record and load at run time
+        set(MALLOC_SONAME "")
+        if (CMAKE_OBJDUMP)
+            execute_process(COMMAND "${CMAKE_OBJDUMP}" -p "${MALLOC_REAL}"
+                    OUTPUT_VARIABLE MALLOC_DUMP ERROR_QUIET RESULT_VARIABLE MALLOC_DUMP_STATUS)
+            if (MALLOC_DUMP_STATUS EQUAL 0 AND MALLOC_DUMP MATCHES "SONAME[ \t]+([^ \t\r\n]+)")
+                set(MALLOC_SONAME "${CMAKE_MATCH_1}")
+            endif ()
+        endif ()
+        if (NOT MALLOC_SONAME AND MALLOC_NAME MATCHES "^(.*\\.so\\.[0-9]+)\\.")
+            set(MALLOC_SONAME "${CMAKE_MATCH_1}")
+        endif ()
+        install(FILES "${MALLOC_REAL}" DESTINATION ${MALLOC_DEST}
+                PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+        set(MALLOC_LINKS "libsouffle-malloc.so")
+        if (MALLOC_SONAME AND NOT MALLOC_SONAME STREQUAL MALLOC_NAME)
+            list(APPEND MALLOC_LINKS "${MALLOC_SONAME}")
+        endif ()
+        foreach (LINK ${MALLOC_LINKS})
+            install(CODE "
+                set(DIR \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${MALLOC_DEST}\")
+                file(REMOVE \"\${DIR}/${LINK}\")
+                file(CREATE_LINK \"${MALLOC_NAME}\" \"\${DIR}/${LINK}\" SYMBOLIC)
+                message(STATUS \"Installing: \${DIR}/${LINK} -> ${MALLOC_NAME}\")")
+        endforeach ()
+    endif ()
+    set(MALLOC_LICENSE_FILE "${SOUFFLE_MALLOC_LICENSE}")
+    if (NOT MALLOC_LICENSE_FILE)
+        foreach (CAND "${MALLOC_DIR}/LICENSE" "${MALLOC_DIR}/../LICENSE")
+            if (NOT MALLOC_LICENSE_FILE AND EXISTS "${CAND}")
+                set(MALLOC_LICENSE_FILE "${CAND}")
+            endif ()
+        endforeach ()
+    endif ()
+    if (MALLOC_LICENSE_FILE)
+        string(REGEX REPLACE "^lib" "" MALLOC_STEM "${MALLOC_NAME}")
+        string(REGEX REPLACE "\\..*$" "" MALLOC_STEM "${MALLOC_STEM}")
+        install(FILES "${MALLOC_LICENSE_FILE}" DESTINATION ${MALLOC_DEST} RENAME "LICENSE-${MALLOC_STEM}")
+    endif ()
+    message(STATUS "Replacement allocator for compiled programs: ${MALLOC_REAL}")
+endif ()
+
 # ---------------------------------------
 
 # FIXME: Ideally, eventually we will move these out to the "tests" subdirectory
