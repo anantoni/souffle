@@ -1219,6 +1219,94 @@ public:
         return r != 0;
     }
 
+    /**
+     * Inserts the m keys ks (best in this tree's order) as insert(k, hints) would, and calls
+     * onNew(i) for every ks[i] that was inserted. The leaves of up to insertBatchSize keys are
+     * located first, with their descents interleaved: each step searches one node of every key and
+     * prefetches the child it moves to, so the cache misses of the keys overlap instead of following
+     * one another. Each key is then inserted with its located leaf as the insert hint, which
+     * insertKey() uses only if that leaf still covers the key under a valid read lease (any other
+     * key does the full descent, now mostly through cached nodes). Safe with concurrent inserts.
+     */
+    static constexpr std::size_t insertBatchSize = 16;
+
+    template <class F>
+    void insertBatch(const Key* ks, std::size_t m, operation_hints& hints, F&& onNew) {
+        node* leaf[insertBatchSize];
+        for (std::size_t s = 0; s < m; s += insertBatchSize) {
+            const std::size_t e = std::min(m, s + insertBatchSize);
+            locateLeaves(ks + s, e - s, leaf);
+            for (std::size_t i = s; i < e; i++) {
+                if (leaf[i - s] != nullptr) {
+                    hints.last_insert.access(leaf[i - s]);
+                }
+                if (insert(ks[i], hints)) {
+                    onNew(i);
+                }
+            }
+        }
+    }
+
+protected:
+    /**
+     * The leaf each of the m <= insertBatchSize keys ks would be inserted into, or nullptr where a
+     * concurrent change was seen (or the key is in an inner node). Descents interleaved, children
+     * prefetched; every node is read under a read lease that is validated before its child is used.
+     */
+    void locateLeaves(const Key* ks, std::size_t m, node** out) {
+        node* r = nullptr;
+        while (true) {
+            auto rl = root_lock.start_read();
+            r = root;
+            if (root_lock.end_read(rl)) {
+                break;
+            }
+        }
+        node* cur[insertBatchSize];
+        unsigned char act[insertBatchSize];
+        for (std::size_t i = 0; i < m; i++) {
+            out[i] = nullptr;
+            cur[i] = r;
+            act[i] = static_cast<unsigned char>(i);
+        }
+        std::size_t na = r == nullptr ? 0 : m;
+        while (na != 0) {
+            std::size_t w = 0;
+            for (std::size_t j = 0; j < na; j++) {
+                const std::size_t i = act[j];
+                node* c = cur[i];
+                if (!c->inner) {
+                    out[i] = c;
+                    continue;
+                }
+                auto lease = c->lock.start_read();
+                const size_type n = c->numElements;
+                if (n > node::maxKeys) {
+                    continue;
+                }
+                auto a = &(c->keys[0]);
+                auto b = &(c->keys[n]);
+                auto pos = search.lower_bound(ks[i], a, b, weak_comp);
+                if (isSet && pos != b && weak_equal(*pos, ks[i])) {
+                    continue;
+                }
+                node* ch = c->getChild(static_cast<size_type>(pos - a));
+                if (ch == nullptr || !c->lock.validate(lease)) {
+                    continue;
+                }
+                const char* p = reinterpret_cast<const char*>(ch);
+                for (std::size_t off = 0; off < sizeof(leaf_node); off += 64) {
+                    __builtin_prefetch(p + off);
+                }
+                cur[i] = ch;
+                act[w++] = static_cast<unsigned char>(i);
+            }
+            na = w;
+        }
+    }
+
+public:
+
 protected:
     // the number of elements; with the size check on (BTreeCount.h), checked against a walk
     size_type countSize() const {

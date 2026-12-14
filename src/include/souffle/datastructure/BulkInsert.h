@@ -1146,6 +1146,42 @@ bool allIndexesSets(Rel& rel) {
     return ok;
 }
 
+/** Batched leaf location in the range inserts (env SOUFFLE_BULK_BATCH_INSERT=0: off; see btree::insertBatch). */
+inline bool batchInsertOn() {
+    static const bool v = [] {
+        const char* e = std::getenv("SOUFFLE_BULK_BATCH_INSERT");
+        return e == nullptr || std::string(e) != "0";
+    }();
+    return v;
+}
+
+struct NoNew {
+    void operator()(std::size_t) const {}
+};
+
+template <class Ind, class Tuple, class = void>
+struct HasInsertBatch : std::false_type {};
+template <class Ind, class Tuple>
+struct HasInsertBatch<Ind, Tuple,
+        std::void_t<decltype(std::declval<Ind&>().insertBatch(std::declval<const Tuple*>(), std::size_t(0),
+                std::declval<typename Ind::operation_hints&>(), NoNew()))>> : std::true_type {};
+
+/** Insert the sorted range run[0, n) into the index ind; onNew(i) for every run[i] that was new. */
+template <class Ind, class Tuple, class F>
+void insertRange(Ind& ind, const Tuple* run, std::size_t n, typename Ind::operation_hints& hints, F&& onNew) {
+    if constexpr (HasInsertBatch<Ind, Tuple>::value) {
+        if (batchInsertOn()) {
+            ind.insertBatch(run, n, hints, onNew);
+            return;
+        }
+    }
+    for (std::size_t i = 0; i < n; i++) {
+        if (ind.insert(run[i], hints)) {
+            onNew(i);
+        }
+    }
+}
+
 /**
  * The partitioned insert as one key range on the calling thread: no tasks, no buckets. The tuples
  * (of part if not null, else of the lanes) are sorted in master order and inserted with one set of
@@ -1178,11 +1214,7 @@ void serialInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
         sortRun(run, cmp);
         typename Ind::operation_hints hints;
         std::size_t w = 0;
-        for (std::size_t i = 0; i < run.size(); i++) {
-            if (ind.insert(run[i], hints)) {
-                run[w++] = run[i];
-            }
-        }
+        insertRange(ind, run.data(), run.size(), hints, [&](std::size_t i) { run[w++] = run[i]; });
         run.resize(w);
     });
     if constexpr (K > 1) {
@@ -1196,9 +1228,7 @@ void serialInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
                 using Ind = std::remove_reference_t<decltype(ind)>;
                 sortRun(sec, cmp);
                 typename Ind::operation_hints hints;
-                for (const Tuple& x : sec) {
-                    ind.insert(x, hints);
-                }
+                insertRange(ind, sec.data(), sec.size(), hints, NoNew());
             });
         }
     }
@@ -1361,11 +1391,7 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part, std::siz
                 sortRun(run, cmp);
                 typename Ind::operation_hints hints;
                 std::size_t w = 0;
-                for (std::size_t i = 0; i < run.size(); i++) {
-                    if (ind.insert(run[i], hints)) {
-                        run[w++] = run[i];
-                    }
-                }
+                insertRange(ind, run.data(), run.size(), hints, [&](std::size_t i) { run[w++] = run[i]; });
                 run.resize(w);
             });
         }
@@ -1421,9 +1447,7 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part, std::siz
                     using Ind = std::remove_reference_t<decltype(ind)>;
                     sortRun(run, cmp);
                     typename Ind::operation_hints hints;
-                    for (const Tuple& x : run) {
-                        ind.insert(x, hints);
-                    }
+                    insertRange(ind, run.data(), run.size(), hints, NoNew());
                 });
             }
             SOUFFLE_BULK_MARK(7)
@@ -1616,9 +1640,7 @@ void partitionedInsertTasked(
                     using Ind = std::remove_reference_t<decltype(ind)>;
                     sortRun(run, cmp);
                     typename Ind::operation_hints hints;
-                    for (const Tuple& x : run) {
-                        ind.insert(x, hints);
-                    }
+                    insertRange(ind, run.data(), run.size(), hints, NoNew());
                 });
             }
             mark(2);
@@ -1662,11 +1684,7 @@ void partitionedInsertTasked(
             sortRun(run, cmp);
             typename Ind::operation_hints hints;
             std::size_t w = 0;
-            for (std::size_t i = 0; i < run.size(); i++) {
-                if (ind.insert(run[i], hints)) {
-                    run[w++] = run[i];
-                }
-            }
+            insertRange(ind, run.data(), run.size(), hints, [&](std::size_t i) { run[w++] = run[i]; });
             run.resize(w);
         });
     }
@@ -1705,9 +1723,7 @@ void partitionedInsertTasked(
                 using Ind = std::remove_reference_t<decltype(ind)>;
                 sortRun(run, cmp);
                 typename Ind::operation_hints hints;
-                for (const Tuple& x : run) {
-                    ind.insert(x, hints);
-                }
+                insertRange(ind, run.data(), run.size(), hints, NoNew());
             });
         }
         mark(4);
