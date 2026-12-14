@@ -329,7 +329,7 @@ public:
                 [[fallthrough]];
             case 1:
                 // one call site, always inlined (outlined, it cost netflix +1% instructions)
-                checkNow(lane, t, rel, ctx, post, steps);
+                checkNow(lane, t, rel, ctx, post, steps, site.lane(i));
                 return;
             case 2:
                 if (!post() || (recentBits != 0 && lane.recent.seen(t, recentBits))) {
@@ -360,11 +360,25 @@ public:
 
     /** The head check at the push (modes 1 and 4). */
     template <class Rel, class Ctx, class Post>
-    __attribute__((always_inline)) inline void checkNow(Lane<Tuple>& lane, const Tuple& t, const Rel& rel, Ctx& ctx, Post& post, std::uint64_t* steps) {
+    __attribute__((always_inline)) inline void checkNow(Lane<Tuple>& lane, const Tuple& t, const Rel& rel, Ctx& ctx, Post& post, std::uint64_t* steps, hck::SiteLane* sl) {
         if (hck::recentFirst() && recentBits != 0) {
+            if (sl != nullptr && hck::recentAdapt()) {
+                if (sl->rfOff != 0) {
+                    // this site's repeats were rarely recent (SOUFFLE_HCK_RF_ADAPT): no filter
+                    sl->rfOff--;
+                    if (!rel.containsFinger(t, ctx, steps) && post()) {
+                        lane.v.push_back(t);
+                    }
+                    return;
+                }
+            }
             // the recent table holds only tuples that are in rel or already buffered
             auto* rs = lane.recent.slotOf(t, recentBits);
-            if (lane.recent.holds(rs, t)) {
+            const bool hit = lane.recent.holds(rs, t);
+            if (sl != nullptr && hck::recentAdapt()) {
+                sl->recordRecent(hit);
+            }
+            if (hit) {
                 lane.repeats++;
                 return;
             }

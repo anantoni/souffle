@@ -34,6 +34,12 @@
  *   SOUFFLE_HCK_RF=0|1   modes 1 and 4 (default 1): look the candidate up in the thread's recent-push
  *                        filter (SOUFFLE_DUP_RECENT) before the head check; a hit is dropped without
  *                        a B-tree search. The filter then also remembers candidates found in R.
+ *   SOUFFLE_HCK_RF_ADAPT=0|1  with SOUFFLE_HCK_RF (default 1): each site and thread measures the
+ *                        filter's hit rate on windows of 4096 candidates; a site whose window hits
+ *                        under 1/64 of its candidates skips the filter (no lookup, no store) for the
+ *                        next 16 windows, then measures again. On spring 2objH, the rules whose
+ *                        repeats were derived in earlier rounds (HeapInterproceduralAssign: half of all
+ *                        head checks, 0.1% filter hits) pay the filter's hash and cache miss for nothing.
  *   SOUFFLE_HCK_BLOCK=N  block size of mode 2 (default 4096).
  *   SOUFFLE_HCK_DEFER_CAP=N  mode 3 queue size per thread before an early check (default 2^20).
  *   SOUFFLE_HCK_COST_BLOCK=N mode 4 block size (default 65536); rounds under four blocks of candidates
@@ -104,6 +110,12 @@ inline bool recentFirst() {
     return v;
 }
 
+/** SOUFFLE_HCK_RF_ADAPT: per site, skip the recent-push filter while it rarely hits (default 1). */
+inline bool recentAdapt() {
+    static const bool v = detail::envLong("SOUFFLE_HCK_RF_ADAPT", 1) != 0;
+    return v;
+}
+
 inline bool statsOn() {
     static const bool v = detail::envLong("SOUFFLE_HCK_STATS", 0) != 0;
     return v;
@@ -155,6 +167,23 @@ struct alignas(64) SiteLane {
     std::uint32_t dups = 0;
     std::uint32_t tick = 0;
     bool defer = false;
+    // SOUFFLE_HCK_RF_ADAPT: recent-filter lookups and hits of the current window; candidates left
+    // to check without the filter
+    std::uint32_t rfN = 0;
+    std::uint32_t rfHits = 0;
+    std::uint32_t rfOff = 0;
+
+    static constexpr std::uint32_t RfWindow = 4096;
+    /** Record one recent-filter lookup; after a window with under 1/64 hits, skip the filter. */
+    void recordRecent(bool hit) {
+        rfHits += hit ? 1 : 0;
+        if (++rfN == RfWindow) {
+            if (rfHits * 64 < rfN) {
+                rfOff = 16 * RfWindow;
+            }
+            rfN = rfHits = 0;
+        }
+    }
 
     void record(bool dup) {
         n++;
