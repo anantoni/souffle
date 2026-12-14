@@ -6227,8 +6227,10 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
     }
     hook << "\n#ifndef __EMBEDDED_SOUFFLE__\n";
     hook << "#include \"souffle/CompiledOptions.h\"\n";
+    hook << "#include \"souffle/utility/WaitPolicy.h\"\n";
 
     hook << "int main(int argc, char** argv)\n{\n";
+    hook << "souffle::defaultPassiveWait(argv);\n";
     hook << "try{\n";
 
     // parse arguments

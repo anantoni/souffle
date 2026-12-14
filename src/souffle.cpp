@@ -11,6 +11,7 @@
  */
 
 #include "MainDriver.h"
+#include "souffle/utility/WaitPolicy.h"
 
 #include <sstream>
 #include <vector>
@@ -40,6 +41,7 @@ bool processArgs(souffle::Global& glb, int argc, char** argv) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    souffle::defaultPassiveWait(argv);
     souffle::Global glb;
 
     processArgs(glb, argc, argv);
