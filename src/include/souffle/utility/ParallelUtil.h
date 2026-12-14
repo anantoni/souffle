@@ -757,75 +757,105 @@ public:
                 c.store(0, std::memory_order_relaxed);
             }
         }
+        // The per-task steps are member templates of the single task type, called from folds over
+        // the pack: lambdas inside run()/team() would be instantiated once per task with a symbol
+        // name that spells out every task type of the group (quadratic symbol size, slow compile
+        // and link of large groups).
+        std::size_t k = 0;
         if (!concurrentRulesOn()) {
-            std::size_t k = 0;
-            auto alone = [&](auto& t) {
-                if constexpr (Timed > 0) {
-                    const std::uint64_t t0 = ticks();
-                    t.obj.runAlone(t.fn);
-                    addCost(k, (ticks() - t0) * groupTeamSize());
-                } else {
-                    t.obj.runAlone(t.fn);
-                }
-                ++k;
-            };
-            (alone(tasks), ...);
+            (runTaskAlone(tasks, k++), ...);
             return;
         }
         // tasks that must run on their own go first; they conflict with no task of the group
-        std::size_t k = 0;
-        auto aloneFirst = [&](auto& t) {
-            if (!t.obj.joins()) {
-                if constexpr (Timed > 0) {
-                    const std::uint64_t t0 = ticks();
-                    t.obj.runAlone(t.fn);
-                    addCost(k, (ticks() - t0) * groupTeamSize());
-                } else {
-                    t.obj.runAlone(t.fn);
-                }
-            }
-            ++k;
-        };
-        (aloneFirst(tasks), ...);
+        (aloneFirst(tasks, k++), ...);
         const bool fork = ((tasks.obj.joins() && tasks.obj.worthForking()) || ...);
 #pragma omp parallel if (fork)
         { team(tasks...); }
     }
 
 private:
+    /** Runs task k on its own (its own region if it needs one); Timed: wall time times the team size. */
+    template <class Task>
+    void runTaskAlone(Task& t, std::size_t k) {
+        if constexpr (Timed > 0) {
+            const std::uint64_t t0 = ticks();
+            t.obj.runAlone(t.fn);
+            addCost(k, (ticks() - t0) * groupTeamSize());
+        } else {
+            (void)k;
+            t.obj.runAlone(t.fn);
+        }
+    }
+
+    template <class Task>
+    void aloneFirst(Task& t, std::size_t k) {
+        if (!t.obj.joins()) {
+            runTaskAlone(t, k);
+        }
+    }
+
+    /** First pass of a thread over task k: whole chunks (fn(0)). */
+    template <class Task>
+    void takeChunks(Task& t, std::size_t k, [[maybe_unused]] std::uint64_t* local,
+            [[maybe_unused]] std::uint64_t& last) {
+        if (t.obj.joins()) {
+#ifdef SOUFFLE_LIVE_MEMBER_TRUTH
+            // validation build: a full clock read around every task call, added at once
+            if constexpr (Timed > 0) {
+                const std::uint64_t t0 = truthNs();
+                t.fn(0);
+                addCost(k, truthNs() - t0);
+            } else {
+                t.fn(0);
+            }
+#else
+            t.fn(0);
+            if constexpr (Timed > 0) {
+                const std::uint64_t now = groupTicks();
+                local[k] += now - last;
+                last = now;
+            }
+#endif
+        }
+        (void)k;
+    }
+
+    /** An idle thread helps task k if it has ranges on offer (fn(1)); returns whether it did. */
+    template <class Task>
+    bool helpTask(Task& t, std::size_t k, [[maybe_unused]] std::uint64_t* local) {
+        if (!(t.obj.joins() && t.obj.hasOffers())) {
+            return false;
+        }
+        st.idle.fetch_sub(1);
+        if constexpr (Timed > 0) {
+#ifdef SOUFFLE_LIVE_MEMBER_TRUTH
+            const std::uint64_t t0 = truthNs();
+            t.fn(1);
+            addCost(k, truthNs() - t0);
+#else
+            const std::uint64_t t0 = groupTicks();
+            t.fn(1);
+            local[k] += groupTicks() - t0;
+#endif
+        } else {
+            (void)k;
+            t.fn(1);
+        }
+        st.idle.fetch_add(1);
+        return true;
+    }
+
     template <class... Tasks>
     void team(Tasks&... tasks) {
         // Timed: ticks per task of this thread (unused when not timed)
-        [[maybe_unused]] std::uint64_t local[Timed > 0 ? Timed : 1] = {};
-        [[maybe_unused]] std::uint64_t last = 0;
+        std::uint64_t local[Timed > 0 ? Timed : 1] = {};
+        std::uint64_t last = 0;
         if constexpr (Timed > 0) {
             last = groupTicks();
         }
         st.working.fetch_add(1);
         std::size_t k = 0;
-        auto take = [&](auto& t) {
-            if (t.obj.joins()) {
-#ifdef SOUFFLE_LIVE_MEMBER_TRUTH
-                // validation build: a full clock read around every task call, added at once
-                if constexpr (Timed > 0) {
-                    const std::uint64_t t0 = truthNs();
-                    t.fn(0);
-                    addCost(k, truthNs() - t0);
-                } else {
-                    t.fn(0);
-                }
-#else
-                t.fn(0);
-                if constexpr (Timed > 0) {
-                    const std::uint64_t now = groupTicks();
-                    local[k] += now - last;
-                    last = now;
-                }
-#endif
-            }
-            ++k;
-        };
-        (take(tasks), ...);
+        (takeChunks(tasks, k++, local, last), ...);
         st.stopWorking();
         st.idle.fetch_add(1);
         unsigned spins = 0;
@@ -833,28 +863,7 @@ private:
             if (st.offered.load() > 0) {
                 bool any = false;
                 std::size_t h = 0;
-                auto help = [&](auto& t) {
-                    if (t.obj.joins() && t.obj.hasOffers()) {
-                        st.idle.fetch_sub(1);
-                        if constexpr (Timed > 0) {
-#ifdef SOUFFLE_LIVE_MEMBER_TRUTH
-                            const std::uint64_t t0 = truthNs();
-                            t.fn(1);
-                            addCost(h, truthNs() - t0);
-#else
-                            const std::uint64_t t0 = groupTicks();
-                            t.fn(1);
-                            local[h] += groupTicks() - t0;
-#endif
-                        } else {
-                            t.fn(1);
-                        }
-                        st.idle.fetch_add(1);
-                        any = true;
-                    }
-                    ++h;
-                };
-                (help(tasks), ...);
+                ((any |= helpTask(tasks, h++, local)), ...);
                 if (any) {
                     spins = 0;
                     continue;
