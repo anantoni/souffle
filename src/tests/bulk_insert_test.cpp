@@ -22,9 +22,11 @@
 #include "souffle/datastructure/BTree.h"
 #include "souffle/datastructure/BulkInsert.h"
 #include "souffle/datastructure/DupFilter.h"
+#include "souffle/datastructure/LambdaBTree.h"
 #include "souffle/utility/ParallelUtil.h"
 #include <algorithm>
 #include <cstdlib>
+#include <functional>
 #include <random>
 #include <set>
 #include <vector>
@@ -54,15 +56,29 @@ struct Cmp {
     }
 };
 
-/** Same shape as a generated direct relation with indexes [0,1,2], [2,0,1] and [1]. */
+// the batched insert does not call a LambdaBTree functor: bulk inserts must not use it there
+static_assert(!bulk::detail::HasInsertBatch<
+              LambdaBTreeSet<t_tuple, std::function<RamDomain(t_tuple&)>, Cmp<0, 1, 2, 3>>, t_tuple>::value);
+static_assert(bulk::detail::HasInsertBatch<btree_set<t_tuple, Cmp<0, 1, 2, 3>>, t_tuple>::value);
+
+/** Same shape as a generated direct relation with indexes [0,1,2], [2,0,1] and [1] ([1,2,0] with all sets). */
 struct Rel {
     using t_tuple = test::t_tuple;
     using t_comparator_0 = Cmp<0, 1, 2, 3>;
     using t_comparator_1 = Cmp<2, 0, 1, 3>;
+#ifdef SOUFFLE_BULK_TEST_ALL_SETS
+    // all indexes full-order sets: the all-index insert path
+    using t_comparator_2 = Cmp<1, 2, 0, 3>;
+#else
     using t_comparator_2 = Cmp<1, 0, 0, 1>;
+#endif
     using t_ind_0 = btree_set<t_tuple, t_comparator_0>;
     using t_ind_1 = btree_set<t_tuple, t_comparator_1>;
+#ifdef SOUFFLE_BULK_TEST_ALL_SETS
+    using t_ind_2 = btree_set<t_tuple, t_comparator_2>;
+#else
     using t_ind_2 = btree_multiset<t_tuple, t_comparator_2>;
+#endif
     t_ind_0 ind_0;
     t_ind_1 ind_1;
     t_ind_2 ind_2;

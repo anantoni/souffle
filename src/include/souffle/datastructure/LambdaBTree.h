@@ -55,6 +55,13 @@ public:
             : parenttype(comp, weak_comp) {}
 
     /**
+     * The batched insert of the plain B-tree does not call the functor of new keys, so it is not
+     * offered here (bulk inserts then fall back to insert(), see bulk::HasInsertBatch).
+     */
+    template <class K, class H, class F>
+    void insertBatch(const K*, std::size_t, H&, F&&) = delete;
+
+    /**
      * Inserts the given key into this tree.
      */
     typename Functor::result_type insert(Key& k, const Functor& f) {
