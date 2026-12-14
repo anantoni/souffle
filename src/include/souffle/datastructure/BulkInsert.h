@@ -33,6 +33,8 @@
 
 #pragma once
 
+#include "souffle/utility/RoundTeam.h"
+
 #include "souffle/datastructure/DupFilter.h"
 #include "souffle/datastructure/HeadCheck.h"
 #include "souffle/utility/ParallelUtil.h"
@@ -102,6 +104,15 @@ inline unsigned mergeLoadFill() {
         return static_cast<unsigned>(std::max<unsigned long>(10, std::min<unsigned long>(100, f)));
     }();
     return v;
+}
+
+/** Threads of the current team (1 outside a parallel region). */
+inline int teamThreads() {
+#ifdef _OPENMP
+    return omp_get_num_threads();
+#else
+    return 1;
+#endif
 }
 
 inline int threadIndex() {
@@ -483,7 +494,7 @@ public:
                 sortLane(l);
             }
         } else {
-#pragma omp parallel for schedule(dynamic, 1) num_threads(static_cast<int>(L))
+#pragma omp parallel for schedule(dynamic, 1) num_threads(std::min<int>(static_cast<int>(L), roundTeam()))
             for (std::size_t l = 0; l < L; l++) {
                 sortLane(l);
             }
@@ -511,7 +522,7 @@ public:
                 checkChunk(c);
             }
         } else {
-#pragma omp parallel for schedule(dynamic, 1) num_threads(static_cast<int>(L))
+#pragma omp parallel for schedule(dynamic, 1) num_threads(std::min<int>(static_cast<int>(L), roundTeam()))
             for (std::size_t c = 0; c < K; c++) {
                 checkChunk(c);
             }
@@ -1019,7 +1030,7 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
     constexpr std::size_t K = Rel::BulkIndexCount;
     constexpr std::size_t M = Rel::BulkMasterIndex;
     const std::size_t T = lanes.size();
-    const std::size_t P = T * rangesPerThread();
+    const std::size_t P = std::min<std::size_t>(T, static_cast<std::size_t>(roundTeam())) * rangesPerThread();
 
     std::vector<Tuple> masterSplit;
     // buckets[l][p]: tuples of lane l in key range p of the master index
@@ -1052,7 +1063,7 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
     }
 
     constexpr bool chunks = IsChunkList<Part>::value;
-#pragma omp parallel num_threads(static_cast<int>(T))
+#pragma omp parallel num_threads(std::min<int>(static_cast<int>(T), roundTeam()))
     {
         if constexpr (chunks) {
             // bulk input load: the chunks are bucketed directly in phase 2
@@ -1278,7 +1289,7 @@ void merge(Dst& dst, const Src& src) {
     Times::Scope timeScope(Times::Merge);
     using Tuple = typename Dst::t_tuple;
     const std::size_t minTuples = std::max<std::size_t>(minParallelTuples(), 2);
-    const int T = maxThreads();
+    const int T = std::min(maxThreads(), roundTeam());
     auto part = src.partition();
     std::size_t n = 0;
     for (const auto& chunk : part) {
@@ -1319,7 +1330,7 @@ void partitionedInsertTasked(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
     constexpr std::size_t K = Rel::BulkIndexCount;
     constexpr std::size_t M = Rel::BulkMasterIndex;
     const std::size_t T = lanes.size();
-    const std::size_t P = T * rangesPerThread();
+    const std::size_t P = std::min<std::size_t>(T, static_cast<std::size_t>(roundTeam())) * rangesPerThread();
 
     std::vector<Tuple> masterSplit;
     std::vector<std::vector<std::vector<Tuple>>> buckets(T, std::vector<std::vector<Tuple>>(P));
@@ -1516,7 +1527,7 @@ public:
                     dst.insert(x, ctx);
                 }
             } else {
-                Lanes<Tuple> lanes(static_cast<std::size_t>(maxThreads()));
+                Lanes<Tuple> lanes(static_cast<std::size_t>(teamThreads()));
                 detail::partitionedInsertTasked(dst, lanes, &part);
             }
             dup::endMerge(dst, src);
@@ -1526,7 +1537,7 @@ public:
     /** Run all operations; must be called outside of a parallel region. */
     void run() {
         Times::Scope timeScope(hasFlush ? Times::Flush : Times::Merge);
-        const int T = maxThreads();
+        const int T = std::min(maxThreads(), roundTeam());
         if (ops.size() < 2 || T < 2 || !enabled() || (mergesOnly && !mergesEnabled())) {
             for (auto& op : ops) {
                 op(false);
@@ -1582,7 +1593,7 @@ public:
     /** Run all clears; must be called outside of a parallel region. */
     void run() {
         Times::Scope timeScope(Times::Clear);
-        const int T = maxThreads();
+        const int T = std::min(maxThreads(), roundTeam());
         if (ops.size() < 2 || T < 2 || !enabled()) {
             for (auto& op : ops) {
                 op();

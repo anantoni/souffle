@@ -45,6 +45,8 @@
 
 #pragma once
 
+#include "souffle/utility/RoundTeam.h"
+
 #include "souffle/utility/ParallelUtil.h"
 #include <algorithm>
 #include <atomic>
@@ -615,7 +617,7 @@ private:
             }
             return;
         }
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel for schedule(dynamic, 1) num_threads(roundTeam())
         for (std::size_t i = 0; i < n; i++) {
             f(i);
         }

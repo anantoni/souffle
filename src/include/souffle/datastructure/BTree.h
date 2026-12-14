@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include "souffle/utility/RoundTeam.h"
+
 #include "souffle/datastructure/BTreeCount.h"
 #include "souffle/datastructure/BTreeSizeProf.h"
 #include "souffle/datastructure/BTreeUtil.h"
@@ -2177,7 +2179,7 @@ public:
             root = nullptr;
             leftmost = nullptr;
             count.store(0, std::memory_order_relaxed);
-#pragma omp parallel
+#pragma omp parallel num_threads(roundTeam())
 #pragma omp single
             freeInner(r, 0);
             return;

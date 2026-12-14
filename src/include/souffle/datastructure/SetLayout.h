@@ -37,6 +37,8 @@
 
 #pragma once
 
+#include "souffle/utility/RoundTeam.h"
+
 #include "souffle/RamTypes.h"
 #include "souffle/utility/ContainerUtil.h"
 #ifdef _OPENMP
@@ -1252,7 +1254,7 @@ private:
     std::size_t mergeThreads(std::size_t n) const {
 #ifdef _OPENMP
         if (n < parMin) return 1;
-        return std::max(1, omp_get_max_threads());
+        return static_cast<std::size_t>(std::max(1, roundTeam()));
 #else
         (void)n;
         return 1;
