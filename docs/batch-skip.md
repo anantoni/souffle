@@ -224,10 +224,17 @@ doubles as the check of the hash-only mode.
 
 - One state object per qualifying rule, a member of the stratum class. It is
   reset before the loop and freed after it.
-- Claims: a read-only table of the claims of finished queries, probed without
-  locks, plus a table for the running query (1024 shards, spin lock, open
-  addressing). After each query the running table moves into the read-only
-  one. Counters are per thread and merged after each parallel loop.
+- Claims: a per-thread cache of recent claims, a read-only table of the claims
+  of finished queries, probed without locks, plus a table for the running
+  query (1024 shards, spin lock, open addressing). A claim first probes its
+  running-query shard without the lock (a version count, odd while a writer
+  changes the shard, must be even and unchanged around the probe; arrays
+  replaced by a growth are kept to the end of the query), so a pair claimed
+  earlier in the query by another thread is found without writing the shard's
+  cache line; only a pair not found takes the lock. After each query the
+  running table moves into the read-only one. Counters are per thread and
+  merged after each parallel loop (`SOUFFLE_BATCH_SKIP_STATS=1` prints how
+  claims were answered: local, frozen, unlocked or locked).
 - E-delta version: the plain loop over the edge delta. Per edge, the set of its
   route is built from P's index range (with a per-thread route cache), then
   claimed; a skipped edge runs nothing.

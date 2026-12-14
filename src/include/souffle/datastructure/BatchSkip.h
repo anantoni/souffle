@@ -178,6 +178,8 @@ struct LocalStats {
     uint64_t performedElems = 0;
     uint64_t cacheHits = 0;
     uint64_t localHits = 0;  // claims found in the thread's own recent-claim cache (no shared table probe)
+    uint64_t frozenHits = 0;  // claims found in the table of finished queries
+    uint64_t tableHits = 0;   // claims found in the running query's table without its lock
     uint64_t layoutIds = 0;  // payload sets identified by a set-layout frozen set id
     // fingerprint mode: how each payload set got its id
     uint64_t fpTable = 0;  // full set read from the fingerprint table (no scan of the set)
@@ -532,9 +534,15 @@ public:
         }
         if (frozen.contains(k, h)) {
             inserted = false;
+            loc.st.frozenHits++;
             if (auditOn) {
                 auditCheck(t, k, loc, n);
             }
+        } else if (!auditOn && table[t].find(k, h)) {
+            // claimed earlier in this query (by any thread): found without the shard lock, so the
+            // shard's line is only read and stays shared between the threads that probe it
+            inserted = false;
+            loc.st.tableHits++;
         } else {
             TShard& sh = table[t];
             BS_PROF(const uint64_t t0 = nowNs();)
@@ -621,6 +629,8 @@ public:
         st.performedElems += loc.st.performedElems;
         st.cacheHits += loc.st.cacheHits;
         st.localHits += loc.st.localHits;
+        st.frozenHits += loc.st.frozenHits;
+        st.tableHits += loc.st.tableHits;
         st.layoutIds += loc.st.layoutIds;
         st.fpTable += loc.st.fpTable;
         st.fpScan += loc.st.fpScan;
@@ -837,13 +847,26 @@ private:
             return k == o.k && s == o.s;
         }
     };
+    /**
+     * Hash of a claimed pair: one multiply per 64 bits of input and one final mix64 (a full mix64 per
+     * column was most of the cost of a claim). Only the speed depends on it: tables compare whole keys.
+     */
     struct KeyHash {
         std::size_t operator()(const Key& x) const {
-            uint64_t h = mix64(x.s.a ^ mix64(x.s.b));
-            for (std::size_t i = 0; i < K; i++) {
-                h = mix64(h ^ word(x.k[i]));
+            constexpr uint64_t M = 0x9fb21c651e98df25ULL;
+            uint64_t h = (x.s.a * 0xd6e8feb86659fd93ULL) ^ x.s.b;
+            std::size_t i = 0;
+            if constexpr (sizeof(RamDomain) == 4) {
+                for (; i + 1 < K; i += 2) {
+                    h = (h ^ (word(x.k[i]) | (word(x.k[i + 1]) << 32))) * M;
+                    h ^= h >> 32;
+                }
             }
-            return static_cast<std::size_t>(h);
+            for (; i < K; i++) {
+                h = (h ^ word(x.k[i])) * M;
+                h ^= h >> 32;
+            }
+            return static_cast<std::size_t>(mix64(h));
         }
     };
     /** A claimed pair with its hash (0 = empty slot); one cache line for K <= 2 (hash next to key). */
@@ -869,45 +892,128 @@ private:
         return static_cast<Slot*>(loc.cc) + (static_cast<std::size_t>(h ^ (h >> 29)) & loc.ccMask);
     }
 
-    /** One shard of the target table: open addressing, slot hash 0 = empty. */
+    /**
+     * One shard of the target table: open addressing, slot hash 0 = empty. Writers hold lk and make
+     * ver odd while they change the slots. find() reads without the lock and is exact: it answers
+     * only when ver was even and unchanged around the probe. Arrays replaced by a growth stay
+     * allocated until reset() (end of the query), so a reader never touches freed memory.
+     */
     struct alignas(64) TShard {
         SpinLock lk;
-        std::vector<Slot> slots;
+        std::atomic<uint32_t> ver{0};
+        std::atomic<Slot*> slots{nullptr};
+        std::atomic<std::size_t> cap{0};
         std::size_t n = 0;
-        bool insert(const Key& k, uint64_t h) {
-            if (2 * (n + 1) > slots.size()) {
-                grow();
+        std::vector<std::unique_ptr<Slot[]>> arrays;  // arrays.back() is `slots`, the others retired
+
+        /** True if (k, h) is in the shard for sure; false if absent or a writer got in the way. */
+        bool find(const Key& k, uint64_t h) const {
+            const uint32_t v = ver.load(std::memory_order_acquire);
+            if ((v & 1) != 0) {
+                return false;
             }
-            const std::size_t mask = slots.size() - 1;
+            // cap before slots (grow() stores them in the other order): the array read has at least c slots
+            const std::size_t c = cap.load(std::memory_order_acquire);
+            const Slot* sl = slots.load(std::memory_order_relaxed);
+            if (c == 0) {
+                return false;
+            }
+            const std::size_t mask = c - 1;
+            bool hit = false;
             std::size_t i = static_cast<std::size_t>(h) & mask;
-            while (slots[i].h != 0) {
-                if (slots[i].h == h && slots[i].k == k) {
-                    return false;
+            for (std::size_t probes = 0; probes < c; probes++) {
+                const uint64_t sh = sl[i].h;
+                if (sh == 0) {
+                    break;
+                }
+                if (sh == h && sl[i].k == k) {
+                    hit = true;
+                    break;
                 }
                 i = (i + 1) & mask;
             }
-            slots[i].h = h;
-            slots[i].k = k;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            return hit && ver.load(std::memory_order_relaxed) == v;
+        }
+
+        /** Under lk: insert (k, h); false if it is there already. */
+        bool insert(const Key& k, uint64_t h) {
+            std::size_t c = cap.load(std::memory_order_relaxed);
+            Slot* sl = slots.load(std::memory_order_relaxed);
+            if (sl != nullptr) {
+                const std::size_t mask = c - 1;
+                std::size_t i = static_cast<std::size_t>(h) & mask;
+                while (sl[i].h != 0) {
+                    if (sl[i].h == h && sl[i].k == k) {
+                        return false;
+                    }
+                    i = (i + 1) & mask;
+                }
+                if (2 * (n + 1) <= c) {
+                    write(sl[i], k, h);
+                    n++;
+                    return true;
+                }
+            }
+            grow();
+            c = cap.load(std::memory_order_relaxed);
+            sl = slots.load(std::memory_order_relaxed);
+            std::size_t i = static_cast<std::size_t>(h) & (c - 1);
+            while (sl[i].h != 0) {
+                i = (i + 1) & (c - 1);
+            }
+            write(sl[i], k, h);
             n++;
             return true;
         }
+
+        /** Under lk: fill the empty slot e with (k, h), with ver odd meanwhile. */
+        void write(Slot& e, const Key& k, uint64_t h) {
+            ver.store(ver.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_release);
+            e.k = k;
+            e.h = h;
+            ver.store(ver.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+        }
+
+        /** Under lk: a new array of twice the slots; the old one is kept (readers may still probe it). */
         void grow() {
-            std::vector<Slot> old;
-            old.swap(slots);
-            const std::size_t cap = old.empty() ? 16 : 2 * old.size();
-            slots.assign(cap, Slot{0, Key{}});
-            for (const Slot& e : old) {
+            const std::size_t oc = cap.load(std::memory_order_relaxed);
+            const Slot* old = slots.load(std::memory_order_relaxed);
+            const std::size_t nc = oc == 0 ? 16 : 2 * oc;
+            std::unique_ptr<Slot[]> a(new Slot[nc]());
+            Slot* ns = a.get();
+            for (std::size_t j = 0; j < oc; j++) {
+                const Slot& e = old[j];
                 if (e.h != 0) {
-                    std::size_t i = static_cast<std::size_t>(e.h) & (cap - 1);
-                    while (slots[i].h != 0) {
-                        i = (i + 1) & (cap - 1);
+                    std::size_t i = static_cast<std::size_t>(e.h) & (nc - 1);
+                    while (ns[i].h != 0) {
+                        i = (i + 1) & (nc - 1);
                     }
-                    slots[i] = e;
+                    ns[i] = e;
                 }
             }
+            arrays.push_back(std::move(a));
+            ver.store(ver.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_release);
+            slots.store(ns, std::memory_order_relaxed);
+            cap.store(nc, std::memory_order_release);
+            ver.store(ver.load(std::memory_order_relaxed) + 1, std::memory_order_release);
         }
+
+        /** The current slots, for a walk outside the parallel region. */
+        const Slot* begin() const {
+            return slots.load(std::memory_order_relaxed);
+        }
+        const Slot* end() const {
+            return begin() + cap.load(std::memory_order_relaxed);
+        }
+
+        /** Outside the parallel region: empty the shard and free its arrays. */
         void reset() {
-            std::vector<Slot>().swap(slots);
+            std::vector<std::unique_ptr<Slot[]>>().swap(arrays);
+            slots.store(nullptr, std::memory_order_relaxed);
+            cap.store(0, std::memory_order_relaxed);
             n = 0;
         }
     };
@@ -1027,7 +1133,7 @@ private:
         auto move = [&](std::size_t j) {
             const std::size_t t = touched[j];
             TShard& sh = table[t];
-            for (const Slot& e : sh.slots) {
+            for (const Slot& e : sh) {
                 if (e.h != 0) {
                     frozen.put(t, e.k, e.h);
                 }
@@ -1144,6 +1250,9 @@ private:
                 (unsigned long long)lookups, (unsigned long long)found, (unsigned long long)collisions,
                 (unsigned long long)nsets, (unsigned long long)nrows,
                 nrows * sizeof(std::array<RamDomain, W>) / 1e6, (unsigned long long)nkeys);
+        std::fprintf(stderr, "  claims: local_hits=%llu frozen_hits=%llu table_hits_unlocked=%llu locked=%llu\n",
+                (unsigned long long)st.localHits, (unsigned long long)st.frozenHits, (unsigned long long)st.tableHits,
+                (unsigned long long)(st.acts - st.localHits - st.frozenHits - st.tableHits));
         std::fprintf(stderr, "  fp: mode=%d table=%llu scan=%llu group=%llu\n", fp ? 1 : 0,
                 (unsigned long long)st.fpTable, (unsigned long long)st.fpScan, (unsigned long long)st.fpGroup);
         if (auditOn) {
