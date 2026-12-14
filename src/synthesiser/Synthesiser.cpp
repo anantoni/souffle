@@ -2836,6 +2836,8 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 scopeLocals.emplace_back("std::uint64_t", planRoundVars.back());
             }
             out << "iter = 0;\n";
+            // team of each round from the wall time of the round before (RoundTeam.h)
+            out << "souffle::roundteam::loopBegin();\n";
             out << "for(;;) {\n";
             if (roundCounter) {
                 out << "++" << planRoundVars.back() << ";\n";
@@ -2849,8 +2851,10 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             if (!glb.config().has("no-live")) {
                 out << "if (souffle::live::on()) souffle::live::iterEnd(iter);\n";
             }
+            out << "souffle::roundteam::roundEnd();\n";
             out << "iter++;\n";
             out << "}\n";
+            out << "souffle::roundteam::loopEnd();\n";
             out << "iter = 0;\n";
             for (const auto& t : fpTables) {
                 out << t.field << ".finish(" << raw_str(t.label) << ", " << t.ruleField << ".statsOn());\n";
@@ -5996,7 +6000,7 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
         }
     }
 
-    runFunction.body() << "asyncIO.stop();\n";
+    runFunction.body() << "asyncIO.stopAtEnd(souffle::exitAfterRun());\n";
     runFunction.body() << "signalHandler->reset();\n";
 
     // add methods to run with and without performing IO (mainly for the interface)

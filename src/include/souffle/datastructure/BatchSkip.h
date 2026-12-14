@@ -51,6 +51,8 @@
 
 #pragma once
 
+#include "souffle/utility/RoundTeam.h"
+
 #include "souffle/RamTypes.h"
 #include "souffle/utility/ParallelUtil.h"
 #include <algorithm>
@@ -1104,7 +1106,7 @@ private:
             };
             if (par) {
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 16)
+#pragma omp parallel for schedule(dynamic, 16) num_threads(roundTeam())
 #endif
                 for (std::size_t t = 0; t < TSHARDS; t++) {
                     move(t);
@@ -1164,7 +1166,7 @@ private:
         };
         if (team && total >= FREEZE_PAR_MIN) {
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 4)
+#pragma omp parallel for schedule(dynamic, 4) num_threads(roundTeam())
 #endif
             for (std::size_t j = 0; j < nTouched; j++) {
                 move(j);

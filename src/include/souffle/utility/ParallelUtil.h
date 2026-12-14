@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include "souffle/utility/RoundTeam.h"
+
 #include "souffle/utility/Iteration.h"
 #include <atomic>
 #include <cassert>
@@ -68,8 +70,8 @@ constexpr std::size_t hardware_destructive_interference_size = 2 * sizeof(max_al
 
 #ifdef _MSC_VER
 // support for a parallel region
-#define PARALLEL_START __pragma(omp parallel) {
-#define PARALLEL_START_IF(cond) __pragma(omp parallel if (cond)) {
+#define PARALLEL_START __pragma(omp parallel num_threads(souffle::roundTeam())) {
+#define PARALLEL_START_IF(cond) __pragma(omp parallel if (cond) num_threads(souffle::roundTeam())) {
 #define PARALLEL_END }
 
 // support for parallel loops
@@ -77,10 +79,10 @@ constexpr std::size_t hardware_destructive_interference_size = 2 * sizeof(max_al
 #define pfor_nowait __pragma(omp for schedule(dynamic) nowait) for
 #else
 // support for a parallel region
-#define PARALLEL_START _Pragma("omp parallel") {
+#define PARALLEL_START _Pragma("omp parallel num_threads(souffle::roundTeam())") {
 #define SOUFFLE_PRAGMA_(x) _Pragma(#x)
 // parallel region that runs on one thread when the loop has too few chunks to be worth forking
-#define PARALLEL_START_IF(cond) SOUFFLE_PRAGMA_(omp parallel if (cond)) {
+#define PARALLEL_START_IF(cond) SOUFFLE_PRAGMA_(omp parallel if (cond) num_threads(souffle::roundTeam())) {
 #define PARALLEL_END }
 
 // support for parallel loops
@@ -490,7 +492,7 @@ public:
             fn(3);
             return;
         }
-#pragma omp parallel if (worthForking())
+#pragma omp parallel if (worthForking()) num_threads(roundTeam())
         { fn(2); }
     }
 
@@ -702,7 +704,7 @@ inline std::uint64_t groupTicks() {
 /** Threads of a parallel region opened now (the factor for a task that runs alone). */
 inline std::uint64_t groupTeamSize() {
 #ifdef _OPENMP
-    return static_cast<std::uint64_t>(omp_get_max_threads());
+    return static_cast<std::uint64_t>(roundTeam());
 #else
     return 1;
 #endif
@@ -769,7 +771,7 @@ public:
         // tasks that must run on their own go first; they conflict with no task of the group
         (aloneFirst(tasks, k++), ...);
         const bool fork = ((tasks.obj.joins() && tasks.obj.worthForking()) || ...);
-#pragma omp parallel if (fork)
+#pragma omp parallel if (fork) num_threads(roundTeam())
         { team(tasks...); }
     }
 
