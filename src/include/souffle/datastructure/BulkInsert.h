@@ -92,6 +92,32 @@ inline std::size_t rangesPerThread() {
 }
 
 /**
+ * Least tuples per key range of a partitioned insert (env SOUFFLE_BULK_RANGE_MIN, default 4096;
+ * 0: always rangesPerThread() ranges per thread). An insert of n tuples uses at most n / this many
+ * ranges, and an insert of fewer than twice this many runs as one sorted range on its own thread.
+ * Every range has a task per phase and bucket vectors per lane and per index (threads x ranges),
+ * so an insert of a few thousand tuples split into 2 ranges per thread spent most of its time
+ * scheduling tasks and allocating buckets, the more so the more threads.
+ */
+inline std::size_t rangeMinTuples() {
+    static const std::size_t v = [] {
+        const char* e = std::getenv("SOUFFLE_BULK_RANGE_MIN");
+        return e ? static_cast<std::size_t>(std::strtoull(e, nullptr, 10)) : std::size_t(4096);
+    }();
+    return v;
+}
+
+/** Key ranges of a partitioned insert of n tuples (n = 0: unknown) by T threads. */
+inline std::size_t rangeCount(std::size_t T, std::size_t n) {
+    const std::size_t full = std::max<std::size_t>(1, T * rangesPerThread());
+    const std::size_t r = rangeMinTuples();
+    if (r == 0 || n == 0) {
+        return full;
+    }
+    return std::max<std::size_t>(1, std::min(full, n / r));
+}
+
+/**
  * Node fill (percent of capacity) of a bulk load done by a merge (env SOUFFLE_BULK_LOAD_FILL,
  * default 100). A merge into an empty full relation is followed by more merges; nodes with
  * room take their inserts without splits. Flushes always fill the nodes.
@@ -1087,16 +1113,123 @@ private:
 };
 
 /**
+ * Inserts into all indexes at once (env SOUFFLE_BULK_INDEP=0: off). When every index of a relation
+ * is a set ordered by its keys' identity (each index holds every tuple once, in its own order),
+ * inserting a tuple the relation already holds leaves every index unchanged. A partitioned insert
+ * into a non-empty relation then buckets the tuples by every index at once and inserts all
+ * (index, range) pairs in one task loop, instead of the master index first and the secondary
+ * indexes after it, with only the tuples that were new: two phases and two barriers fewer, and the
+ * secondary inserts run next to the master inserts. A tuple that was not new costs one lookup per
+ * secondary index; the tuples of a merge of new facts are new.
+ */
+inline bool indepIndexesOn() {
+    static const bool v = [] {
+        const char* e = std::getenv("SOUFFLE_BULK_INDEP");
+        return e == nullptr || std::string(e) != "0";
+    }();
+    return v;
+}
+
+/** True if every index of rel is a set ordered by key identity (Ind::bulk_loadable). */
+template <class Rel>
+bool allIndexesSets(Rel& rel) {
+    bool ok = true;
+    for (std::size_t k = 0; k < Rel::BulkIndexCount; k++) {
+        rel.bulkWithIndex(k, [&](auto& ind, const auto& /* cmp */) {
+            using Ind = std::remove_reference_t<decltype(ind)>;
+            if constexpr (!Ind::bulk_loadable) {
+                ok = false;
+            }
+            (void)ind;
+        });
+    }
+    return ok;
+}
+
+/**
+ * The partitioned insert as one key range on the calling thread: no tasks, no buckets. The tuples
+ * (of part if not null, else of the lanes) are sorted in master order and inserted with one set of
+ * hints; the new ones are then sorted and inserted into every secondary index. Lanes left empty.
+ */
+template <class Rel, class Tuple, class Part>
+void serialInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
+    constexpr std::size_t K = Rel::BulkIndexCount;
+    constexpr std::size_t M = Rel::BulkMasterIndex;
+    std::vector<Tuple> run;
+    if (part != nullptr) {
+        for (const auto& chunk : *part) {
+            for (const auto& x : chunk) {
+                run.push_back(x);
+            }
+        }
+    } else {
+        std::size_t n = 0;
+        for (const auto& l : lanes) {
+            n += l.v.size();
+        }
+        run.reserve(n);
+        for (auto& l : lanes) {
+            run.insert(run.end(), l.v.begin(), l.v.end());
+            l.v.clear();
+        }
+    }
+    rel.bulkWithIndex(M, [&](auto& ind, const auto& cmp) {
+        using Ind = std::remove_reference_t<decltype(ind)>;
+        sortRun(run, cmp);
+        typename Ind::operation_hints hints;
+        std::size_t w = 0;
+        for (std::size_t i = 0; i < run.size(); i++) {
+            if (ind.insert(run[i], hints)) {
+                run[w++] = run[i];
+            }
+        }
+        run.resize(w);
+    });
+    if constexpr (K > 1) {
+        std::vector<Tuple> sec;
+        for (std::size_t k = 0; k < K; k++) {
+            if (k == M) {
+                continue;
+            }
+            sec.assign(run.begin(), run.end());
+            rel.bulkWithIndex(k, [&](auto& ind, const auto& cmp) {
+                using Ind = std::remove_reference_t<decltype(ind)>;
+                sortRun(sec, cmp);
+                typename Ind::operation_hints hints;
+                for (const Tuple& x : sec) {
+                    ind.insert(x, hints);
+                }
+            });
+        }
+    }
+}
+
+/**
  * The partitioned insert, in one parallel region of lanes.size() threads.
  * If part is not null, its chunks are first copied into the lanes (by all threads).
  * All lanes are left empty (capacity kept).
  */
 template <class Rel, class Tuple, class Part>
-void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
+void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part, std::size_t nHint = 0) {
     constexpr std::size_t K = Rel::BulkIndexCount;
     constexpr std::size_t M = Rel::BulkMasterIndex;
     const std::size_t T = lanes.size();
-    const std::size_t P = T * rangesPerThread();
+    std::size_t n = nHint;
+    if constexpr (IsChunkList<Part>::value) {
+        n = part->size();
+    } else if (part == nullptr) {
+        n = 0;
+        for (const auto& l : lanes) {
+            n += l.v.size();
+        }
+    }
+    const std::size_t P = rangeCount(T, n);
+    if constexpr (!IsChunkList<Part>::value) {
+        if (P == 1 && n != 0 && !canBulkLoad(rel)) {
+            serialInsert(rel, lanes, part);
+            return;
+        }
+    }
 
     std::vector<Tuple> masterSplit;
     // buckets[l][p]: tuples of lane l in key range p of the master index
@@ -1377,7 +1510,7 @@ void merge(Dst& dst, const Src& src) {
         }
     } else {
         Lanes<Tuple> lanes(static_cast<std::size_t>(T));
-        detail::partitionedInsert(dst, lanes, &part);
+        detail::partitionedInsert(dst, lanes, &part, src.size());
     }
     dup::endMerge(dst, src);
 }
@@ -1391,7 +1524,8 @@ namespace detail {
  * one operation waits for its last range, the other threads run tasks of other operations.
  */
 template <class Rel, class Tuple, class Part>
-void partitionedInsertTasked(Rel& rel, Lanes<Tuple>& lanes, const Part* part, std::uint64_t* ph = nullptr) {
+void partitionedInsertTasked(
+        Rel& rel, Lanes<Tuple>& lanes, const Part* part, std::uint64_t* ph = nullptr, std::size_t nHint = 0) {
 #ifdef _OPENMP
     std::uint64_t phLast = ph != nullptr ? OpTimes::now() : 0;
     auto mark = [&](int i) {
@@ -1404,7 +1538,19 @@ void partitionedInsertTasked(Rel& rel, Lanes<Tuple>& lanes, const Part* part, st
     constexpr std::size_t K = Rel::BulkIndexCount;
     constexpr std::size_t M = Rel::BulkMasterIndex;
     const std::size_t T = lanes.size();
-    const std::size_t P = T * rangesPerThread();
+    std::size_t n = nHint;
+    if (part == nullptr) {
+        n = 0;
+        for (const auto& l : lanes) {
+            n += l.v.size();
+        }
+    }
+    const std::size_t P = rangeCount(T, n);
+    if (P == 1 && n != 0 && !canBulkLoad(rel)) {
+        serialInsert(rel, lanes, part);
+        mark(2);
+        return;
+    }
 
     std::vector<Tuple> masterSplit;
     std::vector<std::vector<std::vector<Tuple>>> buckets(T, std::vector<std::vector<Tuple>>(P));
@@ -1437,6 +1583,48 @@ void partitionedInsertTasked(Rel& rel, Lanes<Tuple>& lanes, const Part* part, st
         }
     }
     mark(0);
+    if constexpr (K > 1) {
+        if (!load && indepIndexesOn() && allIndexesSets(rel)) {
+            // every index independently: splitters, buckets [k][lane][range], then all (k, range) inserts
+            for (std::size_t k = 0; k < K; k++) {
+                rel.bulkWithIndex(k, [&](auto& /* ind */, const auto& cmp) { sampleSplitters(split[k], lanes, P, cmp); });
+                sbuckets[k].assign(T, std::vector<std::vector<Tuple>>(P));
+            }
+#pragma omp taskloop default(shared) num_tasks(boundedTasks(T))
+            for (std::size_t l = 0; l < T; l++) {
+                if (part == nullptr) {
+                    rel.bulkWithIndex(M, [&](auto& /* ind */, const auto& cmp) { dedupLane(lanes[l].v, cmp); });
+                }
+                for (std::size_t k = 0; k < K; k++) {
+                    rel.bulkWithIndex(k, [&](auto& /* ind */, const auto& cmp) {
+                        auto& mine = sbuckets[k][l];
+                        for (const Tuple& x : lanes[l].v) {
+                            mine[bucketOf(split[k], x, cmp)].push_back(x);
+                        }
+                    });
+                }
+                lanes[l].v.clear();
+            }
+            mark(1);
+#pragma omp taskloop default(shared) num_tasks(boundedTasks(K * P))
+            for (std::size_t kq = 0; kq < K * P; kq++) {
+                const std::size_t k = kq / P;
+                const std::size_t q = kq % P;
+                std::vector<Tuple> run;
+                gather(run, sbuckets[k], q);
+                rel.bulkWithIndex(k, [&](auto& ind, const auto& cmp) {
+                    using Ind = std::remove_reference_t<decltype(ind)>;
+                    sortRun(run, cmp);
+                    typename Ind::operation_hints hints;
+                    for (const Tuple& x : run) {
+                        ind.insert(x, hints);
+                    }
+                });
+            }
+            mark(2);
+            return;
+        }
+    }
     rel.bulkWithIndex(M, [&](auto& /* ind */, const auto& cmp) { sampleSplitters(masterSplit, lanes, P, cmp); });
     for (std::size_t k = 0; k < K; k++) {
         if (k != M) {
@@ -1526,7 +1714,7 @@ void partitionedInsertTasked(Rel& rel, Lanes<Tuple>& lanes, const Part* part, st
     }
 #else
     (void)ph;
-    partitionedInsert(rel, lanes, part);
+    partitionedInsert(rel, lanes, part, nHint);
 #endif
 }
 
@@ -1579,7 +1767,7 @@ public:
                 return;
             }
             detail::partitionedInsertTasked(rel, lanes, static_cast<const std::vector<std::vector<Tuple>>*>(nullptr),
-                    st != nullptr ? st->ph : nullptr);
+                    st != nullptr ? st->ph : nullptr, n);
         });
     }
 
@@ -1617,7 +1805,7 @@ public:
                 }
             } else {
                 Lanes<Tuple> lanes(static_cast<std::size_t>(maxThreads()));
-                detail::partitionedInsertTasked(dst, lanes, &part, st != nullptr ? st->ph : nullptr);
+                detail::partitionedInsertTasked(dst, lanes, &part, st != nullptr ? st->ph : nullptr, src.size());
             }
             dup::endMerge(dst, src);
         });
