@@ -1279,7 +1279,9 @@ protected:
                     out[i] = c;
                     continue;
                 }
+#ifdef IS_PARALLEL
                 auto lease = c->lock.start_read();
+#endif
                 const size_type n = c->numElements;
                 if (n > node::maxKeys) {
                     continue;
@@ -1291,9 +1293,14 @@ protected:
                     continue;
                 }
                 node* ch = c->getChild(static_cast<size_type>(pos - a));
-                if (ch == nullptr || !c->lock.validate(lease)) {
+                if (ch == nullptr) {
                     continue;
                 }
+#ifdef IS_PARALLEL
+                if (!c->lock.validate(lease)) {
+                    continue;
+                }
+#endif
                 const char* p = reinterpret_cast<const char*>(ch);
                 for (std::size_t off = 0; off < sizeof(leaf_node); off += 64) {
                     __builtin_prefetch(p + off);
