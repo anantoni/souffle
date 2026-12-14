@@ -2158,6 +2158,9 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
          * body task(mode) that creates the thread's operation contexts and calls loop.step(mode, ..).
          * Rules without a parallel loop become SerialTasks.
          */
+        /** Type of the RuleGroup being emitted (souffle::RuleGroup, or BasicRuleGroup<N> when timed) */
+        std::string ruleGroupType = "souffle::RuleGroup";
+
         void emitRuleGroup(const std::vector<RuleTask>& group, std::ostream& out) {
             out << "{\n";
             // live run data: the group is timed once per run (one clock read before, one after
@@ -2204,11 +2207,10 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 }
                 out << "}\n";
             }
-            if (liveMembers.empty()) {
-                out << "souffle::RuleGroup ruleGroup;\n";
-            } else {
-                out << "souffle::BasicRuleGroup<" << group.size() << "> ruleGroup;\n";
-            }
+            // the group's type; split output passes the group to its parts by this type
+            ruleGroupType = liveMembers.empty() ? std::string("souffle::RuleGroup")
+                                                : "souffle::BasicRuleGroup<" + std::to_string(group.size()) + ">";
+            out << ruleGroupType << " ruleGroup;\n";
             // query buffers of serial rules: declared here, flushed after the group's region
             std::vector<std::pair<std::string, std::string>> groupFlushes;  // (relation, buffer)
             for (std::size_t k = 0; k < group.size(); k++) {
@@ -2424,7 +2426,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 out << "{\nvoid* " << ptr << " = &rg_part_" << id << ";\nvoid** " << rawOut << " = &" << raw
                     << ";\n";
                 std::vector<PartParam> setupParams{
-                        {"void*", ptr, ptr}, {"void**", rawOut, rawOut}, {"souffle::RuleGroup&", "ruleGroup", "ruleGroup"}};
+                        {"void*", ptr, ptr}, {"void**", rawOut, rawOut}, {ruleGroupType + "&", "ruleGroup", "ruleGroup"}};
                 if (bs != nullptr) {
                     out << "bool* rg_bsqs_ptr_" << id << " = &rg_bsqs_" << id << ";\n";
                     setupParams.push_back({"bool*", "rg_bsqs_ptr_" + id, "rg_bsqs_ptr_" + id});
