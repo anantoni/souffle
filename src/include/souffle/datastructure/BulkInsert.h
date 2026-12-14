@@ -1146,6 +1146,27 @@ bool allIndexesSets(Rel& rel) {
     return ok;
 }
 
+template <class S, class = void>
+struct HasSize : std::false_type {};
+template <class S>
+struct HasSize<S, std::void_t<decltype(std::declval<const S&>().size())>> : std::true_type {};
+
+/** Tuples of a merge source: its size() if it has one, else counted over its partition. */
+template <class Src, class Part>
+std::size_t sourceSize(const Src& src, const Part& part) {
+    if constexpr (HasSize<Src>::value) {
+        return static_cast<std::size_t>(src.size());
+    } else {
+        std::size_t n = 0;
+        for (const auto& chunk : part) {
+            for (auto it = chunk.begin(); it != chunk.end(); ++it) {
+                n++;
+            }
+        }
+        return n;
+    }
+}
+
 /** Batched leaf location in the range inserts (env SOUFFLE_BULK_BATCH_INSERT=0: off; see btree::insertBatch). */
 inline bool batchInsertOn() {
     static const bool v = [] {
@@ -1534,7 +1555,7 @@ void merge(Dst& dst, const Src& src) {
         }
     } else {
         Lanes<Tuple> lanes(static_cast<std::size_t>(T));
-        detail::partitionedInsert(dst, lanes, &part, src.size());
+        detail::partitionedInsert(dst, lanes, &part, detail::sourceSize(src, part));
     }
     dup::endMerge(dst, src);
 }
@@ -1812,7 +1833,7 @@ public:
             }
             dup::beginMerge(dst);
             if (st != nullptr) {
-                st->tuples = src.size();
+                st->tuples = detail::sourceSize(src, part);
             }
             if (n < minTuples) {
                 auto ctx = dst.createContext();
@@ -1821,7 +1842,7 @@ public:
                 }
             } else {
                 Lanes<Tuple> lanes(static_cast<std::size_t>(maxThreads()));
-                detail::partitionedInsertTasked(dst, lanes, &part, st != nullptr ? st->ph : nullptr, src.size());
+                detail::partitionedInsertTasked(dst, lanes, &part, st != nullptr ? st->ph : nullptr, detail::sourceSize(src, part));
             }
             dup::endMerge(dst, src);
         });
