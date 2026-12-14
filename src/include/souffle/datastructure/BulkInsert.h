@@ -44,6 +44,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <functional>
+#include <map>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -205,6 +206,82 @@ private:
     }
     std::uint64_t ns[3] = {0, 0, 0};
     std::uint64_t calls[3] = {0, 0, 0};
+};
+
+/**
+ * Per-operation timers of bulk groups (env SOUFFLE_BULK_OPS=1): for every flush or merge of a
+ * Group, keyed by its target (insert buffer or destination relation), the summed wall time, the
+ * tuples, and the wall time of the phases of its partitioned insert; for every group, keyed by its
+ * first target, its wall time and the summed and the longest operation time. Printed at exit.
+ */
+class OpTimes {
+public:
+    static bool on() {
+        static const bool v = [] {
+            const char* e = std::getenv("SOUFFLE_BULK_OPS");
+            return e != nullptr && std::string(e) != "0";
+        }();
+        return v;
+    }
+    static constexpr int PH = 6;
+    struct Stat {
+        std::uint64_t t0 = 0, t1 = 0, tuples = 0;
+        std::uint64_t ph[PH] = {};
+    };
+    struct Rec {
+        char kind = 0;
+        std::size_t idx = 0, nops = 0, arity = 0, indexes = 0;
+        std::uint64_t ns = 0, calls = 0, tuples = 0, maxns = 0;
+        std::uint64_t ph[PH] = {};
+    };
+    struct GRec {
+        std::size_t nops = 0;
+        std::uint64_t wall = 0, sum = 0, maxop = 0, calls = 0;
+    };
+    static std::uint64_t now() {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                                                  .count());
+    }
+    std::map<const void*, Rec> ops;
+    std::map<const void*, GRec> groups;
+    ~OpTimes() {
+        if (!on()) {
+            return;
+        }
+        std::vector<std::pair<const void*, Rec>> v(ops.begin(), ops.end());
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
+        std::uint64_t tot = 0;
+        for (const auto& x : v) {
+            tot += x.second.ns;
+        }
+        std::fprintf(stderr, "bulk-ops: total op time %.3f s over %zu targets\n", static_cast<double>(tot) * 1e-9,
+                v.size());
+        for (std::size_t i = 0; i < v.size() && i < 40; i++) {
+            const Rec& r = v[i].second;
+            std::fprintf(stderr,
+                    "bulk-op: %c target=%p idx=%zu/%zu arity=%zu K=%zu time=%.3f calls=%llu tuples=%llu max=%.3f "
+                    "ph(copy,split+bucket,master,sec-bucket,sec-insert,small)=%.3f,%.3f,%.3f,%.3f,%.3f,%.3f\n",
+                    r.kind, v[i].first, r.idx, r.nops, r.arity, r.indexes, static_cast<double>(r.ns) * 1e-9,
+                    static_cast<unsigned long long>(r.calls), static_cast<unsigned long long>(r.tuples),
+                    static_cast<double>(r.maxns) * 1e-9, static_cast<double>(r.ph[0]) * 1e-9,
+                    static_cast<double>(r.ph[1]) * 1e-9, static_cast<double>(r.ph[2]) * 1e-9,
+                    static_cast<double>(r.ph[3]) * 1e-9, static_cast<double>(r.ph[4]) * 1e-9,
+                    static_cast<double>(r.ph[5]) * 1e-9);
+        }
+        std::vector<std::pair<const void*, GRec>> g(groups.begin(), groups.end());
+        std::sort(g.begin(), g.end(), [](const auto& a, const auto& b) { return a.second.wall > b.second.wall; });
+        for (std::size_t i = 0; i < g.size() && i < 20; i++) {
+            const GRec& r = g[i].second;
+            std::fprintf(stderr, "bulk-group: first=%p nops=%zu calls=%llu wall=%.3f sumops=%.3f maxop=%.3f\n",
+                    g[i].first, r.nops, static_cast<unsigned long long>(r.calls), static_cast<double>(r.wall) * 1e-9,
+                    static_cast<double>(r.sum) * 1e-9, static_cast<double>(r.maxop) * 1e-9);
+        }
+    }
+    static OpTimes& get() {
+        static OpTimes t;
+        return t;
+    }
 };
 
 namespace detail {
@@ -1314,8 +1391,16 @@ namespace detail {
  * one operation waits for its last range, the other threads run tasks of other operations.
  */
 template <class Rel, class Tuple, class Part>
-void partitionedInsertTasked(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
+void partitionedInsertTasked(Rel& rel, Lanes<Tuple>& lanes, const Part* part, std::uint64_t* ph = nullptr) {
 #ifdef _OPENMP
+    std::uint64_t phLast = ph != nullptr ? OpTimes::now() : 0;
+    auto mark = [&](int i) {
+        if (ph != nullptr) {
+            const std::uint64_t t = OpTimes::now();
+            ph[i] += t - phLast;
+            phLast = t;
+        }
+    };
     constexpr std::size_t K = Rel::BulkIndexCount;
     constexpr std::size_t M = Rel::BulkMasterIndex;
     const std::size_t T = lanes.size();
@@ -1351,6 +1436,7 @@ void partitionedInsertTasked(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
             }
         }
     }
+    mark(0);
     rel.bulkWithIndex(M, [&](auto& /* ind */, const auto& cmp) { sampleSplitters(masterSplit, lanes, P, cmp); });
     for (std::size_t k = 0; k < K; k++) {
         if (k != M) {
@@ -1370,6 +1456,7 @@ void partitionedInsertTasked(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
         });
         lanes[l].v.clear();
     }
+    mark(1);
     if (load) {
 #pragma omp taskloop default(shared) num_tasks(boundedTasks(P))
         for (std::size_t p = 0; p < P; p++) {
@@ -1395,6 +1482,7 @@ void partitionedInsertTasked(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
             run.resize(w);
         });
     }
+    mark(2);
     if constexpr (K > 1) {
         for (std::size_t k = 0; k < K; k++) {
             if (k != M) {
@@ -1415,6 +1503,7 @@ void partitionedInsertTasked(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
                 });
             }
         }
+        mark(3);
 #pragma omp taskloop default(shared) num_tasks(boundedTasks(K * P))
         for (std::size_t kq = 0; kq < K * P; kq++) {
             const std::size_t k = kq / P;
@@ -1433,8 +1522,10 @@ void partitionedInsertTasked(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
                 }
             });
         }
+        mark(4);
     }
 #else
+    (void)ph;
     partitionedInsert(rel, lanes, part);
 #endif
 }
@@ -1458,7 +1549,8 @@ public:
     template <class Rel, class Tuple>
     void flush(Rel& rel, InsertBuffer<Tuple>& buf) {
         hasFlush = true;
-        ops.push_back([&rel, &buf](bool tasked) {
+        info.push_back(Info{'F', &buf, sizeof(Tuple) / sizeof(RamDomain), Rel::BulkIndexCount});
+        ops.push_back([&rel, &buf](bool tasked, OpTimes::Stat* st) {
             if (!tasked) {
                 bulk::flush(rel, buf);
                 return;
@@ -1473,6 +1565,9 @@ public:
                 return;
             }
             dup::touch(rel);
+            if (st != nullptr) {
+                st->tuples = n;
+            }
             if (n < std::max<std::size_t>(minParallelTuples(), 2) || lanes.size() < 2) {
                 auto ctx = rel.createContext();
                 for (auto& l : lanes) {
@@ -1483,13 +1578,15 @@ public:
                 }
                 return;
             }
-            detail::partitionedInsertTasked(rel, lanes, static_cast<const std::vector<std::vector<Tuple>>*>(nullptr));
+            detail::partitionedInsertTasked(rel, lanes, static_cast<const std::vector<std::vector<Tuple>>*>(nullptr),
+                    st != nullptr ? st->ph : nullptr);
         });
     }
 
     template <class Dst, class Src>
     void merge(Dst& dst, const Src& src) {
-        ops.push_back([&dst, &src](bool tasked) {
+        info.push_back(Info{'M', &dst, sizeof(typename Dst::t_tuple) / sizeof(RamDomain), Dst::BulkIndexCount});
+        ops.push_back([&dst, &src](bool tasked, OpTimes::Stat* st) {
             if (!tasked) {
                 bulk::merge(dst, src);
                 return;
@@ -1510,6 +1607,9 @@ public:
                 return;
             }
             dup::beginMerge(dst);
+            if (st != nullptr) {
+                st->tuples = src.size();
+            }
             if (n < minTuples) {
                 auto ctx = dst.createContext();
                 for (const auto& x : src) {
@@ -1517,7 +1617,7 @@ public:
                 }
             } else {
                 Lanes<Tuple> lanes(static_cast<std::size_t>(maxThreads()));
-                detail::partitionedInsertTasked(dst, lanes, &part);
+                detail::partitionedInsertTasked(dst, lanes, &part, st != nullptr ? st->ph : nullptr);
             }
             dup::endMerge(dst, src);
         });
@@ -1527,22 +1627,71 @@ public:
     void run() {
         Times::Scope timeScope(hasFlush ? Times::Flush : Times::Merge);
         const int T = maxThreads();
+        const bool timed = OpTimes::on();
+        std::vector<OpTimes::Stat> stats(timed ? ops.size() : 0);
+        const std::uint64_t g0 = timed ? OpTimes::now() : 0;
         if (ops.size() < 2 || T < 2 || !enabled() || (mergesOnly && !mergesEnabled())) {
-            for (auto& op : ops) {
-                op(false);
+            for (std::size_t i = 0; i < ops.size(); i++) {
+                if (timed) {
+                    stats[i].t0 = OpTimes::now();
+                }
+                ops[i](false, nullptr);
+                if (timed) {
+                    stats[i].t1 = OpTimes::now();
+                }
             }
-            return;
-        }
+        } else {
 #ifdef _OPENMP
 #pragma omp parallel num_threads(T)
 #pragma omp single
-        {
-            for (std::size_t i = 0; i < ops.size(); i++) {
+            {
+                for (std::size_t i = 0; i < ops.size(); i++) {
 #pragma omp task default(shared) firstprivate(i)
-                ops[i](true);
+                    {
+                        OpTimes::Stat* st = timed ? &stats[i] : nullptr;
+                        if (st != nullptr) {
+                            st->t0 = OpTimes::now();
+                        }
+                        ops[i](true, st);
+                        if (st != nullptr) {
+                            st->t1 = OpTimes::now();
+                        }
+                    }
+                }
             }
-        }
 #endif
+        }
+        if (timed && !ops.empty()) {
+            auto& ot = OpTimes::get();
+            auto& g = ot.groups[info[0].target];
+            g.nops = ops.size();
+            g.calls++;
+            g.wall += OpTimes::now() - g0;
+            std::uint64_t mx = 0;
+            for (std::size_t i = 0; i < ops.size(); i++) {
+                const auto& st = stats[i];
+                const std::uint64_t d = st.t1 - st.t0;
+                g.sum += d;
+                mx = std::max(mx, d);
+                auto& r = ot.ops[info[i].target];
+                r.kind = info[i].kind;
+                r.idx = i;
+                r.nops = ops.size();
+                r.arity = info[i].arity;
+                r.indexes = info[i].indexes;
+                r.ns += d;
+                r.calls++;
+                r.tuples += st.tuples;
+                r.maxns = std::max(r.maxns, d);
+                std::uint64_t phs = 0;
+                for (int k = 0; k < OpTimes::PH - 1; k++) {
+                    r.ph[k] += st.ph[k];
+                    phs += st.ph[k];
+                }
+                r.ph[OpTimes::PH - 1] += d > phs ? d - phs : 0;
+            }
+            g.maxop += mx;
+        }
     }
 
     static bool enabled() {
@@ -1562,7 +1711,13 @@ public:
     }
 
 private:
-    std::vector<std::function<void(bool)>> ops;
+    struct Info {
+        char kind;
+        const void* target;
+        std::size_t arity, indexes;
+    };
+    std::vector<std::function<void(bool, OpTimes::Stat*)>> ops;
+    std::vector<Info> info;
     bool mergesOnly = false;
     bool hasFlush = false;
 };
