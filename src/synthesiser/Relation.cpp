@@ -604,6 +604,10 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
         decl << "bool containsFinger(const t_tuple& t, context& h, std::uint64_t* steps = nullptr) const {\n";
         decl << "return ind_" << masterIndex << ".containsFinger(t, h.hints_" << masterIndex << "_lower, steps);\n";
         decl << "}\n";
+        // interleaved membership of a batch of head-check candidates (souffle::hck::HeadBatch)
+        decl << "void containsBatch(const t_tuple* ts, std::size_t n, bool* out, context& h) const {\n";
+        decl << "ind_" << masterIndex << ".containsBatch(ts, n, out, h.hints_" << masterIndex << "_lower);\n";
+        decl << "}\n";
     }
 
     // size method

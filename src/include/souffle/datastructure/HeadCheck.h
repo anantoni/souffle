@@ -40,6 +40,14 @@
  *                        next 16 windows, then measures again. On spring 2objH, the rules whose
  *                        repeats were derived in earlier rounds (HeapInterproceduralAssign: half of all
  *                        head checks, 0.1% filter hits) pay the filter's hash and cache miss for nothing.
+ *   SOUFFLE_HCK_BATCH=0|1  modes 1 and 4 (default 1): a site whose recent-push filter is off
+ *                        (SOUFFLE_HCK_RF_ADAPT: its repeats were derived in earlier rounds, not in
+ *                        this one) checks its candidates in batches of 32 (HeadBatch): the B-tree
+ *                        descents of a batch are interleaved, so their cache misses overlap. A
+ *                        candidate found in R is dropped; for the others the rule's conditions after
+ *                        the head check are evaluated from values saved with the candidate. On spring
+ *                        2objH, the rule versions that re-derive pairs already linked through another
+ *                        join key (one cache miss per probe) make most of these candidates.
  *   SOUFFLE_HCK_BLOCK=N  block size of mode 2 (default 4096).
  *   SOUFFLE_HCK_DEFER_CAP=N  mode 3 queue size per thread before an early check (default 2^20).
  *   SOUFFLE_HCK_COST_BLOCK=N mode 4 block size (default 65536); rounds under four blocks of candidates
@@ -67,6 +75,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <utility>
 
 #if defined(__x86_64__) || defined(__i386__)
 #include <x86intrin.h>
@@ -113,6 +122,12 @@ inline bool recentFirst() {
 /** SOUFFLE_HCK_RF_ADAPT: per site, skip the recent-push filter while it rarely hits (default 1). */
 inline bool recentAdapt() {
     static const bool v = detail::envLong("SOUFFLE_HCK_RF_ADAPT", 1) != 0;
+    return v;
+}
+
+/** SOUFFLE_HCK_BATCH: sites with the recent-push filter off check in interleaved batches (default 1). */
+inline bool batchOn() {
+    static const bool v = detail::envLong("SOUFFLE_HCK_BATCH", 1) != 0;
     return v;
 }
 
@@ -231,6 +246,53 @@ private:
     const std::size_t n;
     SiteLane* lanes;
 };
+
+/**
+ * The batch of one head-check site in one thread (SOUFFLE_HCK_BATCH): candidates t with the values
+ * x that the rule's conditions after the head check read. Every N candidates, and when the batch
+ * goes out of scope (the end of the thread's part of the rule, before the insert buffer is
+ * flushed), check(ts, xs, in, n) checks them against R in one interleaved pass and pushes the ones
+ * that R does not hold and whose conditions hold.
+ */
+template <class Tuple, class Extra, class Check>
+class HeadBatch {
+public:
+    static constexpr std::size_t N = 32;
+    explicit HeadBatch(Check c) : check(std::move(c)) {}
+    ~HeadBatch() {
+        flush();
+    }
+    HeadBatch(const HeadBatch&) = delete;
+    HeadBatch& operator=(const HeadBatch&) = delete;
+
+    void add(const Tuple& t, const Extra& x) {
+        ts[n] = t;
+        xs[n] = x;
+        if (++n == N) {
+            flush();
+        }
+    }
+
+    void flush() {
+        if (n != 0) {
+            const std::size_t m = n;
+            n = 0;
+            check(ts, xs, in, m);
+        }
+    }
+
+private:
+    Tuple ts[N];
+    Extra xs[N];
+    bool in[N];
+    std::size_t n = 0;
+    Check check;
+};
+
+template <class Tuple, class Extra, class Check>
+HeadBatch<Tuple, Extra, Check> makeHeadBatch(Check c) {
+    return HeadBatch<Tuple, Extra, Check>(std::move(c));
+}
 
 /** Per-lane counters of deferred checks. */
 struct LaneStats {

@@ -496,6 +496,95 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             return "souffle::enableProbeMemo(" + synthesiser.getOpContextName(rel) + ");\n";
         }
 
+        /** The conjuncts of a head-check filter and the position of its head check NOT R(t). */
+        std::pair<std::vector<const Condition*>, std::size_t> splitHeadCheck(
+                const Filter& filter, const ExistenceCheck* ex) const {
+            std::vector<const Condition*> conds;
+            flattenConjunction(filter.getCondition(), conds);
+            std::size_t at = 0;
+            while (at < conds.size()) {
+                const auto* neg = as<Negation>(conds[at]);
+                if (neg != nullptr && &neg->getOperand() == ex) {
+                    break;
+                }
+                at++;
+            }
+            return {conds, at};
+        }
+
+        /** The tuple elements (tuple id, element) that the conjuncts after the head check read. */
+        std::vector<std::pair<std::size_t, std::size_t>> headBatchExtras(
+                const std::vector<const Condition*>& conds, std::size_t at) const {
+            std::set<std::pair<std::size_t, std::size_t>> xs;
+            for (std::size_t k = at + 1; k < conds.size(); k++) {
+                visit(*conds[k], [&](const TupleElement& te) { xs.insert({te.getTupleId(), te.getElement()}); });
+            }
+            return {xs.begin(), xs.end()};
+        }
+
+        // head-check sites with a HeadBatch (SOUFFLE_HCK_BATCH): site -> number of its batch variable
+        std::map<const Filter*, std::size_t> headBatchIds;
+
+        /**
+         * The HeadBatch declarations of the head-check sites of query, for a scope that holds the
+         * thread's operation contexts (souffle/datastructure/HeadCheck.h): each batch checks its
+         * candidates against R in interleaved passes, evaluates the conjuncts after the head check
+         * from the tuple elements saved with each candidate, and pushes the survivors; it checks its
+         * last candidates when the scope ends. "" with --no-head-batch.
+         */
+        std::string headBatches(const Query& query) {
+            if (!bulkFeatureOn("head-check") || !bulkFeatureOn("head-batch")) {
+                return "";
+            }
+            std::stringstream o;
+            visit(query, [&](const Filter& filter) {
+                auto hc = headChecks.find(&filter);
+                if (hc == headChecks.end()) {
+                    return;
+                }
+                const auto* ins = as<Insert>(&filter.getOperation());
+                const auto* rel = synthesiser.lookup(hc->second->getRelation());
+                const auto* target = synthesiser.lookup(ins->getRelation());
+                const std::size_t id = headBatchIds.emplace(&filter, headBatchIds.size()).first->second;
+                auto [conds, at] = splitHeadCheck(filter, hc->second);
+                const auto xs = headBatchExtras(conds, at);
+                const std::string tupleT = "Tuple<RamDomain," + std::to_string(target->getArity()) + ">";
+                const std::string extraT = "std::array<RamDomain," + std::to_string(xs.size()) + ">";
+                const std::string relName = synthesiser.getRelationName(rel);
+                o << "[[maybe_unused]] auto hb_" << id << " = souffle::hck::makeHeadBatch<" << tupleT << ","
+                  << extraT << ">([&](const " << tupleT << "* hbT, [[maybe_unused]] const " << extraT
+                  << "* hbX, bool* hbIn, std::size_t hbN) {\n";
+                o << relName << "->containsBatch(hbT, hbN, hbIn, READ_OP_CONTEXT("
+                  << synthesiser.getOpContextName(*rel) << "));\n";
+                o << "for (std::size_t hbI = 0; hbI < hbN; hbI++) {\n";
+                o << "if (hbIn[hbI]) continue;\n";
+                // the conjuncts read envK[e]: local copies of the saved elements under the same names
+                std::map<std::size_t, std::size_t> width;
+                for (const auto& [t, e] : xs) {
+                    width[t] = std::max(width[t], e + 1);
+                }
+                for (const auto& [t, w] : width) {
+                    o << "Tuple<RamDomain," << w << "> env" << t << "{};\n";
+                }
+                for (std::size_t j = 0; j < xs.size(); j++) {
+                    o << "env" << xs[j].first << "[" << xs[j].second << "] = hbX[hbI][" << j << "];\n";
+                }
+                o << "if (";
+                if (at + 1 >= conds.size()) {
+                    o << "true";
+                }
+                for (std::size_t k = at + 1; k < conds.size(); k++) {
+                    o << (k == at + 1 ? "(" : " && (");
+                    dispatch(*conds[k], o);
+                    o << ")";
+                }
+                o << ") " << bufferedInserts.at(ins) << ".pushChecked(hbT[hbI]);\n";
+                o << "}\n";
+                o << "});\n";
+            });
+            return o.str();
+        }
+
         bool bulkCapable(const ram::Relation& rel) const {
             return Relation::getSynthesiserRelation(rel, isa->getIndexSelection(rel.getName()))
                     ->supportsBulkInsert();
@@ -1278,6 +1367,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                            << synthesiser.getRelationName(*rel) << "->createContext());\n";
                 preambleSS << probeMemo(query, *rel);
             }
+            preambleSS << headBatches(query);
 
             out << "[&](){\n";
             if (!topConds.empty()) {
@@ -1774,6 +1864,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 preamble << "->createContext());\n";
                 preamble << probeMemo(query, *rel);
             }
+            preamble << headBatches(query);
 
             // discharge conditions that require a context
             if (isParallel) {
@@ -2348,6 +2439,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 preamble << "->createContext());\n";
                 preamble << probeMemo(query, *rel);
             }
+            preamble << headBatches(query);
             const std::string contexts = preamble.str();
 
             const auto* rel = synthesiser.lookup(as<RelationOperation>(next)->getRelation());
@@ -4102,6 +4194,16 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 out << "Tuple<RamDomain," << target->getArity() << "> tuple{{" << join(ins->getValues(), ",", rec)
                     << "}};\n";
                 out << "static souffle::hck::Site hckSite;\n";
+                if (auto hb = headBatchIds.find(&filter); hb != headBatchIds.end()) {
+                    // the batch of this site, declared with the thread's operation contexts (headBatches)
+                    const auto xs = headBatchExtras(conds, at);
+                    out << "if (" << bufferedInserts.at(ins) << ".batchable(hckSite)) hb_" << hb->second
+                        << ".add(tuple, std::array<RamDomain," << xs.size() << ">{{";
+                    for (std::size_t j = 0; j < xs.size(); j++) {
+                        out << (j == 0 ? "" : ",") << "env" << xs[j].first << "[" << xs[j].second << "]";
+                    }
+                    out << "}});\nelse ";
+                }
                 out << bufferedInserts.at(ins) << ".pushHead(tuple, *" << synthesiser.getRelationName(rel)
                     << ", READ_OP_CONTEXT(" << synthesiser.getOpContextName(*rel) << "), hckSite, [&]() -> bool { return ";
                 emitConds(at + 1, conds.size());

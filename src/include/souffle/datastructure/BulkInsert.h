@@ -358,6 +358,37 @@ public:
         deferTo(lane, t, rel, hck::deferCap());
     }
 
+    /**
+     * Whether the candidate of site goes to the site's HeadBatch instead of pushHead: modes 1 and 4
+     * (not in a deferred round), SOUFFLE_HCK_BATCH on, and the site's recent-push filter off for
+     * this thread (SOUFFLE_HCK_RF_ADAPT). Counts the candidate as pushHead would.
+     */
+    bool batchable(hck::Site& site) {
+        const int m = hck::mode();
+        if (!hck::batchOn() || !(m == 1 || (m == 4 && !deferRound)) || !hck::recentFirst() ||
+                !hck::recentAdapt() || recentBits == 0) {
+            return false;
+        }
+        const auto i = static_cast<std::size_t>(threadIndex());
+        hck::SiteLane* sl = site.lane(i);
+        if (sl == nullptr || sl->rfOff == 0) {
+            return false;
+        }
+        sl->rfOff--;
+        if (m == 4) {
+            lanes[i].cands++;
+        }
+        return true;
+    }
+
+    /** Push t, checked by a HeadBatch: rel does not hold it and its conditions hold (as checkNow
+     * does with the recent-push filter off). */
+    void pushChecked(const Tuple& t) {
+        const auto i = static_cast<std::size_t>(threadIndex());
+        assert(i < lanes.size() && "more threads than insert buffer lanes");
+        lanes[i].v.push_back(t);
+    }
+
     /** The head check at the push (modes 1 and 4). */
     template <class Rel, class Ctx, class Post>
     __attribute__((always_inline)) inline void checkNow(Lane<Tuple>& lane, const Tuple& t, const Rel& rel, Ctx& ctx, Post& post, std::uint64_t* steps, hck::SiteLane* sl) {

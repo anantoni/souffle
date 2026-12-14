@@ -742,6 +742,9 @@ std::vector<MainOption> getMainOptions() {
       {"no-head-check", nextOptChar++, "", "", false,
           "Compiled programs: emit head checks of recursive rules as plain contains() calls instead of "
           "the insert buffer's checks (at the push or deferred in sorted blocks, whichever measures cheaper; run-time switch SOUFFLE_HCK)."},
+      {"no-head-batch", nextOptChar++, "", "", false,
+          "Compiled programs: never check head-check candidates in interleaved batches (sites whose "
+          "repeats come from earlier rounds; run-time switch SOUFFLE_HCK_BATCH)."},
       {"no-batch-skip", nextOptChar++, "", "", false,
           "Compiled programs: never skip a push of a payload set into a target that already received "
           "the same set (see docs/batch-skip.md)."},

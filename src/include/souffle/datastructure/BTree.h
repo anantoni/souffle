@@ -1769,6 +1769,77 @@ public:
     }
 
     /**
+     * Membership of the m <= 64 keys ks (out[i] = whether ks[i] is in the tree) for a tree that no
+     * thread modifies during the call, with the descents interleaved: each pass searches one node of
+     * every unfinished key and prefetches the child it descends to, so the cache misses of
+     * different keys overlap instead of following one another (souffle::hck::HeadBatch). The
+     * descents start at the lowest ancestor of the hinted node that covers every key (as in
+     * containsFinger), else at the root; the hint is left at the node where the last key ended.
+     */
+    void containsBatch(const Key* ks, std::size_t m, bool* out, operation_hints& hints) const {
+        assert(m <= 64 && "containsBatch takes at most 64 keys");
+        if (empty()) {
+            for (std::size_t i = 0; i < m; i++) {
+                out[i] = false;
+            }
+            return;
+        }
+        node* start = nullptr;
+        hints.last_find_end.any([&](node* n) {
+            start = n;
+            return true;
+        });
+        for (std::size_t i = 0; i < m && start != nullptr; i++) {
+            while (start != nullptr && !covers(start, ks[i])) {
+                start = start->parent;
+            }
+        }
+        if (start == nullptr) {
+            start = root;
+        }
+        node* cur[64];
+        unsigned char act[64];
+        for (std::size_t i = 0; i < m; i++) {
+            cur[i] = start;
+            act[i] = static_cast<unsigned char>(i);
+        }
+        std::size_t na = m;
+        node* last = nullptr;
+        while (na != 0) {
+            std::size_t w = 0;
+            for (std::size_t j = 0; j < na; j++) {
+                const std::size_t i = act[j];
+                node* c = cur[i];
+                auto a = &(c->keys[0]);
+                auto b = &(c->keys[c->numElements]);
+                auto pos = search(ks[i], a, b, comp);
+                if (pos < b && equal(*pos, ks[i])) {
+                    out[i] = true;
+                    last = c;
+                    continue;
+                }
+                if (!c->inner) {
+                    out[i] = false;
+                    last = c;
+                    continue;
+                }
+                node* ch = c->getChild(pos - a);
+                const char* p = reinterpret_cast<const char*>(ch);
+                for (std::size_t off = 0; off < sizeof(leaf_node); off += 64) {
+                    __builtin_prefetch(p + off);
+                }
+                cur[i] = ch;
+                act[w++] = static_cast<unsigned char>(i);
+            }
+            na = w;
+        }
+        if (last != nullptr) {
+            hints.last_find_end.access(last);
+            hints.finger_pos = ~0u;
+        }
+    }
+
+    /**
      * Locates the given key within this tree and returns an iterator
      * referencing its position. If not found, an end-iterator will be returned.
      */
