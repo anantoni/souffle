@@ -360,8 +360,10 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
         std::map<const Insert*, std::string> bufferedInserts;
 
         /**
-         * Query buffers of the serial rules of the RuleGroup being generated: query -> buffer name.
-         * Such a buffer is declared before the group and flushed after its parallel region. A
+         * Query buffers of the rules of the RuleGroup being generated, serial rules and parallel
+         * loops alike: query -> buffer name. The members that insert into one relation share one
+         * buffer (its lanes are per thread). Such a buffer is declared before the group and
+         * flushed after its parallel region. A
          * flush in the rule's task would run inside the region, while other rules of the group
          * may insert into the same relation; a bulk flush needs the relation to itself (it
          * bottom-up builds an empty index and replaces it), so their tuples were lost or the
@@ -2211,20 +2213,34 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             ruleGroupType = liveMembers.empty() ? std::string("souffle::RuleGroup")
                                                 : "souffle::BasicRuleGroup<" + std::to_string(group.size()) + ">";
             out << ruleGroupType << " ruleGroup;\n";
-            // query buffers of serial rules: declared here, flushed after the group's region
+            // query buffers of the rules (serial rules and parallel loops): declared here, one per
+            // target relation, flushed after the group's region. A loop that may run alone with
+            // batch skip (its own parallel region, fn(3)) keeps its direct inserts.
             std::vector<std::pair<std::string, std::string>> groupFlushes;  // (relation, buffer)
+            std::map<std::string, std::string> groupBufferOf;              // relation -> buffer
+            std::size_t groupLocals = 0;
             for (std::size_t k = 0; k < group.size(); k++) {
                 const auto& t = group[k];
-                if (t.loop) {
+                if (t.loop && (t.bs != nullptr || !bulkFeatureOn("group-loop-buffers"))) {
                     continue;
                 }
                 if (auto qb = planQueryBuffer(*t.query)) {
                     const auto& [name, buf, arity] = *qb;
-                    synthesiser.currentClass->addInclude("\"souffle/datastructure/BulkInsert.h\"");
-                    const std::string bufName = buf + "_g" + std::to_string(k);
-                    out << "souffle::bulk::InsertBuffer<Tuple<RamDomain," << arity << ">> " << bufName << ";\n";
-                    groupQueryBuffers[t.query] = bufName;
-                    groupFlushes.emplace_back(synthesiser.getRelationName(synthesiser.lookup(name)), bufName);
+                    const std::string relName = synthesiser.getRelationName(synthesiser.lookup(name));
+                    auto it = groupBufferOf.find(relName);
+                    if (it == groupBufferOf.end()) {
+                        synthesiser.currentClass->addInclude("\"souffle/datastructure/BulkInsert.h\"");
+                        const std::string bufName = buf + "_g";
+                        const std::string bufType = "souffle::bulk::InsertBuffer<Tuple<RamDomain," + std::to_string(arity) + ">>";
+                        out << bufType << " " << bufName << ";\n";
+                        // split output: a member that becomes a part takes the buffer by reference
+                        scopeLocals.emplace_back(bufType, bufName);
+                        groupLocals++;
+                        groupFlushes.emplace_back(relName, bufName);
+                        it = groupBufferOf.emplace(relName, bufName).first;
+                    }
+                    groupQueryBuffers[t.query] = it->second;
+                    schedNote(t.loop ? "group query buffers: parallel loops" : "group query buffers: serial rules");
                 }
             }
             std::vector<std::string> tasks;
@@ -2244,17 +2260,8 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     // inside the group's parallel region an exception must not leave the thread
                     out << "try{\n";
                     // split output: the query may become a part; its hoisted buffer is a local
-                    const auto hoisted = groupQueryBuffers.find(t.query);
-                    if (hoisted != groupQueryBuffers.end()) {
-                        scopeLocals.emplace_back(
-                                "souffle::bulk::InsertBuffer<Tuple<RamDomain," +
-                                        std::to_string(std::get<2>(*planQueryBuffer(*t.query))) + ">>",
-                                hoisted->second);
-                    }
+                    // (in scopeLocals for the whole group)
                     emitPart({t.stmt}, [&](std::ostream& o) { dispatch(*t.query, o); }, out, {}, "", true);
-                    if (hoisted != groupQueryBuffers.end()) {
-                        scopeLocals.pop_back();
-                    }
                     out << "} catch(std::exception &e) { signalHandler->error(e.what());}\n";
                     out << "};\n";
                     tasks.push_back("souffle::groupTask(rg_serial_" + id + ", rg_task_" + id + ")");
@@ -2264,6 +2271,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 tasks.push_back("souffle::groupTask(rg_loop_" + id + ", rg_task_" + id + ")");
             }
             out << "ruleGroup.run(" << join(tasks, ",\n") << ");\n";
+            scopeLocals.resize(scopeLocals.size() - groupLocals);
             // the hoisted query buffers, now that no rule of the group runs: flushes into different
             // relations together, into one relation one after another
             std::set<std::string> flushTargets;
@@ -2496,7 +2504,15 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 out << "return;\n}\n";
             }
             groupLoopName = "rg_loop_" + id;
+            // a loop with a group query buffer pushes its tuples into it (flushed after the group)
+            const auto hoisted = groupQueryBuffers.find(&query);
+            if (hoisted != groupQueryBuffers.end()) {
+                visit(query, [&](const Insert& ins) { bufferedInserts[&ins] = hoisted->second; });
+            }
             dispatch(*next, out);
+            if (hoisted != groupQueryBuffers.end()) {
+                visit(query, [&](const Insert& ins) { bufferedInserts.erase(&ins); });
+            }
             groupLoopName.clear();
         }
 

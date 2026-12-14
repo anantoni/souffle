@@ -736,6 +736,9 @@ std::vector<MainOption> getMainOptions() {
       {"no-query-buffers", nextOptChar++, "", "", false,
           "Compiled programs: single-scan rules outside of loops insert directly into the shared "
           "B-trees instead of per-thread buffers flushed by one bulk insert."},
+      {"no-group-loop-buffers", nextOptChar++, "", "", false,
+          "Compiled programs: parallel single-scan rules of a rule group insert directly into the "
+          "shared B-trees instead of the group's per-thread buffers flushed after the group."},
       {"no-head-check", nextOptChar++, "", "", false,
           "Compiled programs: emit head checks of recursive rules as plain contains() calls instead of "
           "the insert buffer's checks (at the push or deferred in sorted blocks, whichever measures cheaper; run-time switch SOUFFLE_HCK)."},
