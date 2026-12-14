@@ -143,9 +143,14 @@ void GenClass::definition(const GenDb* db, std::ostream& o) const {
     }
     o << "namespace " << db->getNS() << " {\n";
     o << "using namespace souffle;\n";
-    for (auto& fn : methods) {
+    for (std::size_t i = 0; i < methods.size(); i++) {
+        auto& fn = methods[i];
         // split output: methods placed in an extra source file are defined there
         if (db->isSplit() && fn->getPart() >= 0) {
+            continue;
+        }
+        if (db->isSplit() && fn->isInline()) {
+            sharedInlineDefinition(db, o, i);
             continue;
         }
         fn->definition(db, o);
@@ -162,6 +167,17 @@ void GenClass::definition(const GenDb* db, std::ostream& o) const {
     o << hiddenHooksStream.str() << "\n";
 }
 
+/**
+ * An inline helper that the class file and its part files all define (split output). Bundling can put
+ * several of these files into one translation unit, so the definition is guarded to appear once there.
+ */
+void GenClass::sharedInlineDefinition(const GenDb* db, std::ostream& o, std::size_t index) const {
+    const std::string guard = "SOUFFLE_INLINE_" + name + "_" + std::to_string(index);
+    o << "#ifndef " << guard << "\n#define " << guard << "\n";
+    methods[index]->definition(db, o);
+    o << "\n#endif // " << guard << "\n";
+}
+
 void GenClass::partDefinition(const GenDb* db, std::ostream& o, int part) const {
     if (ignoreUnusedArgumentWarning) {
         o << "#ifdef _MSC_VER\n";
@@ -170,11 +186,14 @@ void GenClass::partDefinition(const GenDb* db, std::ostream& o, int part) const 
     }
     o << "namespace " << db->getNS() << " {\n";
     o << "using namespace souffle;\n";
-    for (auto& fn : methods) {
-        // inline helpers (regex and substr wrappers) are needed by every file of the class
-        if (fn->getPart() == part || (fn->getPart() < 0 && fn->isInline())) {
+    for (std::size_t i = 0; i < methods.size(); i++) {
+        auto& fn = methods[i];
+        if (fn->getPart() == part) {
             fn->definition(db, o);
             o << "\n";
+        } else if (fn->getPart() < 0 && fn->isInline()) {
+            // inline helpers (regex and substr wrappers) are needed by every file of the class
+            sharedInlineDefinition(db, o, i);
         }
     }
     o << "} // namespace " << db->getNS() << "\n";

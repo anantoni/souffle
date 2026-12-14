@@ -233,6 +233,7 @@ public:
     void definition(const GenDb* db, std::ostream& o) const override;
 
     /** The definitions of the methods placed in extra source file `part` (see GenFunction::setPart) */
+    void sharedInlineDefinition(const GenDb* db, std::ostream& o, std::size_t index) const;
     void partDefinition(const GenDb* db, std::ostream& o, int part) const;
 
     /** Number of extra source files of this class (1 + the largest part index of a method) */
