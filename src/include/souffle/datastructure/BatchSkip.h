@@ -385,7 +385,7 @@ public:
             decided.store(2);  // switched off at run time: never probe
             freed = true;
         } else if (!table) {
-            // the running-query claim table (64 KB): only while the loop of the rule runs
+            // the running-query claim table (128 KB: 1024 shards of two cache lines): only while the loop of the rule runs
             table = std::make_unique<TShard[]>(TSHARDS);
         }
         if (auditOn && !auditMap) {
@@ -897,14 +897,31 @@ private:
      * ver odd while they change the slots. find() reads without the lock and is exact: it answers
      * only when ver was even and unchanged around the probe. Arrays replaced by a growth stay
      * allocated until reset() (end of the query), so a reader never touches freed memory.
+     * Slot words a reader may see while a writer stores them are accessed with relaxed atomics
+     * (no data race in the C++ model; same machine code on x86-64). The reader fields (ver, slots,
+     * cap) sit on their own cache line, apart from the writer-only lk, n and arrays, so lock
+     * traffic and n updates do not invalidate the line readers probe.
      */
     struct alignas(64) TShard {
-        SpinLock lk;
+        // reader line
         std::atomic<uint32_t> ver{0};
         std::atomic<Slot*> slots{nullptr};
         std::atomic<std::size_t> cap{0};
+        // writer line (under lk only)
+        alignas(64) SpinLock lk;
         std::size_t n = 0;
         std::vector<std::unique_ptr<Slot[]>> arrays;  // arrays.back() is `slots`, the others retired
+
+        /** Key compare with relaxed atomic loads (the slot may be written concurrently; ver decides). */
+        static bool eqRelaxed(const Key& x, const Key& k) {
+            for (std::size_t j = 0; j < K; j++) {
+                if (__atomic_load_n(&x.k[j], __ATOMIC_RELAXED) != k.k[j]) {
+                    return false;
+                }
+            }
+            return __atomic_load_n(&x.s.a, __ATOMIC_RELAXED) == k.s.a &&
+                   __atomic_load_n(&x.s.b, __ATOMIC_RELAXED) == k.s.b;
+        }
 
         /** True if (k, h) is in the shard for sure; false if absent or a writer got in the way. */
         bool find(const Key& k, uint64_t h) const {
@@ -914,7 +931,7 @@ private:
             }
             // cap before slots (grow() stores them in the other order): the array read has at least c slots
             const std::size_t c = cap.load(std::memory_order_acquire);
-            const Slot* sl = slots.load(std::memory_order_relaxed);
+            const Slot* sl = slots.load(std::memory_order_acquire);
             if (c == 0) {
                 return false;
             }
@@ -922,11 +939,11 @@ private:
             bool hit = false;
             std::size_t i = static_cast<std::size_t>(h) & mask;
             for (std::size_t probes = 0; probes < c; probes++) {
-                const uint64_t sh = sl[i].h;
+                const uint64_t sh = __atomic_load_n(&sl[i].h, __ATOMIC_RELAXED);
                 if (sh == 0) {
                     break;
                 }
-                if (sh == h && sl[i].k == k) {
+                if (sh == h && eqRelaxed(sl[i].k, k)) {
                     hit = true;
                     break;
                 }
@@ -971,8 +988,12 @@ private:
         void write(Slot& e, const Key& k, uint64_t h) {
             ver.store(ver.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             std::atomic_thread_fence(std::memory_order_release);
-            e.k = k;
-            e.h = h;
+            for (std::size_t j = 0; j < K; j++) {
+                __atomic_store_n(&e.k.k[j], k.k[j], __ATOMIC_RELAXED);
+            }
+            __atomic_store_n(&e.k.s.a, k.s.a, __ATOMIC_RELAXED);
+            __atomic_store_n(&e.k.s.b, k.s.b, __ATOMIC_RELAXED);
+            __atomic_store_n(&e.h, h, __ATOMIC_RELAXED);
             ver.store(ver.load(std::memory_order_relaxed) + 1, std::memory_order_release);
         }
 
@@ -996,7 +1017,7 @@ private:
             arrays.push_back(std::move(a));
             ver.store(ver.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             std::atomic_thread_fence(std::memory_order_release);
-            slots.store(ns, std::memory_order_relaxed);
+            slots.store(ns, std::memory_order_release);
             cap.store(nc, std::memory_order_release);
             ver.store(ver.load(std::memory_order_relaxed) + 1, std::memory_order_release);
         }
@@ -1017,6 +1038,7 @@ private:
             n = 0;
         }
     };
+    static_assert(sizeof(TShard) == 128, "TShard: one reader line + one writer line");
 
     /**
      * Claims of finished queries: open addressing, read without locks during a query. The table is
