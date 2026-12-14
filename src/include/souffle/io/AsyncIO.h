@@ -281,6 +281,20 @@ public:
         pool.reset();
     }
 
+    /**
+     * End of the run (after waitAll()). If the process exits right after it (`exiting`, the
+     * standalone program), the IO threads are not joined: they stay parked and end with the
+     * process. A joined thread first hands its allocator heap back (mimalloc collects and
+     * purges the pages of the heap at thread exit), which took seconds after large runs with
+     * many IO threads. SOUFFLE_IO_JOIN_AT_EXIT=1: join them anyway.
+     */
+    void stopAtEnd(bool exiting) {
+        if (exiting && !envFlag("SOUFFLE_IO_JOIN_AT_EXIT")) {
+            return;
+        }
+        stop();
+    }
+
     /** True if a load/store with these directives may run on the IO pool. */
     static bool deferrable(const Directives& d) {
         auto it = d.find("IO");

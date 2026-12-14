@@ -6000,7 +6000,7 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
         }
     }
 
-    runFunction.body() << "asyncIO.stop();\n";
+    runFunction.body() << "asyncIO.stopAtEnd(souffle::exitAfterRun());\n";
     runFunction.body() << "signalHandler->reset();\n";
 
     // add methods to run with and without performing IO (mainly for the interface)

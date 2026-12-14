@@ -25,6 +25,10 @@
  * roundTeam() for its team size, so all regions of a round use the same team (libgomp ends the
  * surplus threads when a smaller team starts and starts new ones for a bigger team).
  *
+ * The small team is placed like the threads of a run with that many threads (ThreadPlacement.h):
+ * on the fewest L3 groups that hold it, instead of floating over the cores of the full team;
+ * the full team gets its CPUs back when it returns (SOUFFLE_ROUND_TEAM_PLACE=0: no placement).
+ *
  * Environment: SOUFFLE_ROUND_TEAM=0 turns it off (always the full team);
  * SOUFFLE_ROUND_TEAM_SMALL (default max(16, full/4)), SOUFFLE_ROUND_TEAM_SHRINK_MS (default 20),
  * SOUFFLE_ROUND_TEAM_GROW_MS (default 40). Off when the small team is not smaller than the full one.
@@ -43,6 +47,8 @@
 #ifdef _OPENMP
 #include <omp.h>
 #endif
+
+#include "souffle/utility/ThreadPlacement.h"
 
 namespace souffle {
 namespace roundteam {
@@ -118,6 +124,73 @@ inline std::uint64_t growNs() {
     return v;
 }
 
+/** CPU masks of the full and the small team (Linux), taken from the loop thread at the first switch. */
+struct Affinity {
+    bool ready = false;
+    bool on = false;
+#ifdef SOUFFLE_THREAD_PLACEMENT_SUPPORTED
+    cpu_set_t full;
+    cpu_set_t small;
+#endif
+};
+
+inline Affinity& affinity() {
+    static Affinity a;
+    return a;
+}
+
+inline bool placeOn() {
+    static const bool on = [] {
+        const char* e = std::getenv("SOUFFLE_ROUND_TEAM_PLACE");
+        return !(e != nullptr && std::strcmp(e, "0") == 0);
+    }();
+    return on;
+}
+
+inline void prepareAffinity(int s) {
+    Affinity& a = affinity();
+    if (a.ready) {
+        return;
+    }
+    a.ready = true;
+#ifdef SOUFFLE_THREAD_PLACEMENT_SUPPORTED
+    if (!placeOn() || placement::disabledByEnvironment()) {
+        return;
+    }
+    CPU_ZERO(&a.full);
+    if (sched_getaffinity(0, sizeof(a.full), &a.full) != 0) {
+        return;
+    }
+    const std::vector<int> cpus = placement::chooseCpus(a.full, static_cast<std::size_t>(s));
+    if (cpus.empty()) {
+        return;
+    }
+    CPU_ZERO(&a.small);
+    for (int cpu : cpus) {
+        CPU_SET(cpu, &a.small);
+    }
+    a.on = true;
+#else
+    (void)s;
+#endif
+}
+
+/** Gives every thread of a team of n threads the small or the full team's CPUs. */
+inline void placeTeam(int n, bool small) {
+#ifdef SOUFFLE_THREAD_PLACEMENT_SUPPORTED
+    Affinity& a = affinity();
+    if (!a.on) {
+        return;
+    }
+    const cpu_set_t* m = small ? &a.small : &a.full;
+#pragma omp parallel num_threads(n)
+    { sched_setaffinity(0, sizeof(cpu_set_t), m); }
+#else
+    (void)n;
+    (void)small;
+#endif
+}
+
 /** Start of a fixpoint loop: its first round uses the full team. */
 inline void loopBegin() {
     current().store(0, std::memory_order_relaxed);
@@ -142,16 +215,22 @@ inline void roundEnd() {
     if (!l.small && w < shrinkNs()) {
         l.small = true;
         current().store(s, std::memory_order_relaxed);
+        prepareAffinity(s);
+        placeTeam(s, true);
     } else if (l.small && w >= growNs()) {
         l.small = false;
         current().store(0, std::memory_order_relaxed);
+        placeTeam(fullTeam(), false);
     }
 }
 
 /** End of a fixpoint loop: back to the full team. */
 inline void loopEnd() {
     current().store(0, std::memory_order_relaxed);
-    loop().small = false;
+    if (loop().small) {
+        loop().small = false;
+        placeTeam(fullTeam(), false);
+    }
 }
 
 }  // namespace roundteam
