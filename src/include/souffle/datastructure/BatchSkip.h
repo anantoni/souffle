@@ -758,14 +758,8 @@ public:
             recentSkipped = recentSkipped * decay + static_cast<double>(qs);
             // move this query's claims into the read-only table that the next queries probe without locks
             const std::size_t nTouched = touchedCount.exchange(0, std::memory_order_relaxed);
-            for (std::size_t j = 0; table && j < nTouched; j++) {
-                TShard& sh = table[touched[j]];
-                for (const Slot& e : sh.slots) {
-                    if (e.h != 0) {
-                        frozen.insert(e.k, e.h);
-                    }
-                }
-                sh.reset();
+            if (table && nTouched > 0) {
+                freeze(nTouched);
             }
             if (stop) {
                 on.store(false);
@@ -918,55 +912,142 @@ private:
         }
     };
 
-    /** Claims of finished queries: open addressing, read without locks during a query. */
+    /**
+     * Claims of finished queries: open addressing, read without locks during a query. The table is
+     * cut into TSHARDS regions of equal size, one per shard of the target table (the same top bits
+     * of the hash pick both), so the claims of one target shard go into one region only: endQuery
+     * moves the shards of a large query in parallel, and a growth rehashes the regions in parallel.
+     */
     struct Frozen {
-        std::vector<Slot> slots;
-        std::size_t n = 0;
+        std::vector<Slot> slots;    // TSHARDS regions of `cap` slots each
+        std::size_t cap = 0;        // slots per region (power of two; 0 = empty)
+        std::size_t n = 0;          // claims in all regions
+        std::vector<uint32_t> cnt;  // claims per region
+        static std::size_t region(uint64_t h) {
+            return static_cast<std::size_t>(h >> (64 - TSHARD_BITS));
+        }
         bool contains(const Key& k, uint64_t h) const {
-            if (slots.empty()) {
+            if (cap == 0) {
                 return false;
             }
-            const std::size_t mask = slots.size() - 1;
+            const std::size_t mask = cap - 1;
+            const Slot* r = slots.data() + region(h) * cap;
             std::size_t i = static_cast<std::size_t>(h) & mask;
-            while (slots[i].h != 0) {
-                if (slots[i].h == h && slots[i].k == k) {
+            while (r[i].h != 0) {
+                if (r[i].h == h && r[i].k == k) {
                     return true;
                 }
                 i = (i + 1) & mask;
             }
             return false;
         }
-        void insert(const Key& k, uint64_t h) {
-            if (2 * (n + 1) > slots.size()) {
-                grow();
-            }
-            const std::size_t mask = slots.size() - 1;
+        /** Inserts into region t (h maps to t); the region has room. */
+        void put(std::size_t t, const Key& k, uint64_t h) {
+            const std::size_t mask = cap - 1;
+            Slot* r = slots.data() + t * cap;
             std::size_t i = static_cast<std::size_t>(h) & mask;
-            while (slots[i].h != 0) {
+            while (r[i].h != 0) {
                 i = (i + 1) & mask;
             }
-            slots[i].h = h;
-            slots[i].k = k;
-            n++;
+            r[i].h = h;
+            r[i].k = k;
+            cnt[t]++;
         }
-        void grow() {
+        /** Regions of c slots each; the claims are rehashed region by region, in parallel if par. */
+        void resize(std::size_t c, bool par) {
             std::vector<Slot> old;
             old.swap(slots);
-            const std::size_t cap = old.empty() ? 1024 : 2 * old.size();
-            slots.assign(cap, Slot{0, Key{}});
-            n = 0;
-            for (const Slot& e : old) {
-                if (e.h != 0) {
-                    insert(e.k, e.h);
+            const std::size_t oc = cap;
+            slots.assign(TSHARDS * c, Slot{0, Key{}});
+            cap = c;
+            if (cnt.empty()) {
+                cnt.assign(TSHARDS, 0);
+            }
+            if (oc == 0) {
+                return;
+            }
+            auto move = [&](std::size_t t) {
+                cnt[t] = 0;
+                for (std::size_t i = t * oc; i < (t + 1) * oc; i++) {
+                    if (old[i].h != 0) {
+                        put(t, old[i].k, old[i].h);
+                    }
+                }
+            };
+            if (par) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 16)
+#endif
+                for (std::size_t t = 0; t < TSHARDS; t++) {
+                    move(t);
+                }
+            } else {
+                for (std::size_t t = 0; t < TSHARDS; t++) {
+                    move(t);
                 }
             }
         }
         void reset() {
             std::vector<Slot>().swap(slots);
+            std::vector<uint32_t>().swap(cnt);
+            cap = 0;
             n = 0;
         }
     };
     Frozen frozen;
+
+    /** Claims, at least, that endQuery moves or rehashes with the whole team (it runs outside parallel regions). */
+    static constexpr std::size_t FREEZE_PAR_MIN = 8192;
+
+    static bool teamAvailable() {
+#ifdef _OPENMP
+        return omp_get_max_threads() > 1 && omp_in_parallel() == 0;
+#else
+        return false;
+#endif
+    }
+
+    /** Moves the claims of the touched target shards into the frozen table and empties the shards. */
+    void freeze(std::size_t nTouched) {
+        // room first: every region stays at most half full after the move
+        std::size_t total = 0;
+        std::size_t c = std::max<std::size_t>(frozen.cap, 16);
+        for (std::size_t j = 0; j < nTouched; j++) {
+            const std::size_t t = touched[j];
+            const std::size_t have = frozen.cnt.empty() ? 0 : frozen.cnt[t];
+            total += table[t].n;
+            while (2 * (have + table[t].n) > c) {
+                c *= 2;
+            }
+        }
+        const bool team = teamAvailable();
+        if (c != frozen.cap) {
+            frozen.resize(c, team && frozen.n >= FREEZE_PAR_MIN);
+        }
+        auto move = [&](std::size_t j) {
+            const std::size_t t = touched[j];
+            TShard& sh = table[t];
+            for (const Slot& e : sh.slots) {
+                if (e.h != 0) {
+                    frozen.put(t, e.k, e.h);
+                }
+            }
+            sh.reset();
+        };
+        if (team && total >= FREEZE_PAR_MIN) {
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 4)
+#endif
+            for (std::size_t j = 0; j < nTouched; j++) {
+                move(j);
+            }
+        } else {
+            for (std::size_t j = 0; j < nTouched; j++) {
+                move(j);
+            }
+        }
+        frozen.n += total;
+    }
 
     /** Audit mode: per claim, the exact set id and source it was made with. */
     struct AuditRec {
