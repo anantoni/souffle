@@ -102,13 +102,32 @@ elif (scriptdir / ".." / "include" / "souffle").exists():
 elif SOURCE_INCLUDE_DIR and (pathlib.Path(SOURCE_INCLUDE_DIR) / "souffle").exists():
     souffle_include_dir = (pathlib.Path(SOURCE_INCLUDE_DIR) / "souffle")
 
+# An installed souffle-compile.py (<prefix>/bin, headers in <prefix>/include) compiles against the
+# installed headers and links the installed libraries only: the source tree it was built from is
+# dropped from the include path, so that editing (or removing) that tree does not change what an
+# installed souffle compiles. The build-tree script keeps the source include directory.
+installed_include_root = None
+for cand in [scriptdir / "include", scriptdir / ".." / "include"]:
+    if (cand / "souffle").is_dir():
+        installed_include_root = cand.resolve()
+        break
+if installed_include_root is not None:
+    import shlex
+    src_inc = pathlib.Path(SOURCE_INCLUDE_DIR).resolve() if SOURCE_INCLUDE_DIR else None
+    kept = []
+    for tok in shlex.split(conf["includes"]):
+        if tok.startswith("-I") and src_inc is not None and pathlib.Path(tok[2:]).resolve() == src_inc:
+            continue
+        kept.append(tok)
+    conf["includes"] = " ".join(shlex.quote(t) for t in ["-I" + str(installed_include_root)] + kept)
+
 # Search for the Parquet IO library (only when Souffle was built with SOUFFLE_USE_PARQUET)
 parquet_link = ""
 if conf.get('parquet_lib'):
     candidates = [scriptdir / conf['parquet_lib'],
                   scriptdir / ".." / "lib" / conf['parquet_lib'],
                   scriptdir / ".." / "lib64" / conf['parquet_lib']]
-    if conf.get('parquet_build_lib'):
+    if conf.get('parquet_build_lib') and installed_include_root is None:
         candidates.append(pathlib.Path(conf['parquet_build_lib']))
     found = [c for c in candidates if c.exists()]
     if not found:
