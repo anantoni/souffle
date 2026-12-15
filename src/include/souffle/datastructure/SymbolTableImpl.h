@@ -27,6 +27,7 @@
 #include <iostream>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -119,6 +120,30 @@ public:
      */
     void insertAt(const std::size_t Index, const std::string& symbol) {
         Base::insertAt(Index, symbol);
+    }
+
+    /** Hash of a symbol as the table computes it (for the *Hashed functions). */
+    static std::size_t hashOf(std::string_view symbol) {
+        return std::hash<std::string_view>()(symbol);
+    }
+
+    /**
+     * @brief insertAt() of a symbol not in the table, with hash = hashOf(symbol), for bulk
+     * inserts: call noteInserted() with the number of inserted symbols when all are done.
+     * Concurrent calls must use different symbols and indices.
+     */
+    bool insertAtHashed(const std::size_t Index, const std::size_t hash, std::string_view symbol) {
+        return Base::insertAtHashed(Index, hash, symbol);
+    }
+
+    /** @brief Count the symbols inserted by insertAtHashed(). Not thread-safe. */
+    void noteInserted(const std::size_t Count) {
+        Base::addInserted(Count);
+    }
+
+    /** @brief weakContains() with hash = hashOf(symbol). */
+    bool weakContainsHashed(const std::size_t hash, std::string_view symbol) const {
+        return Base::weakContainsHashed(hash, symbol);
     }
 
     iterator begin() const override {

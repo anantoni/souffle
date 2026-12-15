@@ -121,6 +121,21 @@ which made evaluation faster than with one IO thread. The extra pass costs
 `SOUFFLE_IO_INTERN=arrival` turns it off (ids in arrival order). Inputs with
 record or ADT columns turn it off for the run.
 
+The collecting pass is lock-free (`ShardedSymbolCollector` in `AsyncIO.h`):
+the readers share one table of chained buckets sized from the input bytes, a
+new symbol is pushed onto its bucket with one compare-and-swap, its bytes and
+hash go into an arena of the reading thread, and a small per-thread cache
+skips repeats. Sorting and inserting run on a team of one thread per
+`SOUFFLE_PREINTERN_GRAIN` symbols (default 200000, at most the IO threads):
+each team thread takes the symbols of its own range of buckets, and the insert
+reuses the hash from the collector and counts the table size once at the end.
+Before, a locked collector (4096 mutex shards) hashed every symbol up to four
+times, and all IO threads inserted while updating one shared counter: on 64
+threads the insert took as long as on 16. `SOUFFLE_PREINTERN=locked` (or
+compile-time `-DSOUFFLE_PREINTERN_SHARDED=0`) keeps the old collector. Ids are
+the same either way. `SOUFFLE_IO_STATS=1` prints the pass's time, process CPU
+and team size.
+
 ## Big outputs
 
 - `SOUFFLE_IO_STATS=2` also prints, for each write of a million rows or more,

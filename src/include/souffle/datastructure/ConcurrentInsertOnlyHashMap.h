@@ -15,6 +15,7 @@
 #include <cmath>
 #include <memory>
 #include <mutex>
+#include <type_traits>
 #include <vector>
 
 namespace souffle {
@@ -223,6 +224,65 @@ public:
     template <class K>
     inline bool weakContains(const lane_id H, const K& X) const {
         return weakFind(H, X) != nullptr;
+    }
+
+    /** weakFind() with the hash of the key computed by the caller (HashValue == Hasher(X)). */
+    template <class K>
+    const value_type* weakFindHashed(const lane_id H, const size_t HashValue, const K& X) const {
+        const auto Guard = Lanes.guard(H);
+        const size_t Bucket = HashValue % BucketCount;
+        BucketList* L = Buckets[Bucket].load(std::memory_order_acquire);
+        while (L != nullptr) {
+            if (L->KeyHash == HashValue) {
+                if constexpr (std::is_invocable_r_v<bool, const KeyEqual&, const Key&, const K&>) {
+                    if (EqualTo(L->Value.first, X)) {
+                        return &L->Value;
+                    }
+                } else if (L->Value.first == X) {
+                    return &L->Value;
+                }
+            }
+            L = L->Next;
+        }
+        return nullptr;
+    }
+
+    /**
+     * Bulk insert of a key with the hash computed by the caller (HashValue == Hasher(Xs...)),
+     * into room made by reserve(): the map never grows here, and the shared size is not
+     * counted per key; the caller adds the number of inserted keys with addSize() once all
+     * inserts are done (concurrent inserts of many keys otherwise all update one counter).
+     * Concurrent calls are fine; no findOrInsert()/get() may run until addSize().
+     * @return true if inserted; false (node unused) if the key was already mapped.
+     */
+    template <class... Args>
+    bool insertReservedHashed(const lane_id H, const node_type N, const size_t HashValue, Args&&... Xs) {
+        const auto Guard = Lanes.guard(H);
+        const size_t Bucket = HashValue % BucketCount;
+        BucketList* LastKnownHead = Buckets[Bucket].load(std::memory_order_acquire);
+        BucketList* SearchedFrom = nullptr;
+        BucketList* const Node = static_cast<BucketList*>(N);
+        Node->KeyHash = HashValue;
+        Factory.replace(const_cast<key_type&>(Node->Value.first), std::forward<Args>(Xs)...);
+        while (true) {
+            for (BucketList* L = LastKnownHead; L != SearchedFrom; L = L->Next) {
+                if (L->KeyHash == HashValue && EqualTo(L->Value.first, Node->Value.first)) {
+                    Node->Next = nullptr;
+                    return false;
+                }
+            }
+            SearchedFrom = LastKnownHead;
+            Node->Next = LastKnownHead;
+            if (Buckets[Bucket].compare_exchange_strong(
+                        LastKnownHead, Node, std::memory_order_release, std::memory_order_acquire)) {
+                return true;
+            }
+        }
+    }
+
+    /** Count `Count` keys inserted by insertReservedHashed(). Not concurrent with inserts. */
+    void addSize(const std::size_t Count) {
+        Size += Count;
     }
 
     /**

@@ -46,6 +46,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <iostream>
@@ -58,9 +59,13 @@
 #include <unordered_set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include <sys/stat.h>
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
 #ifdef __linux__
 #include <sched.h>
 #endif
@@ -158,6 +163,191 @@ private:
     }
     const std::uint64_t id = nextId();
     Shard shards[SHARDS];
+};
+
+/**
+ * Symbol collector of the sharded pre-interning (default, see AsyncIO::preinternSorted()).
+ * Lock-free: one table of chained buckets shared by the reading threads, sized from the
+ * input bytes; a new symbol is pushed onto its bucket with one compare-and-swap. A node
+ * holds the symbol's bytes and its hash and lives in an arena of the thread that found the
+ * symbol first (bump allocation, freed with the collector), so no lock, no allocation and
+ * no shared counter per symbol. A small per-thread cache of recently seen symbols skips the
+ * shared table for repeats. The hash is computed once here and carried to the symbol table
+ * insert (SymbolTableImpl::hashOf()).
+ */
+class ShardedSymbolCollector : public SymbolTable {
+public:
+    struct Node {
+        Node* next;
+        std::size_t hash;
+        std::size_t size;
+        std::string_view view() const {
+            return std::string_view(reinterpret_cast<const char*>(this + 1), size);
+        }
+    };
+
+    explicit ShardedSymbolCollector(std::size_t inputBytes) {
+        // Doop: one new symbol per ~500 input bytes; 1 bucket per 256 bytes keeps chains short
+        std::size_t n = std::size_t(1) << 12;
+        while (n < inputBytes / 256 && n < (std::size_t(1) << 27)) {
+            n <<= 1;
+        }
+        bucketCount = n;
+        // calloc: large blocks come zeroed from the OS (no memset); all-zero is a null pointer
+        buckets = static_cast<std::atomic<Node*>*>(std::calloc(n, sizeof(std::atomic<Node*>)));
+        if (buckets == nullptr) {
+            throw std::bad_alloc();
+        }
+    }
+    ~ShardedSymbolCollector() override {
+        std::free(buckets);
+    }
+    ShardedSymbolCollector(const ShardedSymbolCollector&) = delete;
+    ShardedSymbolCollector& operator=(const ShardedSymbolCollector&) = delete;
+
+    RamDomain encode(const std::string& symbol) override {
+        add(symbol);
+        return 0;
+    }
+    RamDomain unsafeEncode(const std::string& symbol) override {
+        return encode(symbol);
+    }
+    std::pair<RamDomain, bool> findOrInsert(const std::string& symbol) override {
+        return std::make_pair(encode(symbol), false);
+    }
+    bool weakContains(const std::string&) const override {
+        return false;
+    }
+    const std::string& decode(const RamDomain) const override {
+        throw std::logic_error("ShardedSymbolCollector::decode");
+    }
+    const std::string& unsafeDecode(const RamDomain) const override {
+        throw std::logic_error("ShardedSymbolCollector::decode");
+    }
+    iterator begin() const override {
+        throw std::logic_error("ShardedSymbolCollector::begin");
+    }
+    iterator end() const override {
+        throw std::logic_error("ShardedSymbolCollector::end");
+    }
+
+    std::size_t bucketsCount() const {
+        return bucketCount;
+    }
+
+    /** Head of bucket b (after collection: no concurrent adds). */
+    const Node* head(std::size_t b) const {
+        return buckets[b].load(std::memory_order_acquire);
+    }
+
+    /** Number of distinct symbols collected (after collection). */
+    std::size_t size() const {
+        std::lock_guard<std::mutex> lock(arenasMutex);
+        std::size_t n = 0;
+        for (const auto& a : arenas) {
+            n += a->count;
+        }
+        return n;
+    }
+
+private:
+    struct Arena {
+        static constexpr std::size_t CHUNK = std::size_t(1) << 20;
+        std::vector<std::unique_ptr<char[]>> chunks;
+        char* cur = nullptr;
+        char* end = nullptr;
+        std::size_t count = 0;  // nodes published
+
+        Node* allocate(std::size_t size) {
+            const std::size_t bytes = (sizeof(Node) + size + 7) & ~std::size_t(7);
+            if (static_cast<std::size_t>(end - cur) < bytes) {
+                const std::size_t chunk = std::max(CHUNK, bytes);
+                chunks.emplace_back(new char[chunk]);
+                cur = chunks.back().get();
+                end = cur + chunk;
+            }
+            Node* node = reinterpret_cast<Node*>(cur);
+            cur += bytes;
+            return node;
+        }
+        /** Give back the last allocation (a node that lost the race for its symbol). */
+        void undo(Node* node) {
+            cur = reinterpret_cast<char*>(node);
+        }
+    };
+
+    struct Local {
+        static constexpr std::size_t SLOTS = 4096;
+        std::uint64_t owner = 0;
+        Arena* arena = nullptr;
+        std::vector<const Node*> recent = std::vector<const Node*>(SLOTS, nullptr);
+    };
+
+    static Local& localOfThread() {
+        static thread_local Local local;
+        return local;
+    }
+
+    static std::uint64_t nextId() {
+        static std::atomic<std::uint64_t> next{1};
+        return next++;
+    }
+
+    static bool equal(const Node* n, std::size_t h, std::string_view s) {
+        return n->hash == h && n->size == s.size() && std::memcmp(n + 1, s.data(), s.size()) == 0;
+    }
+
+    void add(std::string_view symbol) {
+        const std::size_t h = std::hash<std::string_view>()(symbol);
+        Local& local = localOfThread();
+        if (local.owner != id) {
+            local.owner = id;
+            std::fill(local.recent.begin(), local.recent.end(), nullptr);
+            std::lock_guard<std::mutex> lock(arenasMutex);
+            arenas.push_back(std::make_unique<Arena>());
+            local.arena = arenas.back().get();
+        }
+        const Node*& slot = local.recent[(h >> 40) & (Local::SLOTS - 1)];
+        if (slot != nullptr && equal(slot, h, symbol)) {
+            return;
+        }
+        std::atomic<Node*>& bucket = buckets[h & (bucketCount - 1)];
+        Node* head = bucket.load(std::memory_order_acquire);
+        for (const Node* n = head; n != nullptr; n = n->next) {
+            if (equal(n, h, symbol)) {
+                slot = n;
+                return;
+            }
+        }
+        Node* node = local.arena->allocate(symbol.size());
+        node->hash = h;
+        node->size = symbol.size();
+        std::memcpy(node + 1, symbol.data(), symbol.size());
+        Node* searchedTo = head;
+        while (true) {
+            node->next = head;
+            if (bucket.compare_exchange_weak(head, node, std::memory_order_release, std::memory_order_acquire)) {
+                ++local.arena->count;
+                slot = node;
+                return;
+            }
+            // another thread pushed: look at the new nodes only
+            for (const Node* n = head; n != searchedTo; n = n->next) {
+                if (equal(n, h, symbol)) {
+                    local.arena->undo(node);
+                    slot = n;
+                    return;
+                }
+            }
+            searchedTo = head;
+        }
+    }
+
+    const std::uint64_t id = nextId();
+    std::size_t bucketCount;
+    std::atomic<Node*>* buckets;
+    mutable std::mutex arenasMutex;
+    std::vector<std::unique_ptr<Arena>> arenas;
 };
 
 class AsyncIO {
@@ -683,7 +873,12 @@ private:
                 }
             }
         }
+        if (shardedPreintern()) {
+            preinternSharded(symbols, records);
+            return;
+        }
         const auto t0 = Clock::now();
+        const double cpu0 = processCpu();
         auto collector = std::make_unique<SymbolCollector>();
         std::vector<IOPool::TaskPtr> tasks;
         for (auto& load : pendingLoads) {
@@ -768,8 +963,181 @@ private:
         preinternCollect = std::chrono::duration<double>(tCollected - t0).count();
         preinternSort = std::chrono::duration<double>(tSorted - tCollected).count();
         preinternSymbols = interned;
+        preinternCpu = processCpu() - cpu0;
+        preinternTeam = pool->size();
         // evaluation waits for this pass: count it as load wait
         loadWait += preinternTime;
+    }
+
+    /**
+     * Sharded pre-interning (default; SOUFFLE_PREINTERN=locked or compile-time
+     * SOUFFLE_PREINTERN_SHARDED=0: the locked collector of before). Same symbols and ids as
+     * the locked collector: the input symbols get consecutive ids in byte order.
+     * - collect: the loads' readers put the symbols into a ShardedSymbolCollector (lock-free,
+     *   one hash per symbol occurrence, see there);
+     * - the rest runs on a team sized to the number of symbols (one thread per
+     *   SOUFFLE_PREINTERN_GRAIN symbols, default 200000; at most the IO threads), not on all
+     *   IO threads: with all 64 threads the insert took as long as with 16, and all threads
+     *   kept spinning on shared counters and cache lines. Each team thread owns a range of
+     *   the collector's buckets (a hash partition) and takes its symbols out without locks;
+     *   sample sort by bytes; each thread inserts its sorted buckets at their final ids with
+     *   the hash from the collector, and the table's size is counted once at the end.
+     */
+    void preinternSharded(SymbolTableImpl& symbols, RecordTable& records) {
+        using Node = ShardedSymbolCollector::Node;
+        const auto t0 = Clock::now();
+        const double cpu0 = processCpu();
+        std::size_t inputBytes = 0;
+        for (auto& load : pendingLoads) {
+            inputBytes += load.size;
+        }
+        auto collector = std::make_unique<ShardedSymbolCollector>(inputBytes);
+        std::vector<IOPool::TaskPtr> tasks;
+        for (auto& load : pendingLoads) {
+            tasks.push_back(pool->submit([&collector, &records, d = load.directives]() {
+                DiscardRelation discard;
+                IOSystem::getInstance().getReader(d, *collector, records)->readAll(discard);
+            }));
+        }
+        for (auto& task : tasks) {
+            pool->wait(task);  // errors are reported by the real load
+        }
+        const auto tCollected = Clock::now();
+        const std::size_t collected = collector->size();
+        const std::size_t team = std::clamp<std::size_t>((collected + preinternGrain() - 1) / preinternGrain(), 1, pool->size());
+        // take the symbols out: thread t owns buckets [t*B/team, (t+1)*B/team); drop the
+        // symbols the program already has (string constants)
+        struct Entry {
+            std::string_view symbol;
+            std::size_t hash;
+            bool operator<(const Entry& other) const {
+                return symbol < other.symbol;
+            }
+        };
+        const std::size_t B = collector->bucketsCount();
+        std::vector<std::vector<Entry>> source(team);
+        runTeam(team, team, [&](std::size_t t) {
+            auto& out = source[t];
+            out.reserve(collected / team + collected / (8 * team) + 16);
+            for (std::size_t b = t * B / team, e = (t + 1) * B / team; b < e; ++b) {
+                for (const Node* n = collector->head(b); n != nullptr; n = n->next) {
+                    if (!symbols.weakContainsHashed(n->hash, n->view())) {
+                        out.push_back({n->view(), n->hash});
+                    }
+                }
+            }
+        });
+        // sample sort: splitters from a sample, each thread moves its entries to the buckets,
+        // the buckets are sorted
+        const std::size_t bucketCount = 8 * team;
+        std::vector<Entry> splitters;
+        {
+            std::vector<Entry> sample;
+            for (auto& part : source) {
+                for (std::size_t k = 0; k < part.size(); k += 997) {
+                    sample.push_back(part[k]);
+                }
+            }
+            std::sort(sample.begin(), sample.end());
+            for (std::size_t i = 1; i < bucketCount && !sample.empty(); ++i) {
+                splitters.push_back(sample[i * sample.size() / bucketCount]);
+            }
+        }
+        const std::size_t buckets = splitters.size() + 1;
+        std::vector<std::vector<std::vector<Entry>>> parts(team, std::vector<std::vector<Entry>>(buckets));
+        runTeam(team, team, [&](std::size_t t) {
+            for (const Entry& entry : source[t]) {
+                const auto b = static_cast<std::size_t>(
+                        std::upper_bound(splitters.begin(), splitters.end(), entry) - splitters.begin());
+                parts[t][b].push_back(entry);
+            }
+            std::vector<Entry>().swap(source[t]);
+        });
+        std::vector<std::vector<Entry>> bucket(buckets);
+        runTeam(team, buckets, [&](std::size_t b) {
+            std::size_t n = 0;
+            for (std::size_t t = 0; t < team; ++t) {
+                n += parts[t][b].size();
+            }
+            bucket[b].reserve(n);
+            for (std::size_t t = 0; t < team; ++t) {
+                bucket[b].insert(bucket[b].end(), parts[t][b].begin(), parts[t][b].end());
+                std::vector<Entry>().swap(parts[t][b]);
+            }
+            std::sort(bucket[b].begin(), bucket[b].end());
+        });
+        const auto tSorted = Clock::now();
+        std::vector<std::size_t> offset(buckets + 1, 0);
+        for (std::size_t b = 0; b < buckets; ++b) {
+            offset[b + 1] = offset[b] + bucket[b].size();
+        }
+        const std::size_t first = symbols.reserveIndices(offset[buckets]);
+        std::atomic<std::size_t> inserted{0};
+        runTeam(team, buckets, [&](std::size_t b) {
+            std::size_t n = 0;
+            for (std::size_t k = 0; k < bucket[b].size(); ++k) {
+                n += symbols.insertAtHashed(first + offset[b] + k, bucket[b][k].hash, bucket[b][k].symbol) ? 1 : 0;
+            }
+            inserted += n;
+            std::vector<Entry>().swap(bucket[b]);
+        });
+        symbols.noteInserted(inserted.load());
+        collector.reset();
+        std::lock_guard<std::mutex> lock(statsMutex);
+        preinternTime = seconds(t0);
+        preinternCollect = std::chrono::duration<double>(tCollected - t0).count();
+        preinternSort = std::chrono::duration<double>(tSorted - tCollected).count();
+        preinternSymbols = offset[buckets];
+        preinternCpu = processCpu() - cpu0;
+        preinternTeam = team;
+        loadWait += preinternTime;
+    }
+
+    /** SOUFFLE_PREINTERN=locked: the locked symbol collector of before (also compile-time SOUFFLE_PREINTERN_SHARDED=0). */
+    static bool shardedPreintern() {
+#if defined(SOUFFLE_PREINTERN_SHARDED) && SOUFFLE_PREINTERN_SHARDED == 0
+        return false;
+#else
+        static const bool on = []() {
+            const char* v = std::getenv("SOUFFLE_PREINTERN");
+            return v == nullptr || std::string(v) != "locked";
+        }();
+        return on;
+#endif
+    }
+
+    /** Symbols per thread of the sharded pre-interning team (SOUFFLE_PREINTERN_GRAIN, default 200000). */
+    static std::size_t preinternGrain() {
+        static const std::size_t grain = []() {
+            const char* v = std::getenv("SOUFFLE_PREINTERN_GRAIN");
+            const std::size_t g = v != nullptr ? static_cast<std::size_t>(std::strtoull(v, nullptr, 10)) : 0;
+            return g > 0 ? g : std::size_t(200000);
+        }();
+        return grain;
+    }
+
+    /** User + system CPU seconds of the process so far. */
+    static double processCpu() {
+#ifdef _WIN32
+        return 0;
+#else
+        struct rusage ru;
+        if (::getrusage(RUSAGE_SELF, &ru) != 0) {
+            return 0;
+        }
+        return ru.ru_utime.tv_sec + ru.ru_stime.tv_sec + 1e-6 * (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec);
+#endif
+    }
+
+    /** Run f(0..n-1) on `team` pool tasks (each takes the next index) and wait for them. */
+    template <typename F>
+    void runTeam(std::size_t team, std::size_t n, F&& f) {
+        std::atomic<std::size_t> next{0};
+        runTasks(std::min(team, n), [&](std::size_t) {
+            for (std::size_t i = next++; i < n; i = next++) {
+                f(i);
+            }
+        });
     }
 
     static bool envFlag(const char* name) {
@@ -847,9 +1215,9 @@ private:
         std::cerr << buf;
         if (preinternSymbols > 0) {
             std::snprintf(buf, sizeof(buf),
-                    "io-stats: preintern symbols=%zu time=%.3f (collect %.3f, sort %.3f, insert %.3f)\n",
+                    "io-stats: preintern symbols=%zu time=%.3f (collect %.3f, sort %.3f, insert %.3f) cpu=%.3f team=%zu\n",
                     preinternSymbols, preinternTime, preinternCollect, preinternSort,
-                    preinternTime - preinternCollect - preinternSort);
+                    preinternTime - preinternCollect - preinternSort, preinternCpu, preinternTeam);
             std::cerr << buf;
         }
         if (statsLevel >= 2) {
@@ -910,6 +1278,8 @@ private:
     double preinternCollect = 0;
     double preinternSort = 0;
     std::size_t preinternSymbols = 0;
+    double preinternCpu = 0;
+    std::size_t preinternTeam = 0;
 };
 
 }  // namespace souffle

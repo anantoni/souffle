@@ -321,6 +321,37 @@ public:
     }
 
     /** Return a concurrent iterator on the first element. */
+    /**
+     * insertAt() of a key whose hash the caller computed (Hash()(key)), without a shared
+     * counter update per key: for bulk inserts into room made by reserveIndices(). Call
+     * addInserted() with the number of keys inserted when all inserts are done.
+     * @return true if inserted (false: the key was already mapped; nothing changed).
+     */
+    template <class... Args>
+    bool insertAtHashed(const lane_id H, const index_type Idx, const std::size_t HashValue, Args&&... Xs) {
+        const auto Lane = Lanes.guard(H);
+        node_type Node = Mapping.node(Idx);
+        ensureSlots(static_cast<std::size_t>(Idx) + 1);
+        storeSlot(Idx, &Node->value());
+        if (!Mapping.insertReservedHashed(H, Node, HashValue, std::forward<Args>(Xs)...)) {
+            storeSlot(Idx, nullptr);
+            delete Node;
+            return false;
+        }
+        return true;
+    }
+
+    /** Count keys inserted by insertAtHashed(). Not concurrent with other operations. */
+    void addInserted(const std::size_t Count) {
+        Mapping.addSize(Count);
+    }
+
+    /** weakContains() with the key's hash computed by the caller (Hash()(X)). */
+    template <typename K>
+    bool weakContainsHashed(const lane_id H, const std::size_t HashValue, const K& X) const {
+        return Mapping.weakFindHashed(H, HashValue, X) != nullptr;
+    }
+
     Iterator begin(const lane_id H) const {
         return Iterator(this, H);
     }
@@ -550,6 +581,18 @@ public:
         Base::insertAt(Base::Lanes.threadLane(), Idx, std::forward<Args>(Xs)...);
     }
 
+    template <class... Args>
+    bool insertAtHashed(const index_type Idx, const std::size_t HashValue, Args&&... Xs) {
+        return Base::insertAtHashed(Base::Lanes.threadLane(), Idx, HashValue, std::forward<Args>(Xs)...);
+    }
+
+    using Base::addInserted;
+
+    template <typename K>
+    bool weakContainsHashed(const std::size_t HashValue, const K& X) const {
+        return Base::weakContainsHashed(Base::Lanes.threadLane(), HashValue, X);
+    }
+
     iterator end() const {
         return Base::end();
     }
@@ -599,6 +642,18 @@ public:
     template <class... Args>
     void insertAt(const index_type Idx, Args&&... Xs) {
         Base::insertAt(0, Idx, std::forward<Args>(Xs)...);
+    }
+
+    template <class... Args>
+    bool insertAtHashed(const index_type Idx, const std::size_t HashValue, Args&&... Xs) {
+        return Base::insertAtHashed(0, Idx, HashValue, std::forward<Args>(Xs)...);
+    }
+
+    using Base::addInserted;
+
+    template <typename K>
+    bool weakContainsHashed(const std::size_t HashValue, const K& X) const {
+        return Base::weakContainsHashed(0, HashValue, X);
     }
 
     iterator end() const {
