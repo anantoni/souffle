@@ -221,7 +221,7 @@ Each case runs in interpreted and compiled (`-c`) mode:
   by a 32-bit build; negative values are rejected for `unsigned`.
 - `stream_<rows-per-group>` (row groups of 1,000,000 and 1,000 rows): two
   relations with record, nested record (with a float field) and ADT columns,
-  computed by fixpoint loops, written as Parquet and as CSV with 4 threads; in
+  computed by fixpoint loops, written as Parquet and as CSV with 4 threads and 4 IO threads; in
   compiled mode both must have been streamed (`SOUFFLE_IO_STATS=2`). The
   Parquet files are read back and must hold the rows of the CSV files.
 - `iodefault`: plain `.input`/`.output` switched by `SOUFFLE_IO_DEFAULT`,

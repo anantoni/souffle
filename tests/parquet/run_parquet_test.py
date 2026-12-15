@@ -380,7 +380,7 @@ def case_stream(args, work, row_group_size):
     instantiate(pathlib.Path(args.src) / "stream_write.dl", work / "write.dl", ROW_GROUP_SIZE=row_group_size)
     out1 = fresh_dir(work / "written")
     out2 = fresh_dir(work / "read")
-    env = {"SOUFFLE_IO_STATS": "2"}
+    env = {"SOUFFLE_IO_STATS": "2", "SOUFFLE_IO_JOBS": "4"}  # streams need IO threads (also in ctest io1)
     log = run_souffle_env(args, work / "write.dl", work, env, ["-j4", "-D", str(out1)])
     if args.mode == "compiled":
         for rel in ("Chain", "Many"):
