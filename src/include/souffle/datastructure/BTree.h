@@ -1878,7 +1878,17 @@ public:
      * different keys overlap instead of following one another (souffle::hck::HeadBatch). The
      * descents start at the lowest ancestor of the hinted node that covers every key (as in
      * containsFinger), else at the root; the hint is left at the node where the last key ended.
+     *
+     * Shared descents (compile-time SOUFFLE_BTREE_BATCH_SHARED, default 1; 0: one descent per key):
+     * the keys of a batch mostly come in index order (head checks of a rule that scans an index),
+     * and then most of them share their path down to a leaf with the key before. Runs of
+     * non-decreasing keys descend together, and only the keys where the paths part are searched in
+     * an inner node (on eclipse 1cs, 61% of the node searches of one descent per key were repeats
+     * of a node that another key of the same batch had searched).
      */
+#ifndef SOUFFLE_BTREE_BATCH_SHARED
+#define SOUFFLE_BTREE_BATCH_SHARED 1
+#endif
     void containsBatch(const Key* ks, std::size_t m, bool* out, operation_hints& hints) const {
         assert(m <= 64 && "containsBatch takes at most 64 keys");
         if (empty()) {
@@ -1900,6 +1910,83 @@ public:
         if (start == nullptr) {
             start = root;
         }
+#if SOUFFLE_BTREE_BATCH_SHARED
+        // the keys in runs of non-decreasing keys; a segment is a run part whose keys all lie in the
+        // key range of its node's subtree. At an inner node, the first key of a segment is searched;
+        // the keys after it that are less than the separator above its child go to that child with
+        // it, without a search of their own (they lie between the same two separators); the next key
+        // starts the next part. In a leaf, each key is searched from the position of the key before.
+        struct Seg {
+            node* n;
+            unsigned char lo, hi;
+        };
+        Seg segA[64];
+        Seg segB[64];
+        Seg* segs = segA;
+        Seg* nxt = segB;
+        std::size_t ns = 0;
+        {
+            std::size_t lo = 0;
+            for (std::size_t i = 1; i <= m; i++) {
+                if (i == m || less(ks[i], ks[i - 1])) {
+                    segs[ns++] = Seg{start, static_cast<unsigned char>(lo), static_cast<unsigned char>(i)};
+                    lo = i;
+                }
+            }
+        }
+        node* last = nullptr;
+        while (ns != 0) {
+            std::size_t nn = 0;
+            for (std::size_t q = 0; q < ns; q++) {
+                node* c = segs[q].n;
+                const std::size_t hi = segs[q].hi;
+                auto a = &(c->keys[0]);
+                auto b = &(c->keys[c->numElements]);
+                auto from = a;
+                if (!c->inner) {
+                    for (std::size_t i = segs[q].lo; i < hi; i++) {
+                        auto pos = search(ks[i], from, b, comp);
+                        out[i] = pos < b && equal(*pos, ks[i]);
+                        from = pos;
+                    }
+                    last = c;
+                    continue;
+                }
+                std::size_t i = segs[q].lo;
+                while (i < hi) {
+                    auto pos = search(ks[i], from, b, comp);
+                    from = pos;
+                    if (pos < b && equal(*pos, ks[i])) {
+                        out[i] = true;
+                        last = c;
+                        i++;
+                        continue;
+                    }
+                    std::size_t j = i + 1;
+                    if (pos == b) {
+                        j = hi;
+                    } else {
+                        while (j < hi && less(ks[j], *pos)) {
+                            j++;
+                        }
+                    }
+                    node* ch = c->getChild(pos - a);
+                    const char* pc = reinterpret_cast<const char*>(ch);
+                    for (std::size_t off = 0; off < sizeof(leaf_node); off += 64) {
+                        __builtin_prefetch(pc + off);
+                    }
+                    nxt[nn++] = Seg{ch, static_cast<unsigned char>(i), static_cast<unsigned char>(j)};
+                    i = j;
+                }
+            }
+            std::swap(segs, nxt);
+            ns = nn;
+        }
+        if (last != nullptr) {
+            hints.last_find_end.access(last);
+            hints.finger_pos = ~0u;
+        }
+#else
         node* cur[64];
         unsigned char act[64];
         for (std::size_t i = 0; i < m; i++) {
@@ -1940,6 +2027,7 @@ public:
             hints.last_find_end.access(last);
             hints.finger_pos = ~0u;
         }
+#endif
     }
 
     /**
