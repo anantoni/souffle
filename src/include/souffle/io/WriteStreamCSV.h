@@ -42,7 +42,14 @@
 #include <string>
 #include <vector>
 #ifdef __linux__
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <fcntl.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
 #endif
@@ -352,6 +359,7 @@ public:
     }
 
     ~WriteFileCSV() override {
+        stopCacheDropper();
         if (cacheFd >= 0) {
             ::close(cacheFd);
         }
@@ -367,9 +375,14 @@ protected:
     /**
      * Streaming: keep the page cache of a file written during evaluation small, so that it does
      * not fill the memory evaluation needs. SOUFFLE_STREAM_CACHE selects how:
-     * - lag (default): every 1 GiB, drop the pages more than 48 GiB behind the end; the kernel
-     *   has written those back by then (dirty pages expire after 30 s), so nothing waits;
-     * - sync: every 1 GiB, write the bytes older than 1 GiB to disk, wait, and drop them;
+     * - lag (default): every 1 GiB, drop the pages more than 48 GiB behind the end. A background
+     *   thread of this file does it, never the thread that writes: dropping dirty pages makes
+     *   the caller write them to disk first, and a writer doing that fell behind evaluation (on a
+     *   fast loop the end of the run then waited seconds for the file). Where the kernel can tell
+     *   (cachestat, Linux 6.5+) the thread only drops ranges the kernel has already written back
+     *   and looks again later otherwise, so it starts no disk writes of its own;
+     * - sync: every 1 GiB, write the bytes older than 1 GiB to disk, wait, and drop them (on the
+     *   writing thread);
      * - keep: leave the pages to the kernel.
      */
     void streamWritten(std::size_t bytes) override {
@@ -382,7 +395,22 @@ protected:
         }();
         constexpr std::size_t step = std::size_t(1) << 30;
         const std::size_t behind = mode == Sync ? step : 48 * step;
-        if (mode == Keep || bytes < droppedUpTo + behind + step) {
+        if (mode == Keep || bytes < requestedUpTo + behind + step) {
+            return;
+        }
+        // bytes below `end` were handed to write() long ago (the stream buffers less than a block)
+        const std::size_t end = (bytes - behind) & ~std::size_t(4095);
+        if (mode == Lag) {
+            requestedUpTo = end;
+            if (!dropper) {
+                dropper = std::make_unique<CacheDropper>();
+                dropper->thread = std::thread([this]() { cacheDropperLoop(); });
+            }
+            {
+                std::lock_guard<std::mutex> lock(dropper->mutex);
+                dropper->target = end;
+            }
+            dropper->changed.notify_all();
             return;
         }
         if (cacheFd < 0) {
@@ -391,22 +419,114 @@ protected:
                 return;
             }
         }
-        // bytes below `end` were handed to write() long ago (the stream buffers less than a block)
-        const std::size_t end = (bytes - behind) & ~std::size_t(4095);
         const auto from = static_cast<off_t>(droppedUpTo);
         const auto len = static_cast<off_t>(end - droppedUpTo);
-        if (mode == Sync) {
-            ::sync_file_range(cacheFd, from, len,
-                    SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
-        }
+        ::sync_file_range(cacheFd, from, len,
+                SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER);
         ::posix_fadvise(cacheFd, from, len, POSIX_FADV_DONTNEED);
         droppedUpTo = end;
+        requestedUpTo = end;
 #else
         (void)bytes;
 #endif
     }
     int cacheFd = -1;
-    std::size_t droppedUpTo = 0;
+    std::size_t droppedUpTo = 0;    // page cache dropped below this offset
+    std::size_t requestedUpTo = 0;  // dropping asked for below this offset (writing thread)
+#ifdef __linux__
+    /** Background thread that drops the page cache of this file (SOUFFLE_STREAM_CACHE=lag). */
+    struct CacheDropper {
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::size_t target = 0;  // drop below this offset
+        bool stop = false;
+        std::thread thread;
+    };
+    std::unique_ptr<CacheDropper> dropper;
+
+    /**
+     * True if [from, from+len) of the file still has dirty or writeback pages. False if it has
+     * none, or if the kernel cannot tell (then the range is dropped anyway, which may write it).
+     */
+    bool rangeNotWritten(off_t from, off_t len) const {
+#ifdef __NR_cachestat
+        struct {
+            std::uint64_t off, len;
+        } range{static_cast<std::uint64_t>(from), static_cast<std::uint64_t>(len)};
+        struct {
+            std::uint64_t cache, dirty, writeback, evicted, recentlyEvicted;
+        } stat{};
+        if (::syscall(__NR_cachestat, cacheFd, &range, &stat, 0) == 0) {
+            return stat.dirty + stat.writeback > 0;
+        }
+#else
+        (void)from;
+        (void)len;
+#endif
+        return false;
+    }
+
+    /** Body of the cache dropping thread: drops 1 GiB ranges in file order up to the target. */
+    void cacheDropperLoop() {
+        constexpr std::size_t step = std::size_t(1) << 30;
+        CacheDropper& d = *dropper;
+        bool notWritten = false;  // the next range is not written back yet: look again later
+        std::unique_lock<std::mutex> lock(d.mutex);
+        while (true) {
+            if (notWritten) {
+                d.changed.wait_for(lock, std::chrono::milliseconds(250), [&] { return d.stop; });
+            } else {
+                d.changed.wait(lock, [&] { return d.stop || d.target > droppedUpTo; });
+            }
+            if (d.stop) {
+                break;
+            }
+            const std::size_t target = d.target;
+            lock.unlock();
+            if (cacheFd < 0) {
+                cacheFd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+            }
+            if (cacheFd < 0) {
+                lock.lock();
+                break;
+            }
+            notWritten = false;
+            while (droppedUpTo < target) {
+                const std::size_t len = std::min(step, target - droppedUpTo);
+                const auto from = static_cast<off_t>(droppedUpTo);
+                if (rangeNotWritten(from, static_cast<off_t>(len))) {
+                    notWritten = true;
+                    break;
+                }
+                ::posix_fadvise(cacheFd, from, static_cast<off_t>(len), POSIX_FADV_DONTNEED);
+                droppedUpTo += len;
+                std::lock_guard<std::mutex> check(d.mutex);
+                if (d.stop) {
+                    break;
+                }
+            }
+            lock.lock();
+        }
+    }
+#endif
+
+    /** Stop the cache dropping thread (waits for at most one 1 GiB range). */
+    void stopCacheDropper() {
+#ifdef __linux__
+        if (!dropper) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(dropper->mutex);
+            dropper->stop = true;
+        }
+        dropper->changed.notify_all();
+        if (dropper->thread.joinable()) {
+            dropper->thread.join();
+        }
+        dropper.reset();
+#endif
+    }
 
     void writeNextTuple(const RamDomain* tuple) override {
         writeNextTupleCSV(file, tuple);
@@ -429,6 +549,7 @@ protected:
 
     /** Close the file; any failed write or close is an error. */
     void finish() override {
+        stopCacheDropper();
         if (!file.is_open()) {
             return;
         }
