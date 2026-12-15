@@ -744,6 +744,22 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     }
     def << "}\n";
 
+    // purge that keeps the B-tree nodes for the next bulk load (souffle::bulk::purgeKeepNodes)
+    if (!hasErase && !hasAuxiliary) {
+        decl << "void purgeKeepNodes();\n";
+        def << inl << "void Type::purgeKeepNodes() {\n";
+        for (std::size_t i = 0; i < numIndexes; i++) {
+            def << "ind_" << i << ".clearKeepNodes();\n";
+        }
+        if (dupSet) {
+            def << "dupSet.clear();\n";
+        }
+        if (frozenLookup) {
+            def << "frozen.drop();\n";
+        }
+        def << "}\n";
+    }
+
     // begin and end iterators
     decl << "iterator begin() const;\n";
     def << inl << "iterator Type::begin() const {\n";

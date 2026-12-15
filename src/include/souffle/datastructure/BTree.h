@@ -1144,6 +1144,11 @@ protected:
     // the hint statistic of this b-tree instance
     mutable hint_statistics hint_stats;
 
+    // nodes of the last tree cleared by clearKeepNodes(), taken by the next bulkLoad(); not copied
+    // or moved with the tree (the copy and move constructors start without any)
+    std::vector<leaf_node*> spareLeaves;
+    std::vector<inner_node*> spareInners;
+
 public:
     // the maximum number of keys stored per node
     static constexpr std::size_t max_keys_per_node = node::maxKeys;
@@ -1188,6 +1193,7 @@ public:
     // the destructor freeing all contained nodes
     ~btree() {
         clear();
+        freeSpares();
     }
 
     // -- mutators and observers --
@@ -2172,8 +2178,9 @@ public:
         auto leafStart = [&](std::size_t i) { return i * lbase + std::min(i, lrem) + i; };
         std::vector<node*> level(nLeaves);
         std::vector<Key> seps(nLeaves - 1);
+        const std::size_t spareL = spareLeaves.size();
         auto fillLeaf = [&](std::size_t i) {
-            auto* l = new leaf_node();
+            auto* l = i < spareL ? new (spareLeaves[i]) leaf_node() : new leaf_node();
             const std::size_t s = leafStart(i);
             const std::size_t e = s + lbase + (i < lrem ? 1 : 0);
             for (std::size_t g = s; g < e; ++g) {
@@ -2204,6 +2211,8 @@ public:
             }
         }
         leaf_node* first = static_cast<leaf_node*>(level[0]);
+        const std::size_t spareI = spareInners.size();
+        std::size_t innerUsed = 0;
         // inner levels: m children and m-1 separators become N nodes and N-1 separators
         while (level.size() > 1) {
             const std::size_t m = level.size();
@@ -2217,7 +2226,8 @@ public:
             auto fillInner = [&](std::size_t j) {
                 const std::size_t c = base + (j < rem ? 1 : 0);
                 const std::size_t idx = j * base + std::min(j, rem);
-                auto* in = new inner_node();
+                const std::size_t si = innerUsed + j;
+                auto* in = si < spareI ? new (spareInners[si]) inner_node() : new inner_node();
                 for (std::size_t t = 0; t < c; ++t) {
                     node* child = level[idx + t];
                     in->children[t] = child;
@@ -2253,7 +2263,11 @@ public:
             }
             level.swap(up);
             seps.swap(upSeps);
+            innerUsed += N;
         }
+        // drop the spare nodes now in the tree; the rest stay spare
+        spareLeaves.erase(spareLeaves.begin(), spareLeaves.begin() + static_cast<std::ptrdiff_t>(std::min(spareL, nLeaves)));
+        spareInners.erase(spareInners.begin(), spareInners.begin() + static_cast<std::ptrdiff_t>(std::min(spareI, innerUsed)));
         level[0]->parent = nullptr;
         level[0]->position = 0;
         leftmost = first;
@@ -2283,6 +2297,44 @@ public:
         clear();
     }
 
+    /**
+     * Clears this tree and keeps its nodes for the next bulkLoad() of this tree, which builds its
+     * nodes in them instead of allocating new ones (a relation emptied and refilled every round).
+     * Spare nodes of an earlier call that no bulk load took are freed first, so at most the nodes of
+     * the last cleared tree are kept. Env SOUFFLE_NODE_REUSE=0: clearParallel() instead.
+     */
+    void clearKeepNodes() {
+        if (!nodeReuseOn()) {
+            clearParallel();
+            return;
+        }
+        freeSpares();
+        if (root != nullptr) {
+            // the tree is balanced: the children of nodes one level above the leaves are leaves,
+            // collected without reading them
+            std::size_t height = 0;
+            for (node* n = root; n->isInner(); n = static_cast<inner_node*>(n)->children[0]) {
+                height++;
+            }
+            if (height == 0) {
+                spareLeaves.push_back(static_cast<leaf_node*>(root));
+            } else {
+                collectNodes(static_cast<inner_node*>(root), height);
+            }
+        }
+        root = nullptr;
+        leftmost = nullptr;
+        count.store(0, std::memory_order_relaxed);
+    }
+
+    static bool nodeReuseOn() {
+        static const bool on = [] {
+            const char* e = std::getenv("SOUFFLE_NODE_REUSE");
+            return e == nullptr || std::string(e) != "0";
+        }();
+        return on;
+    }
+
     static bool parallelClearOn() {
         static const bool on = [] {
             const char* e = std::getenv("SOUFFLE_PAR_CLEAR");
@@ -2292,6 +2344,35 @@ public:
     }
 
 private:
+    /** Adds inner node n (h levels above the leaves) and its subtree to the spare nodes. */
+    void collectNodes(inner_node* n, std::size_t h) {
+        const unsigned k = n->numElements + 1;
+        if (h == 1) {
+            for (unsigned i = 0; i < k; ++i) {
+                spareLeaves.push_back(static_cast<leaf_node*>(n->children[i]));
+            }
+        } else {
+            for (unsigned i = 0; i < k; ++i) {
+                collectNodes(static_cast<inner_node*>(n->children[i]), h - 1);
+            }
+        }
+        spareInners.push_back(n);
+    }
+
+    /** Frees the spare nodes (their content is stale: an inner node's children are not its own). */
+    void freeSpares() {
+        for (leaf_node* l : spareLeaves) {
+            delete l;
+        }
+        for (inner_node* in : spareInners) {
+            in->numElements = 0;
+            in->children[0] = nullptr;
+            delete in;
+        }
+        std::vector<leaf_node*>().swap(spareLeaves);
+        std::vector<inner_node*>().swap(spareInners);
+    }
+
     /**
      * Deletes an inner node and its subtree. Called inside a parallel region (a task of a
      * souffle::bulk::ClearGroup), the subtrees of the top two levels are freed by tasks.

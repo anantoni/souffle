@@ -1749,6 +1749,13 @@ void partitionedInsertTasked(
             if (k == M) {
                 continue;
             }
+            if (sload[k] != 0) {
+                // empty secondary index: sort the range (distinct: the master dropped repeats)
+                auto& run = sruns[k][q].v;
+                gather(run, sbuckets[k], q);
+                rel.bulkWithIndex(k, [&](auto& /* ind */, const auto& cmp) { sortRun(run, cmp); });
+                continue;
+            }
             std::vector<Tuple> run;
             gather(run, sbuckets[k], q);
             rel.bulkWithIndex(k, [&](auto& ind, const auto& cmp) {
@@ -1757,6 +1764,13 @@ void partitionedInsertTasked(
                 typename Ind::operation_hints hints;
                 insertRange(ind, run.data(), run.size(), hints, NoNew());
             });
+        }
+        // build the empty secondary indexes bottom-up, as the untasked insert does (leaves filled
+        // by tasks), instead of P concurrent range inserts into an empty tree
+        for (std::size_t k = 0; k < K; k++) {
+            if (sload[k] != 0) {
+                loadRuns(rel, sruns[k], 100u, k);
+            }
         }
         mark(4);
     }
@@ -1957,6 +1971,25 @@ private:
     bool mergesOnly = false;
     bool hasFlush = false;
 };
+
+template <class Rel, class = void>
+struct HasPurgeKeepNodes : std::false_type {};
+template <class Rel>
+struct HasPurgeKeepNodes<Rel, std::void_t<decltype(std::declval<Rel&>().purgeKeepNodes())>> : std::true_type {};
+
+/**
+ * Empties a relation that the next round fills again (the new relation of a fixpoint loop): B-tree
+ * relations keep their nodes for the bulk load of the next flush (btree::clearKeepNodes); other
+ * relations are purged.
+ */
+template <class Rel>
+void purgeKeepNodes(Rel& rel) {
+    if constexpr (HasPurgeKeepNodes<Rel>::value) {
+        rel.purgeKeepNodes();
+    } else {
+        rel.purge();
+    }
+}
 
 /**
  * Independent clears (relation purges) run as concurrent tasks: the nodes of several relations

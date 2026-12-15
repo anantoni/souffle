@@ -1914,7 +1914,10 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 out << (contains(synthesiser.exitClears, &clear) ? "if (pruneImdtRels && !souffle::exitAfterRun()) "
                                                                  : "if (pruneImdtRels) ");
             }
-            if (Relation->isTemp() || isIntermediate) {
+            if (Relation->isTemp() && !isIntermediate && Relation->getName().rfind("@new_", 0) == 0) {
+                // refilled by the next round: keep the nodes for its next bulk load
+                out << "souffle::bulk::purgeKeepNodes(*" << synthesiser.getRelationName(Relation) << ");\n";
+            } else if (Relation->isTemp() || isIntermediate) {
                 out << synthesiser.getRelationName(Relation) << "->purge();\n";
             }
 
