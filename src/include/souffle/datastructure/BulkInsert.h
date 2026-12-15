@@ -725,6 +725,15 @@ public:
         }
     }
 
+    /** Tuples held (lanes and deferred candidates), an estimate of the size of the next flush. */
+    std::size_t sizeEstimate() const {
+        std::size_t n = 0;
+        for (const auto& l : lanes) {
+            n += l.v.size() + l.pend.size();
+        }
+        return n;
+    }
+
     /** The lanes, for a flush: the recent-push tables forget their tuples. */
     Lanes<Tuple>& getLanes() {
         if (hck::mode() == 4) {
@@ -1891,6 +1900,7 @@ public:
     void flush(Rel& rel, InsertBuffer<Tuple>& buf) {
         hasFlush = true;
         info.push_back(Info{'F', &buf, sizeof(Tuple) / sizeof(RamDomain), Rel::BulkIndexCount});
+        sizes.push_back([&buf]() { return buf.sizeEstimate(); });
         ops.push_back([&rel, &buf](bool tasked, OpTimes::Stat* st) {
             if (!tasked) {
                 bulk::flush(rel, buf);
@@ -1928,6 +1938,11 @@ public:
     template <class Dst, class Src>
     void merge(Dst& dst, const Src& src) {
         info.push_back(Info{'M', &dst, sizeof(typename Dst::t_tuple) / sizeof(RamDomain), Dst::BulkIndexCount});
+        if constexpr (detail::HasSize<Src>::value) {
+            sizes.push_back([&src]() { return static_cast<std::size_t>(src.size()); });
+        } else {
+            sizes.push_back(nullptr);
+        }
         ops.push_back([&dst, &src](bool tasked, OpTimes::Stat* st) {
             if (!tasked) {
                 bulk::merge(dst, src);
@@ -1985,10 +2000,32 @@ public:
             }
         } else {
 #ifdef _OPENMP
+            // largest first: the operations in order of tuples times indexes, so the longest ones
+            // start (and queue the tasks of their phases) before the small ones; merges of an
+            // empty source get no task (they would return at once)
+            std::vector<std::size_t> order(ops.size());
+            for (std::size_t i = 0; i < ops.size(); i++) {
+                order[i] = i;
+            }
+            if (orderOn()) {
+                std::vector<std::size_t> cost(ops.size(), 0);
+                std::size_t m = 0;
+                for (std::size_t i = 0; i < ops.size(); i++) {
+                    const bool known = static_cast<bool>(sizes[i]);
+                    const std::size_t n = known ? sizes[i]() : 1;
+                    if (known && n == 0 && info[i].kind == 'M') {
+                        continue;
+                    }
+                    cost[i] = n * std::max<std::size_t>(1, info[i].indexes);
+                    order[m++] = i;
+                }
+                order.resize(m);
+                std::stable_sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) { return cost[a] > cost[b]; });
+            }
 #pragma omp parallel num_threads(T)
 #pragma omp single
             {
-                for (std::size_t i = 0; i < ops.size(); i++) {
+                for (std::size_t i : order) {
 #pragma omp task default(shared) firstprivate(i)
                     {
                         OpTimes::Stat* st = timed ? &stats[i] : nullptr;
@@ -2068,6 +2105,15 @@ public:
         return on;
     }
 
+    /** Largest operations first (env SOUFFLE_BULK_ORDER=0: in program order, every one a task). */
+    static bool orderOn() {
+        static const bool on = [] {
+            const char* e = std::getenv("SOUFFLE_BULK_ORDER");
+            return e == nullptr || std::string(e) != "0";
+        }();
+        return on;
+    }
+
     static bool mergesEnabled() {
         static const bool on = [] {
             const char* e = std::getenv("SOUFFLE_MERGE_GROUP");
@@ -2084,6 +2130,7 @@ private:
     };
     std::vector<std::function<void(bool, OpTimes::Stat*)>> ops;
     std::vector<Info> info;
+    std::vector<std::function<std::size_t()>> sizes;  // tuples of each operation (null: unknown)
     bool mergesOnly = false;
     bool hasFlush = false;
 };
