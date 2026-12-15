@@ -830,8 +830,17 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             return matchCopy(query, false);
         }
 
+        /**
+         * FOR t IN src INSERT (t.0, .., t.n) INTO dst of any relations: a merge that runs as an ordinary
+         * query but may still sit in a run of merges, swaps and clears (emitMergeRun keeps it in order).
+         */
+        bool plainCopy(const Query& query) const {
+            return matchCopy(query, false, true).has_value();
+        }
+
         /** FOR t IN src INSERT (t.0, .., t.n) INTO dst; bulk: both bulk-capable, else: dst set layout */
-        std::optional<std::pair<std::string, std::string>> matchCopy(const Query& query, bool bulk) const {
+        std::optional<std::pair<std::string, std::string>> matchCopy(
+                const Query& query, bool bulk, bool anyRelations = false) const {
             const Operation* op = &query.getOperation();
             if (typeid(*op) != typeid(Scan) && typeid(*op) != typeid(ParallelScan)) {
                 return std::nullopt;
@@ -852,6 +861,9 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 if (te == nullptr || te->getTupleId() != scan->getTupleId() || te->getElement() != i) {
                     return std::nullopt;
                 }
+            }
+            if (anyRelations) {
+                return std::make_pair(synthesiser.getRelationName(dst), synthesiser.getRelationName(src));
             }
             if (bulk && (!bulkCapable(*src) || !bulkCapable(*dst))) {
                 return std::nullopt;
@@ -2624,7 +2636,9 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 // a set-layout merge (mergeFrom) is part of the run but stays out of the bulk group
                 const bool setLayout = matchSetLayoutMerge(*query).has_value();
                 auto m = setLayout ? std::nullopt : matchMerge(*query);
-                if (!m && !setLayout) {
+                // a copy between relations without bulk inserts stays an ordinary query, but in the
+                // run: it no longer splits the merges before and after it into two groups
+                if (!m && !setLayout && !(mergeRunsJoinOn() && plainCopy(*query))) {
                     return std::nullopt;
                 }
                 const auto* scan = as<Scan>(&query->getOperation());
@@ -2644,6 +2658,15 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 return acc;
             }
             return std::nullopt;
+        }
+
+        /** Env SOUFFLE_MERGE_RUN_JOIN=0 at compile time: copies of non-bulk relations end a merge run, as before. */
+        static bool mergeRunsJoinOn() {
+            static const bool on = [] {
+                const char* e = std::getenv("SOUFFLE_MERGE_RUN_JOIN");
+                return e == nullptr || std::string(e) != "0";
+            }();
+            return on;
         }
 
         bool mergeSwapOrClear(const Statement& stmt) const {

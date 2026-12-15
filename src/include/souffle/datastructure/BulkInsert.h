@@ -936,6 +936,15 @@ inline bool secondaryLoadOn() {
     return on;
 }
 
+/** Grouped (tasked) flushes build empty secondary indexes bottom-up (env SOUFFLE_BULK_SECONDARY_TASKED=0: off). */
+inline bool taskedSecondaryLoadOn() {
+    static const bool on = [] {
+        const char* e = std::getenv("SOUFFLE_BULK_SECONDARY_TASKED");
+        return e == nullptr || std::string(e) != "0";
+    }();
+    return on;
+}
+
 /** Radix sort for keyed comparators (env SOUFFLE_BULK_RADIX=0: off). */
 inline bool radixOn() {
     static const bool v = [] {
@@ -1749,7 +1758,7 @@ void partitionedInsertTasked(
             if (k == M) {
                 continue;
             }
-            if (sload[k] != 0) {
+            if (sload[k] != 0 && taskedSecondaryLoadOn()) {
                 // empty secondary index: sort the range (distinct: the master dropped repeats)
                 auto& run = sruns[k][q].v;
                 gather(run, sbuckets[k], q);
@@ -1768,7 +1777,7 @@ void partitionedInsertTasked(
         // build the empty secondary indexes bottom-up, as the untasked insert does (leaves filled
         // by tasks), instead of P concurrent range inserts into an empty tree
         for (std::size_t k = 0; k < K; k++) {
-            if (sload[k] != 0) {
+            if (sload[k] != 0 && taskedSecondaryLoadOn()) {
                 loadRuns(rel, sruns[k], 100u, k);
             }
         }
