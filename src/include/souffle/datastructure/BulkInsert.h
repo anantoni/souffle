@@ -39,6 +39,7 @@
 #include "souffle/datastructure/HeadCheck.h"
 #include "souffle/utility/ParallelUtil.h"
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
@@ -264,7 +265,68 @@ public:
     struct Stat {
         std::uint64_t t0 = 0, t1 = 0, tuples = 0;
         std::uint64_t ph[PH] = {};
+        int thr = -1;
+        std::uint64_t pq[5 * 5] = {};  // trace: per phase iterations, busy, longest, first start delay, end tail
     };
+    /** Trace probes of the task loop iterations of one partitioned insert (5 phases). */
+    struct Probes {
+        std::atomic<std::uint64_t> cnt[5], busy[5], maxd[5], first[5], lastEnd[5];
+        Probes() {
+            for (int i = 0; i < 5; i++) {
+                cnt[i] = busy[i] = maxd[i] = lastEnd[i] = 0;
+                first[i] = ~std::uint64_t(0);
+            }
+        }
+        void close(int i, std::uint64_t tb, std::uint64_t te, std::uint64_t* pq) {
+            const std::uint64_t c = cnt[i].exchange(0);
+            pq[i * 5 + 0] += c;
+            pq[i * 5 + 1] += busy[i].exchange(0);
+            pq[i * 5 + 2] += maxd[i].exchange(0);
+            const std::uint64_t f = first[i].exchange(~std::uint64_t(0));
+            const std::uint64_t l = lastEnd[i].exchange(0);
+            if (c != 0) {
+                pq[i * 5 + 3] += f > tb ? f - tb : 0;
+                pq[i * 5 + 4] += te > l ? te - l : 0;
+            }
+        }
+    };
+    class Probe {
+    public:
+        Probe(Probes* p, int i) : ps(p), ph(i), t(p != nullptr ? now() : 0) {}
+        ~Probe() {
+            if (ps != nullptr) {
+                const std::uint64_t e = now();
+                ps->cnt[ph]++;
+                ps->busy[ph] += e - t;
+                amax(ps->maxd[ph], e - t);
+                amin(ps->first[ph], t);
+                amax(ps->lastEnd[ph], e);
+            }
+        }
+        Probe(const Probe&) = delete;
+        Probe& operator=(const Probe&) = delete;
+        static void amax(std::atomic<std::uint64_t>& a, std::uint64_t v) {
+            std::uint64_t c = a.load();
+            while (c < v && !a.compare_exchange_weak(c, v)) {
+            }
+        }
+        static void amin(std::atomic<std::uint64_t>& a, std::uint64_t v) {
+            std::uint64_t c = a.load();
+            while (c > v && !a.compare_exchange_weak(c, v)) {
+            }
+        }
+
+    private:
+        Probes* ps;
+        int ph;
+        std::uint64_t t;
+    };
+    /** Trace file of every group of 16+ operations (env SOUFFLE_BULK_TRACE=path, with SOUFFLE_BULK_OPS=1). */
+    static const char* tracePath() {
+        static const char* v = std::getenv("SOUFFLE_BULK_TRACE");
+        return v;
+    }
+    std::vector<std::uint64_t> trace;
     struct Rec {
         char kind = 0;
         std::size_t idx = 0, nops = 0, arity = 0, indexes = 0;
@@ -285,6 +347,12 @@ public:
     ~OpTimes() {
         if (!on()) {
             return;
+        }
+        if (tracePath() != nullptr) {
+            if (FILE* f = std::fopen(tracePath(), "w")) {
+                std::fwrite(trace.data(), sizeof(std::uint64_t), trace.size(), f);
+                std::fclose(f);
+            }
         }
         std::vector<std::pair<const void*, Rec>> v(ops.begin(), ops.end());
         std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
@@ -1590,12 +1658,18 @@ namespace detail {
  */
 template <class Rel, class Tuple, class Part>
 void partitionedInsertTasked(
-        Rel& rel, Lanes<Tuple>& lanes, const Part* part, std::uint64_t* ph = nullptr, std::size_t nHint = 0) {
+        Rel& rel, Lanes<Tuple>& lanes, const Part* part, std::uint64_t* ph = nullptr, std::size_t nHint = 0,
+        std::uint64_t* pq = nullptr) {
 #ifdef _OPENMP
     std::uint64_t phLast = ph != nullptr ? OpTimes::now() : 0;
+    OpTimes::Probes probesStore;
+    OpTimes::Probes* probes = pq != nullptr ? &probesStore : nullptr;
     auto mark = [&](int i) {
         if (ph != nullptr) {
             const std::uint64_t t = OpTimes::now();
+            if (probes != nullptr) {
+                probes->close(i, phLast, t, pq);
+            }
             ph[i] += t - phLast;
             phLast = t;
         }
@@ -1641,6 +1715,7 @@ void partitionedInsertTasked(
         // copy the chunks into the lane of the thread that runs the task
 #pragma omp taskloop default(shared) num_tasks(boundedTasks(part->size()))
         for (std::size_t c = 0; c < part->size(); c++) {
+            OpTimes::Probe probe_(probes, 0);
             auto& mine = lanes[static_cast<std::size_t>(threadIndex())].v;
             for (const auto& x : (*part)[c]) {
                 mine.push_back(x);
@@ -1657,6 +1732,7 @@ void partitionedInsertTasked(
             }
 #pragma omp taskloop default(shared) num_tasks(boundedTasks(T))
             for (std::size_t l = 0; l < T; l++) {
+                OpTimes::Probe probe_(probes, 1);
                 if (part == nullptr) {
                     rel.bulkWithIndex(M, [&](auto& /* ind */, const auto& cmp) { dedupLane(lanes[l].v, cmp); });
                 }
@@ -1673,6 +1749,7 @@ void partitionedInsertTasked(
             mark(1);
 #pragma omp taskloop default(shared) num_tasks(boundedTasks(K * P))
             for (std::size_t kq = 0; kq < K * P; kq++) {
+                OpTimes::Probe probe_(probes, 2);
                 const std::size_t k = kq / P;
                 const std::size_t q = kq % P;
                 std::vector<Tuple> run;
@@ -1696,6 +1773,7 @@ void partitionedInsertTasked(
     }
 #pragma omp taskloop default(shared) num_tasks(boundedTasks(T))
     for (std::size_t l = 0; l < T; l++) {
+        OpTimes::Probe probe_(probes, 1);
         rel.bulkWithIndex(M, [&](auto& /* ind */, const auto& cmp) {
             if (part == nullptr) {
                 dedupLane(lanes[l].v, cmp);
@@ -1711,6 +1789,7 @@ void partitionedInsertTasked(
     if (load) {
 #pragma omp taskloop default(shared) num_tasks(boundedTasks(P))
         for (std::size_t p = 0; p < P; p++) {
+            OpTimes::Probe probe_(probes, 2);
             gather(runs[p].v, buckets, p);
             sortUniqueRun(rel, runs[p].v);
         }
@@ -1718,6 +1797,7 @@ void partitionedInsertTasked(
     } else
 #pragma omp taskloop default(shared) num_tasks(boundedTasks(P))
     for (std::size_t p = 0; p < P; p++) {
+        OpTimes::Probe probe_(probes, 2);
         auto& run = runs[p].v;
         gather(run, buckets, p);
         rel.bulkWithIndex(M, [&](auto& ind, const auto& cmp) {
@@ -1738,6 +1818,7 @@ void partitionedInsertTasked(
         }
 #pragma omp taskloop default(shared) num_tasks(boundedTasks(P))
         for (std::size_t p = 0; p < P; p++) {
+            OpTimes::Probe probe_(probes, 3);
             for (std::size_t k = 0; k < K; k++) {
                 if (k == M) {
                     continue;
@@ -1753,6 +1834,7 @@ void partitionedInsertTasked(
         mark(3);
 #pragma omp taskloop default(shared) num_tasks(boundedTasks(K * P))
         for (std::size_t kq = 0; kq < K * P; kq++) {
+            OpTimes::Probe probe_(probes, 4);
             const std::size_t k = kq / P;
             const std::size_t q = kq % P;
             if (k == M) {
@@ -1838,7 +1920,8 @@ public:
                 return;
             }
             detail::partitionedInsertTasked(rel, lanes, static_cast<const std::vector<std::vector<Tuple>>*>(nullptr),
-                    st != nullptr ? st->ph : nullptr, n);
+                    st != nullptr ? st->ph : nullptr, n,
+                    st != nullptr && OpTimes::tracePath() != nullptr ? st->pq : nullptr);
         });
     }
 
@@ -1876,7 +1959,8 @@ public:
                 }
             } else {
                 Lanes<Tuple> lanes(static_cast<std::size_t>(teamThreads()));
-                detail::partitionedInsertTasked(dst, lanes, &part, st != nullptr ? st->ph : nullptr, detail::sourceSize(src, part));
+                detail::partitionedInsertTasked(dst, lanes, &part, st != nullptr ? st->ph : nullptr, detail::sourceSize(src, part),
+                        st != nullptr && OpTimes::tracePath() != nullptr ? st->pq : nullptr);
             }
             dup::endMerge(dst, src);
         });
@@ -1910,6 +1994,7 @@ public:
                         OpTimes::Stat* st = timed ? &stats[i] : nullptr;
                         if (st != nullptr) {
                             st->t0 = OpTimes::now();
+                            st->thr = threadIndex();
                         }
                         ops[i](true, st);
                         if (st != nullptr) {
@@ -1950,6 +2035,28 @@ public:
                 r.ph[OpTimes::PH - 1] += d > phs ? d - phs : 0;
             }
             g.maxop += mx;
+            if (OpTimes::tracePath() != nullptr && ops.size() >= 16) {
+                auto& tr = ot.trace;
+                tr.push_back(0xFFFFFFFFFFFFFFFFull);
+                tr.push_back(reinterpret_cast<std::uintptr_t>(info[0].target));
+                tr.push_back(ops.size());
+                tr.push_back(static_cast<std::uint64_t>(T));
+                tr.push_back(g0);
+                tr.push_back(OpTimes::now());
+                for (std::size_t i = 0; i < ops.size(); i++) {
+                    const auto& st = stats[i];
+                    tr.push_back(st.t0);
+                    tr.push_back(st.t1);
+                    tr.push_back(st.tuples);
+                    tr.push_back(static_cast<std::uint64_t>(static_cast<std::int64_t>(st.thr)));
+                    for (int k = 0; k < OpTimes::PH - 1; k++) {
+                        tr.push_back(st.ph[k]);
+                    }
+                    for (int k = 0; k < 25; k++) {
+                        tr.push_back(st.pq[k]);
+                    }
+                }
+            }
         }
     }
 
