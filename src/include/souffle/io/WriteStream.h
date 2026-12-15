@@ -206,6 +206,10 @@ public:
         {
             std::lock_guard<std::mutex> lock(st.mutex);
             st.closed = true;
+            st.bytesAtClose = st.bytes;
+            st.rawAtClose = st.rawBytes;
+            st.writeAtClose = st.writeSeconds;
+            st.waitFormatAtClose = st.waitFormatSeconds;
         }
         st.changed.notify_all();
         while (true) {
@@ -240,9 +244,12 @@ public:
             char buf[512];
             std::snprintf(buf, sizeof(buf),
                     "io-stats: stream %s rows=%zu bytes=%.3fG appends=%zu copy=%.3f write=%.3f "
-                    "close-wait=%.3f open=%.3f\n",
+                    "wait-format=%.3f format-cpu=%.3f close-wait=%.3f open=%.3f | after close: "
+                    "bytes=%.3fG raw-in=%.3fG write=%.3f wait-format=%.3f\n",
                     statsName.c_str(), st.rows, st.bytes / 1e9, st.appends, st.copySeconds, st.writeSeconds,
-                    since(t0), since(st.started));
+                    st.waitFormatSeconds, st.formatNanos.load() / 1e9, since(t0), since(st.started),
+                    (st.bytes - st.bytesAtClose) / 1e9, st.rawAtClose / 1e9, st.writeSeconds - st.writeAtClose,
+                    st.waitFormatSeconds - st.waitFormatAtClose);
             std::cerr << buf;
         }
         stream.reset();
@@ -314,6 +321,10 @@ protected:
         StatsClock::time_point started;
         std::size_t rows = 0, appends = 0, bytes = 0;
         double copySeconds = 0, writeSeconds = 0;
+        double waitFormatSeconds = 0;              // writer waiting for the next block's format task
+        std::atomic<std::uint64_t> formatNanos{0};  // CPU time of format tasks
+        std::size_t bytesAtClose = 0, rawAtClose = 0;  // written / copied-not-formatted at streamClose()
+        double writeAtClose = 0, waitFormatAtClose = 0;
     };
     std::unique_ptr<StreamState> stream;
 
@@ -360,7 +371,16 @@ protected:
                     st.changed.notify_all();  // raw bytes went down
                     std::vector<std::pair<std::shared_ptr<Block>, IOPool::TaskPtr>> submitted;
                     for (auto& block : toFormat) {
-                        auto task = st.pool->submit([this, block]() { formatBlock(*block); }, true);
+                        auto task = st.pool->submit(
+                                [this, block, &st]() {
+                                    const auto f0 = StatsClock::now();
+                                    formatBlock(*block);
+                                    st.formatNanos += static_cast<std::uint64_t>(
+                                            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                    StatsClock::now() - f0)
+                                                    .count());
+                                },
+                                true);
                         submitted.emplace_back(std::move(block), std::move(task));
                     }
                     std::lock_guard<std::mutex> lock(st.mutex);
@@ -379,7 +399,9 @@ protected:
                     entry = st.formatting.front();
                 }
                 st.changed.notify_all();  // streamClose() may help with these
+                const auto w0 = StatsClock::now();
                 st.pool->wait(entry.second);
+                const double waited = since(w0);
                 if (entry.second->error()) {
                     std::rethrow_exception(entry.second->error());
                 }
@@ -400,6 +422,7 @@ protected:
                     st.formatting.pop_front();
                     st.bytes = written;
                     st.writeSeconds += since(t0);
+                    st.waitFormatSeconds += waited;
                 }
                 st.changed.notify_all();
             }
