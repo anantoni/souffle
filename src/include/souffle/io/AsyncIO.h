@@ -449,8 +449,9 @@ public:
     bool streamBegin(std::size_t id, const Directives& directives, const SymbolTable& symbols,
             const RecordTable& records) {
         const Directives d = IODefault::resolve(directives);
-        if (!enabled() || !streamingEnabled() || !deferrable(d) || d.at("IO") != "file" ||
-                d.count("compress") > 0) {
+        // CSV files (not compressed) and Parquet files
+        if (!enabled() || !streamingEnabled() || !deferrable(d) ||
+                (d.at("IO") == "file" && d.count("compress") > 0)) {
             return false;
         }
 #ifdef _OPENMP
@@ -470,7 +471,14 @@ public:
             checkErrors();
         }
         streams.erase(id);
-        std::shared_ptr<WriteStream> writer = IOSystem::getInstance().getWriter(d, symbols, records);
+        // created on an IO thread, as for a store (a Parquet writer then encodes on the IO pool's threads)
+        std::shared_ptr<WriteStream> writer;
+        auto create = pool->submit(
+                [&]() { writer = IOSystem::getInstance().getWriter(d, symbols, records); }, true);
+        pool->wait(create);
+        if (create->error()) {
+            std::rethrow_exception(create->error());
+        }
         if (!writer->streamable()) {
             return false;  // the store writes the file as usual
         }

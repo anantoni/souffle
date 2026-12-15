@@ -135,7 +135,8 @@ record or ADT columns turn it off for the run.
   (`SOUFFLE_STREAM_OUTPUT=0`: after the stratum, as before). Only for
   relations with a record or ADT column (their row order already depends on
   thread timing) and with more than one evaluation thread; the rows are the
-  same, in the order they were found. At most `SOUFFLE_STREAM_WINDOW` (4)
+  same, in the order they were found. CSV files (not compressed) and Parquet
+  files are streamed (docs/parquet.md, Streamed output). At most `SOUFFLE_STREAM_WINDOW` (4)
   blocks of a stream are formatted at once while evaluation runs, and pages
   more than 48 GiB behind the end of a streamed file are dropped from the page
   cache (`SOUFFLE_STREAM_CACHE=lag`; `sync`, `keep`). `souffle

@@ -119,7 +119,26 @@ Reading streams one row group at a time, in record batches of `batch_size`
 rows. Symbol columns that are dictionary-encoded in every row group are
 interned into the symbol table once per distinct dictionary value. Writing
 buffers up to 65536 tuples, converts them to an Arrow record batch and
-appends it to the current row group.
+appends it to the current row group. The text of record columns is formatted
+without iostreams, exactly as CSV formats it (`SOUFFLE_IO_FAST_FORMAT=0`:
+through iostreams; ADTs and records with float fields always are).
+
+### Streamed output
+
+Parquet outputs are streamed like CSV outputs (see
+[parallel-io.md](parallel-io.md)): in a compiled program with more than one
+evaluation thread and IO threads, an output relation with a record or ADT
+column that a fixpoint loop computes is written while the loop runs
+(`SOUFFLE_STREAM_OUTPUT=0` turns it off). Each round's new tuples are copied at
+once. Blocks of up to 65536 rows (at most `row_group_size`) are converted to
+Arrow record batches on the IO pool (record text, symbol lookup), and the
+stream's writer thread appends them to the file in order; Parquet encodes and
+compresses them into row groups of `row_group_size` rows, using the IO pool's
+size as its number of encoding threads. At the store only the last row group
+and the footer are left to write. Schema, column types, codec and row group
+size are those of the non-streamed writer and the rows are the same, in the
+order they were found; because they are not sorted, the file is usually
+somewhat larger than a non-streamed one.
 
 ## Building
 
@@ -200,6 +219,11 @@ Each case runs in interpreted and compiled (`-c`) mode:
   `make_fixtures.py`): int64, uint8, double, plain and large strings,
   several row groups, zstd; nulls are rejected; 64-bit values are rejected
   by a 32-bit build; negative values are rejected for `unsigned`.
+- `stream_<rows-per-group>` (row groups of 1,000,000 and 1,000 rows): two
+  relations with record, nested record (with a float field) and ADT columns,
+  computed by fixpoint loops, written as Parquet and as CSV with 4 threads; in
+  compiled mode both must have been streamed (`SOUFFLE_IO_STATS=2`). The
+  Parquet files are read back and must hold the rows of the CSV files.
 - `iodefault`: plain `.input`/`.output` switched by `SOUFFLE_IO_DEFAULT`,
   `SOUFFLE_IO_DEFAULT_INPUT`/`_OUTPUT` and `--io-default`/`--io-default-input`:
   Parquet outputs (zstd), an explicit `IO=file` left alone, a `.csv`/`.facts`

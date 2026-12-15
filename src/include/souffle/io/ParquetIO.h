@@ -115,9 +115,30 @@ public:
     virtual ~PreparedBatch() = default;
 };
 
+/**
+ * The text of one column of a batch, given instead of decoding the column's values:
+ * row i is chars[offsets[i], offsets[i + 1]) (offsets has rows + 1 entries, the first 0).
+ */
+struct TextColumn {
+    std::size_t column = 0;
+    std::string chars;
+    std::vector<std::int32_t> offsets;
+};
+
 class Writer {
 public:
     virtual ~Writer() = default;
+
+    /**
+     * As prepare(), but the columns in `text` (each a symbol column) take their values from
+     * there instead of `decode`; `text` is consumed.
+     */
+    virtual std::shared_ptr<PreparedBatch> prepare(const std::int32_t* data, std::size_t rows,
+            std::size_t stride, const std::function<const std::string&(std::int32_t)>& decode,
+            std::vector<TextColumn>&& text) = 0;
+    virtual std::shared_ptr<PreparedBatch> prepare(const std::int64_t* data, std::size_t rows,
+            std::size_t stride, const std::function<const std::string&(std::int64_t)>& decode,
+            std::vector<TextColumn>&& text) = 0;
 
     /**
      * Convert `rows` tuples (as for write()) into a batch without writing it.

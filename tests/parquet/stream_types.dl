@@ -1,0 +1,6 @@
+// Relations shared by stream_write.dl and stream_read.dl.
+.type R = [a:number, s:symbol]
+.type F = [x:float, r:R]
+.type T = A {} | B {x:number, y:symbol}
+.decl Chain(n:number, r:R, f:F, t:T, s:symbol)
+.decl Many(n:number, r:R, k:number)

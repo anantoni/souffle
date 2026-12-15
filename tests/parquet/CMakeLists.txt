@@ -18,6 +18,8 @@ set(PARQUET_TEST_CASES
     errors
     interop
     iodefault                 # --io-default / SOUFFLE_IO_DEFAULT*
+    stream_1000000            # outputs of a fixpoint loop streamed to Parquet (compiled, 4 threads)
+    stream_1000               # the same, many row groups
 )
 
 # Existing evaluation tests run once with CSV facts and once with the same facts as Parquet.

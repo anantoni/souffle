@@ -437,7 +437,7 @@ It then emits `asyncIO.streamBegin()` and `streamAppend(R)` before the loop,
 `streamAppend(@delta_R)` after the swap (the round's new tuples) and
 `streamFinish()` at the store, which writes what is left on the IO pool. At
 run time (on by default, `SOUFFLE_STREAM_OUTPUT=0` turns it off; with `--io-jobs` > 1,
-more than one evaluation thread, `IO=file` without compression) each append copies the tuples at once,
+more than one evaluation thread, `IO=file` without compression or `IO=parquet`) each append copies the tuples at once,
 in parallel over the relation's partition (0.75 s in total for the 403M rows of
 eclipse); a writer thread per stream keeps at most 4 blocks formatting on the
 IO pool (`SOUFFLE_STREAM_WINDOW`) and writes them in order. Every 1 GiB the pages more than

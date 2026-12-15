@@ -1,0 +1,7 @@
+// Reads back the Parquet files of stream_write.dl and writes them as CSV.
+#include "stream_types.dl"
+
+.input Chain(IO=parquet)
+.output Chain(IO=file, filename="Chain.back.csv")
+.input Many(IO=parquet)
+.output Many(IO=file, filename="Many.back.csv")

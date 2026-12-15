@@ -1,0 +1,15 @@
+// Outputs computed in a fixpoint loop, with record and ADT columns: in compiled mode with more
+// than one thread they are streamed (written while the loop runs), to Parquet and to CSV.
+// @ROW_GROUP_SIZE@ is substituted by run_parquet_test.py.
+#include "stream_types.dl"
+
+Chain(0, [0, "s0"], [0.5, [0, "s0"]], $A(), "s0").
+Chain(n + 1, [n + 1, cat("s", to_string(n + 1))], [to_float(n + 1) / 4.0, [n, cat("s", to_string(n))]],
+      $B(n, "b"), cat("s", to_string(n + 1))) :- Chain(n, _, _, _, _), n < 2000.
+Many(n, r, k) :- Chain(n, r, _, _, _), k = range(0, 100).
+Many(n, [n, "x"], -1) :- Many(n, _, 0), n < 10.
+
+.output Chain(IO=parquet, row_group_size=@ROW_GROUP_SIZE@)
+.output Chain(IO=file, filename="Chain.ref.csv")
+.output Many(IO=parquet, row_group_size=@ROW_GROUP_SIZE@)
+.output Many(IO=file, filename="Many.ref.csv")

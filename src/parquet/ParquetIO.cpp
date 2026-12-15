@@ -829,6 +829,28 @@ public:
         return prepared;
     }
 
+    std::shared_ptr<PreparedBatch> prepare(const std::int32_t* data, std::size_t rows, std::size_t stride,
+            const std::function<const std::string&(std::int32_t)>& decode,
+            std::vector<TextColumn>&& text) override {
+        if (domainBits != 32) {
+            fail(path, "writer opened for 64-bit domain but called with 32-bit tuples");
+        }
+        auto prepared = std::make_shared<PreparedBatchImpl>();
+        prepared->batch = buildBatch(data, rows, stride, decode, &text);
+        return prepared;
+    }
+
+    std::shared_ptr<PreparedBatch> prepare(const std::int64_t* data, std::size_t rows, std::size_t stride,
+            const std::function<const std::string&(std::int64_t)>& decode,
+            std::vector<TextColumn>&& text) override {
+        if (domainBits != 64) {
+            fail(path, "writer opened for 32-bit domain but called with 64-bit tuples");
+        }
+        auto prepared = std::make_shared<PreparedBatchImpl>();
+        prepared->batch = buildBatch(data, rows, stride, decode, &text);
+        return prepared;
+    }
+
     void writePrepared(const std::shared_ptr<PreparedBatch>& prepared) override {
         if (closed) {
             fail(path, "write after close");
@@ -881,9 +903,24 @@ private:
     /** Convert tuples to an Arrow record batch (nullptr if rows == 0). Does not touch the file. */
     template <typename Dom>
     std::shared_ptr<arrow::RecordBatch> buildBatch(const Dom* data, std::size_t rows, std::size_t stride,
-            const std::function<const std::string&(Dom)>& decode) const {
+            const std::function<const std::string&(Dom)>& decode, std::vector<TextColumn>* text = nullptr) const {
         if (rows == 0) {
             return nullptr;
+        }
+        // columns given as text (TextColumn): index into *text, or -1
+        std::vector<int> textOf(columns.size(), -1);
+        if (text != nullptr) {
+            for (std::size_t k = 0; k < text->size(); ++k) {
+                const TextColumn& t = (*text)[k];
+                if (t.column >= columns.size() || columns[t.column].kind != ColumnKind::Symbol) {
+                    fail(path, "text given for a column that is not a string column");
+                }
+                if (t.offsets.size() != rows + 1 || t.offsets.front() != 0 ||
+                        static_cast<std::size_t>(t.offsets.back()) != t.chars.size()) {
+                    fail(path, "malformed text of column '" + columns[t.column].name + "'");
+                }
+                textOf[t.column] = static_cast<int>(k);
+            }
         }
         using UDom = std::make_unsigned_t<Dom>;
         using FDom = std::conditional_t<sizeof(Dom) == 8, double, float>;
@@ -924,6 +961,14 @@ private:
                     }
                     break;
                 case ColumnKind::Symbol: {
+                    if (textOf[c] >= 0) {
+                        TextColumn& t = (*text)[static_cast<std::size_t>(textOf[c])];
+                        auto offsets = arrow::Buffer::FromVector(std::move(t.offsets));
+                        auto chars = arrow::Buffer::FromString(std::move(t.chars));
+                        arrays.push_back(std::make_shared<arrow::StringArray>(
+                                static_cast<std::int64_t>(rows), std::move(offsets), std::move(chars)));
+                        break;
+                    }
                     arrow::StringBuilder builder;
                     check(builder.Reserve(static_cast<std::int64_t>(rows)), path, "out of memory");
                     for (std::size_t i = 0; i < rows; ++i) {

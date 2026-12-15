@@ -372,6 +372,30 @@ def case_iodefault(args, work):
             raise TestFailure("Mixed.parquet codec is {}, expected ZSTD".format(codec))
 
 
+def case_stream(args, work, row_group_size):
+    """Outputs of a fixpoint loop with record/ADT columns, streamed to Parquet in compiled mode with 4
+    threads: read back, they hold the same rows as the CSV outputs."""
+    for name in ("stream_types.dl", "stream_read.dl"):
+        shutil.copy(pathlib.Path(args.src) / name, work / name)
+    instantiate(pathlib.Path(args.src) / "stream_write.dl", work / "write.dl", ROW_GROUP_SIZE=row_group_size)
+    out1 = fresh_dir(work / "written")
+    out2 = fresh_dir(work / "read")
+    env = {"SOUFFLE_IO_STATS": "2"}
+    log = run_souffle_env(args, work / "write.dl", work, env, ["-j4", "-D", str(out1)])
+    if args.mode == "compiled":
+        for rel in ("Chain", "Many"):
+            if "io-stats: stream {} ".format(rel) not in log:
+                raise TestFailure("{} was not streamed:\n{}".format(rel, log))
+    run_souffle_env(args, work / "stream_read.dl", work, {}, ["-F", str(out1), "-D", str(out2)])
+    for rel, rows in (("Chain", 2001), ("Many", 200110)):
+        ref = sorted_lines(out1 / (rel + ".ref.csv"))
+        back = sorted_lines(out2 / (rel + ".back.csv"))
+        if ref != back:
+            raise TestFailure("{}: Parquet rows differ from CSV rows".format(rel))
+        if len(ref) != rows + 1:  # + the empty string after the last newline
+            raise TestFailure("{}: {} rows, expected {}".format(rel, len(ref) - 1, rows))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--souffle", required=True)
@@ -397,6 +421,8 @@ def main():
             case_large(args, work, case.split("_", 1)[1])
         elif case.startswith("csv_equivalence_"):
             case_csv_equivalence(args, work, case[len("csv_equivalence_"):])
+        elif case.startswith("stream_"):
+            case_stream(args, work, int(case.split("_")[1]))
         elif case == "errors":
             case_errors(args, work)
         elif case == "iodefault":
