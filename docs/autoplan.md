@@ -181,6 +181,22 @@ again at 1.8 s, predicted 53 ms, against 1.25 s for S. main10 flipped between th
 run to run (round 9 failed or passed by chance: 1.1 or 3.4 s of thread time on that rule); now it
 fails, and cspa-httpd takes main10's fast path every time.
 
+### Incumbent default above the limit (apgap1)
+
+Above the limit the memfix default is S. On Doop without `.plan` directives the chooser overrides
+S with F on most rounds of the heavy sites, so S is measured only in the early rounds, while its
+outer relation is small. When an override then failed, the cool-down ran the default, S, which by
+then scanned an outer relation 50x larger than when S was last measured: spring 2objH,
+HeapInterproceduralAssign v1 (delta StoreHeapInstanceField), 435 ms per S round where F costs a few
+ms; VarPointsTo v1 (delta OptReturnAssign) 14.8 s thread time in S after 6 failures, 4.7 s with F
+forced. So a site whose F won 4 overrides in a row above the limit runs F by default there (the
+incumbent); it returns to the size rule after a failed F override or after 4 successful S overrides
+in a row above the limit. Overrides on spring drop from ~2700 to ~150.
+
+`SOUFFLE_AUTOPLAN_FORCEF=id,id,...` (diagnosis): those sites always run F and are still timed, so
+their cost in the report can be compared with the chooser's on the same program (site ids are in
+the `SOUFFLE_AUTOPLAN_REPORT=2` output).
+
 ## User plans
 
 A rule version with a user `.plan` runs exactly the user's order under `--autoplan`, as stock
@@ -223,3 +239,27 @@ on the thread that sets up the round, under a per-site mutex.
   failed overrides, cost per plan, to stderr (`2`: every site).
 - `.pragma "autoplan" "flip"`: test mode, the two plans take turns round by round
   (tests/evaluation/autoplan_flip).
+
+## F's model at small deltas (apgap2)
+
+At or below the limit, plan F is predicted from a second cost model fitted only on F's rounds with
+|D| <= limit. The fit over all of F's rounds is pulled up by its large-delta rounds (overrides and
+incumbent rounds above the limit). On spring 2objH it predicted F at 27 ms for |D| = 16, where F's
+rounds there cost a median 0.17 ms, and that made S overrides at small deltas look worth taking.
+Screen (spring n=7, lucene n=4, interleaved): failed overrides 16 -> 10 on spring, 27 -> 17 on
+lucene; CPU equal to ap2 and to the hand plans within noise; row hashes equal.
+
+## Catch-up probe of F (apgap3)
+
+F is probed while |D| lies in (2x, 4x] of its largest measured delta and F is predicted under the
+stakes. When the deltas grow past 4x before such a probe runs, F is predicted pessimistically
+from rounds of a few tuples (mostly fixed cost; ~10x its real cost per tuple) and never runs again,
+while S's cost grows with its outer relation. On spring 2objH this locked one site into S for 420
+rounds (282 s thread time vs 65 s for F; run CPU 801 s instead of ~565 s; 1 in ~30 runs).
+A catch-up probe now runs F once when |D| > 4x F's largest measured delta, S is predicted above
+the stakes, and |D| <= |outer| / 8 (the test of the first trial of an unmeasured F). The probe
+moves F's largest measured delta up, so the next catch-up needs 4x more delta again.
+
+Diagnosis: SOUFFLE_AUTOPLAN_NOWINDOW=id,... lets the windowed probe run only once at those sites,
+which reproduces the lock-in on demand (spring site 119: release18 and apgap2 lock in, about
+770-805 s CPU; apgap3 recovers, 562-588 s).

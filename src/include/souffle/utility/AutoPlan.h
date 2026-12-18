@@ -150,6 +150,51 @@ private:
     std::uint64_t n = 0;
 };
 
+/**
+ * SOUFFLE_AUTOPLAN_FORCEF=id,id,... (diagnosis): these sites always run plan F (timed as usual),
+ * so their measured cost can be compared with the chooser's on the same program
+ */
+inline bool forcedF(std::size_t id) {
+    static const std::vector<std::size_t> ids = [] {
+        std::vector<std::size_t> v;
+        const char* e = std::getenv("SOUFFLE_AUTOPLAN_FORCEF");
+        if (e == nullptr) return v;
+        std::string s(e);
+        std::size_t pos = 0;
+        while (pos < s.size()) {
+            std::size_t c = s.find(',', pos);
+            if (c == std::string::npos) c = s.size();
+            if (c > pos) v.push_back(std::stoul(s.substr(pos, c - pos)));
+            pos = c + 1;
+        }
+        return v;
+    }();
+    return std::find(ids.begin(), ids.end(), id) != ids.end();
+}
+
+/**
+ * SOUFFLE_AUTOPLAN_NOWINDOW=id,id,... (diagnosis): at these sites the probe of F inside the
+ * (2x, 4x] window of its largest measured delta runs only once, as if the deltas had jumped past
+ * the window after that (reproduces the lock-in of F's model at small deltas on demand)
+ */
+inline bool noWindow(std::size_t id) {
+    static const std::vector<std::size_t> ids = [] {
+        std::vector<std::size_t> v;
+        const char* e = std::getenv("SOUFFLE_AUTOPLAN_NOWINDOW");
+        if (e == nullptr) return v;
+        std::string s(e);
+        std::size_t pos = 0;
+        while (pos < s.size()) {
+            std::size_t c = s.find(',', pos);
+            if (c == std::string::npos) c = s.size();
+            if (c > pos) v.push_back(std::stoul(s.substr(pos, c - pos)));
+            pos = c + 1;
+        }
+        return v;
+    }();
+    return std::find(ids.begin(), ids.end(), id) != ids.end();
+}
+
 /** Chooser of one rule version */
 class Site {
 public:
@@ -178,12 +223,19 @@ public:
         lastRound = round;
         lastD = static_cast<double>(d);
         lastOuter = static_cast<double>(outer);
-        const bool def = d <= limit;
+        // the default is the memfix size rule, except that above the limit a site whose F has
+        // won its last overrides there runs F by default (the incumbent): a failed override or a
+        // cool-down then falls back to the plan that has been running, not to S's full scan of a
+        // relation that has grown since S last ran
+        const bool def = d <= limit || incumbentF;
         bool f = def;
         override = false;
         probe = false;
         double predS = 0, predF = 0;    // for the trace only
-        if (cooldown > 0) {
+        if (forcedF(id)) {
+            // diagnosis (SOUFFLE_AUTOPLAN_FORCEF): this site always runs F, still timed
+            f = true;
+        } else if (cooldown > 0) {
             cooldown--;
         } else if (!model[0].empty() && !model[1].empty()) {
             const double dd = lastD;
@@ -196,7 +248,13 @@ public:
             // F beyond growth x its largest measured delta: pessimistic. Up to reach x, intercept
             // + 2 x slope of its fit; farther, 2 x the worst cost per tuple ever seen.
             double pF = model[1].predict(dd, false);
-            if (dd > growth * model[1].maxD()) {
+            if (dd <= static_cast<double>(limit) && !lowF.empty()) {
+                // at or below the limit F is predicted from its rounds there only: a fit over all
+                // of F's rounds is pulled up by its large-delta rounds (overrides and incumbent
+                // rounds above the limit) and gives a fixed cost per round of tens of ms where F
+                // costs well under 1 ms, which made S overrides at small deltas look worth taking
+                pF = lowF.predict(dd, false);
+            } else if (dd > growth * model[1].maxD()) {
                 pF = std::max(pF, dd <= reach * model[1].maxD() ? model[1].upper(dd, 2)
                                                                 : 2 * model[1].worstPerTuple() * dd);
             }
@@ -216,9 +274,19 @@ public:
                 predDefault = pDef;
                 predChosen = pOther;
                 overrides++;
-            } else if (!def && dd > 2 * std::max(model[1].maxD(), probedD) && dd <= growth * model[1].maxD() &&
-                       pF <= minStakesNs * team()) {
-                // probe: while F is cheap in absolute terms (predicted under the stakes), run it once
+            } else if (!def && dd > 2 * std::max(model[1].maxD(), probedD) &&
+                       ((!(noWindow(id) && probes >= 1) && dd <= growth * model[1].maxD() && pF <= minStakesNs * team()) ||
+                        (dd > growth * model[1].maxD() && pS >= minStakesNs * team() &&
+                         dd * exploreRatio <= lastOuter))) {
+                // catch-up probe: the deltas grew past growth x F's largest measured delta before a
+                // probe ran, so F is predicted pessimistically and would never run again while S's
+                // cost grows with its outer relation (spring 2objH: one site ran S for 420 rounds,
+                // 282 s, where F costs 65 s). Probe when S costs more than the stakes and F starts
+                // from at most 1/8 as many tuples as S scans (as the first trial of an unmeasured F).
+                // F's fit is no guide here: it comes from rounds of a few tuples, whose cost is
+                // mostly fixed, and overstates F's cost per tuple ~10x. The probe moves F's largest
+                // measured delta up, so the next catch-up needs 4x more delta again.
+                // probe (first form): while F is cheap in absolute terms (predicted under the stakes), run it once
                 // at each doubling of its largest measured delta, so that when S becomes costly F is
                 // predicted from nearby deltas, not from deltas of a few tuples whose cost is mostly
                 // a fixed per-round cost. At most log2(max |D|) probes per site, each under the
@@ -296,6 +364,7 @@ private:
     static constexpr double minStakesNs = 1e6; // no override where the default costs < 1 ms per thread
     static constexpr double growth = 4;        // trust F's model up to 4x its largest measured delta
     static constexpr double reach = 64;        // ... and its intercept + 2 x slope up to 64x
+    static constexpr std::uint64_t incumbentWins = 4; // overrides in a row that make their plan the default above the limit
     static constexpr int maxBackoffLog = 10;   // failed override: default for up to 1024 rounds
     static constexpr double exploreRatio = 8;  // one trial of a never-measured F (after one S round): |D| <= |outer of S| / 8
     static constexpr double trialShrink = 4;   // ... and |D| <= 1/4 of the largest delta S was measured at
@@ -328,6 +397,7 @@ private:
             }
             const double c = std::max(static_cast<double>(ns), static_cast<double>(mx) * team());
             model[p].add(lastD, c);
+            if (p == 1 && lastD <= static_cast<double>(limit)) lowF.add(lastD, c);
             if (p == 0) sOuter = lastOuter;
             spent[p] += c;
             if (trace()) {
@@ -337,10 +407,28 @@ private:
             // margin; or by any amount when the chosen plan's own prediction was off by more than
             // 2x (its model has stopped describing it, e.g. F's cost per delta tuple rising with
             // the relations it probes, so its next prediction is no better)
-            if (lastOverride && p == (lastF ? 1 : 0) &&
-                    (c > predDefault * (1 + margin) || (c > predDefault && c > 2 * predChosen))) {
+            const bool failed = lastOverride && (c > predDefault * (1 + margin) || (c > predDefault && c > 2 * predChosen));
+            if (failed) {
                 failures++;
                 cooldown = std::uint64_t(1) << std::min<std::uint64_t>(failures, maxBackoffLog);
+            }
+            // incumbent above the limit: F after incumbentWins successful overrides to F there in a
+            // row; back to the size rule after a failed F override or incumbentWins successful
+            // overrides to S there in a row
+            if (lastOverride && lastD > static_cast<double>(limit)) {
+                if (failed) {
+                    wins = 0;
+                    if (lastF) incumbentF = false;
+                } else {
+                    if (wins == 0 || winsF != lastF) {
+                        wins = 0;
+                        winsF = lastF;
+                    }
+                    if (++wins >= incumbentWins) {
+                        incumbentF = lastF;
+                        wins = 0;
+                    }
+                }
             }
         }
     }
@@ -350,6 +438,7 @@ private:
     const std::size_t limit;
     LoopCost cost[2];
     CostModel model[2];
+    CostModel lowF;  // F's rounds with |D| <= limit only
     std::mutex mutex;
     bool decided = false;
     std::uint64_t lastRound = 0;
@@ -364,6 +453,9 @@ private:
     std::uint64_t rounds[2] = {0, 0};
     std::uint64_t overrides = 0;
     std::uint64_t failures = 0;
+    bool incumbentF = false;     // above the limit, F is the default (see deltaFirst)
+    std::uint64_t wins = 0;      // successful overrides above the limit in a row
+    bool winsF = false;          // ... to F (true) or to S
     std::uint64_t trials = 0;
     bool explored = false;
     bool probe = false;
