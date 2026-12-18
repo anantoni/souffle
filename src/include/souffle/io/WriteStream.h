@@ -20,6 +20,7 @@
 #include "souffle/io/IOPool.h"
 #include "souffle/io/SerialisationStream.h"
 #include "souffle/utility/MiscUtil.h"
+#include "souffle/utility/RoundTeam.h"
 #include "souffle/utility/json11.h"
 #include <algorithm>
 #include <atomic>
@@ -146,7 +147,9 @@ public:
             auto chunks = relation.partition();
             if (chunks.size() >= 4 && omp_get_max_threads() > 1 && !omp_in_parallel()) {
                 std::vector<std::vector<std::shared_ptr<Block>>> chunkBlocks(chunks.size());
-#pragma omp parallel for schedule(dynamic, 1)
+                // the team of the current round: a team of another size makes libgomp end and
+                // start threads, here and again at the next region of the round (RoundTeam.h)
+#pragma omp parallel for schedule(dynamic, 1) num_threads(souffle::roundTeam())
                 for (std::size_t c = 0; c < chunks.size(); ++c) {
                     copyRange(chunks[c], chunkBlocks[c]);
                 }
