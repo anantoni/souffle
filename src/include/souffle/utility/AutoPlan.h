@@ -225,7 +225,13 @@ public:
             // F beyond growth x its largest measured delta: pessimistic. Up to reach x, intercept
             // + 2 x slope of its fit; farther, 2 x the worst cost per tuple ever seen.
             double pF = model[1].predict(dd, false);
-            if (dd > growth * model[1].maxD()) {
+            if (dd <= static_cast<double>(limit) && !lowF.empty()) {
+                // at or below the limit F is predicted from its rounds there only: a fit over all
+                // of F's rounds is pulled up by its large-delta rounds (overrides and incumbent
+                // rounds above the limit) and gives a fixed cost per round of tens of ms where F
+                // costs well under 1 ms, which made S overrides at small deltas look worth taking
+                pF = lowF.predict(dd, false);
+            } else if (dd > growth * model[1].maxD()) {
                 pF = std::max(pF, dd <= reach * model[1].maxD() ? model[1].upper(dd, 2)
                                                                 : 2 * model[1].worstPerTuple() * dd);
             }
@@ -358,6 +364,7 @@ private:
             }
             const double c = std::max(static_cast<double>(ns), static_cast<double>(mx) * team());
             model[p].add(lastD, c);
+            if (p == 1 && lastD <= static_cast<double>(limit)) lowF.add(lastD, c);
             if (p == 0) sOuter = lastOuter;
             spent[p] += c;
             if (trace()) {
@@ -398,6 +405,7 @@ private:
     const std::size_t limit;
     LoopCost cost[2];
     CostModel model[2];
+    CostModel lowF;  // F's rounds with |D| <= limit only
     std::mutex mutex;
     bool decided = false;
     std::uint64_t lastRound = 0;

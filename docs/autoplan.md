@@ -239,3 +239,12 @@ on the thread that sets up the round, under a per-site mutex.
   failed overrides, cost per plan, to stderr (`2`: every site).
 - `.pragma "autoplan" "flip"`: test mode, the two plans take turns round by round
   (tests/evaluation/autoplan_flip).
+
+## F's model at small deltas (apgap2)
+
+At or below the limit, plan F is predicted from a second cost model fitted only on F's rounds with
+|D| <= limit. The fit over all of F's rounds is pulled up by its large-delta rounds (overrides and
+incumbent rounds above the limit). On spring 2objH it predicted F at 27 ms for |D| = 16, where F's
+rounds there cost a median 0.17 ms, and that made S overrides at small deltas look worth taking.
+Screen (spring n=7, lucene n=4, interleaved): failed overrides 16 -> 10 on spring, 27 -> 17 on
+lucene; CPU equal to ap2 and to the hand plans within noise; row hashes equal.
