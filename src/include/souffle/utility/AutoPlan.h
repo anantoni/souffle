@@ -150,6 +150,28 @@ private:
     std::uint64_t n = 0;
 };
 
+/**
+ * SOUFFLE_AUTOPLAN_FORCEF=id,id,... (diagnosis): these sites always run plan F (timed as usual),
+ * so their measured cost can be compared with the chooser's on the same program
+ */
+inline bool forcedF(std::size_t id) {
+    static const std::vector<std::size_t> ids = [] {
+        std::vector<std::size_t> v;
+        const char* e = std::getenv("SOUFFLE_AUTOPLAN_FORCEF");
+        if (e == nullptr) return v;
+        std::string s(e);
+        std::size_t pos = 0;
+        while (pos < s.size()) {
+            std::size_t c = s.find(',', pos);
+            if (c == std::string::npos) c = s.size();
+            if (c > pos) v.push_back(std::stoul(s.substr(pos, c - pos)));
+            pos = c + 1;
+        }
+        return v;
+    }();
+    return std::find(ids.begin(), ids.end(), id) != ids.end();
+}
+
 /** Chooser of one rule version */
 class Site {
 public:
@@ -178,12 +200,19 @@ public:
         lastRound = round;
         lastD = static_cast<double>(d);
         lastOuter = static_cast<double>(outer);
-        const bool def = d <= limit;
+        // the default is the memfix size rule, except that above the limit a site whose F has
+        // won its last overrides there runs F by default (the incumbent): a failed override or a
+        // cool-down then falls back to the plan that has been running, not to S's full scan of a
+        // relation that has grown since S last ran
+        const bool def = d <= limit || incumbentF;
         bool f = def;
         override = false;
         probe = false;
         double predS = 0, predF = 0;    // for the trace only
-        if (cooldown > 0) {
+        if (forcedF(id)) {
+            // diagnosis (SOUFFLE_AUTOPLAN_FORCEF): this site always runs F, still timed
+            f = true;
+        } else if (cooldown > 0) {
             cooldown--;
         } else if (!model[0].empty() && !model[1].empty()) {
             const double dd = lastD;
@@ -296,6 +325,7 @@ private:
     static constexpr double minStakesNs = 1e6; // no override where the default costs < 1 ms per thread
     static constexpr double growth = 4;        // trust F's model up to 4x its largest measured delta
     static constexpr double reach = 64;        // ... and its intercept + 2 x slope up to 64x
+    static constexpr std::uint64_t incumbentWins = 4; // overrides in a row that make their plan the default above the limit
     static constexpr int maxBackoffLog = 10;   // failed override: default for up to 1024 rounds
     static constexpr double exploreRatio = 8;  // one trial of a never-measured F (after one S round): |D| <= |outer of S| / 8
     static constexpr double trialShrink = 4;   // ... and |D| <= 1/4 of the largest delta S was measured at
@@ -337,10 +367,28 @@ private:
             // margin; or by any amount when the chosen plan's own prediction was off by more than
             // 2x (its model has stopped describing it, e.g. F's cost per delta tuple rising with
             // the relations it probes, so its next prediction is no better)
-            if (lastOverride && p == (lastF ? 1 : 0) &&
-                    (c > predDefault * (1 + margin) || (c > predDefault && c > 2 * predChosen))) {
+            const bool failed = lastOverride && (c > predDefault * (1 + margin) || (c > predDefault && c > 2 * predChosen));
+            if (failed) {
                 failures++;
                 cooldown = std::uint64_t(1) << std::min<std::uint64_t>(failures, maxBackoffLog);
+            }
+            // incumbent above the limit: F after incumbentWins successful overrides to F there in a
+            // row; back to the size rule after a failed F override or incumbentWins successful
+            // overrides to S there in a row
+            if (lastOverride && lastD > static_cast<double>(limit)) {
+                if (failed) {
+                    wins = 0;
+                    if (lastF) incumbentF = false;
+                } else {
+                    if (wins == 0 || winsF != lastF) {
+                        wins = 0;
+                        winsF = lastF;
+                    }
+                    if (++wins >= incumbentWins) {
+                        incumbentF = lastF;
+                        wins = 0;
+                    }
+                }
             }
         }
     }
@@ -364,6 +412,9 @@ private:
     std::uint64_t rounds[2] = {0, 0};
     std::uint64_t overrides = 0;
     std::uint64_t failures = 0;
+    bool incumbentF = false;     // above the limit, F is the default (see deltaFirst)
+    std::uint64_t wins = 0;      // successful overrides above the limit in a row
+    bool winsF = false;          // ... to F (true) or to S
     std::uint64_t trials = 0;
     bool explored = false;
     bool probe = false;

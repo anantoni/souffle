@@ -181,6 +181,22 @@ again at 1.8 s, predicted 53 ms, against 1.25 s for S. main10 flipped between th
 run to run (round 9 failed or passed by chance: 1.1 or 3.4 s of thread time on that rule); now it
 fails, and cspa-httpd takes main10's fast path every time.
 
+### Incumbent default above the limit (apgap1)
+
+Above the limit the memfix default is S. On Doop without `.plan` directives the chooser overrides
+S with F on most rounds of the heavy sites, so S is measured only in the early rounds, while its
+outer relation is small. When an override then failed, the cool-down ran the default, S, which by
+then scanned an outer relation 50x larger than when S was last measured: spring 2objH,
+HeapInterproceduralAssign v1 (delta StoreHeapInstanceField), 435 ms per S round where F costs a few
+ms; VarPointsTo v1 (delta OptReturnAssign) 14.8 s thread time in S after 6 failures, 4.7 s with F
+forced. So a site whose F won 4 overrides in a row above the limit runs F by default there (the
+incumbent); it returns to the size rule after a failed F override or after 4 successful S overrides
+in a row above the limit. Overrides on spring drop from ~2700 to ~150.
+
+`SOUFFLE_AUTOPLAN_FORCEF=id,id,...` (diagnosis): those sites always run F and are still timed, so
+their cost in the report can be compared with the chooser's on the same program (site ids are in
+the `SOUFFLE_AUTOPLAN_REPORT=2` output).
+
 ## User plans
 
 A rule version with a user `.plan` runs exactly the user's order under `--autoplan`, as stock
