@@ -33,15 +33,27 @@
  * target (or of its insert buffer: candidates) when that has an O(1) size,
  * else 0.
  *
+ * Busy threads: the same sampler thread writes a "threads" line about once per
+ * second (SOUFFLE_LIVE_THREADS_MS, default 1000; 0 = off): "busy" = process CPU
+ * seconds used since the previous threads line / wall seconds since then (the
+ * busy-thread equivalent), "run" = threads in state R (running or runnable) in
+ * /proc/self/task/<tid>/stat, not counting the sampler, "tasks" = threads of the
+ * process, "cpu" = process CPU seconds so far, RSS, the current stratum and the
+ * longest-running rule version being evaluated ("rule"). stratum_end events carry
+ * the process CPU seconds used during the stratum ("cpu"), so the viewer computes
+ * idle thread-seconds per stratum as jobs x sec - cpu.
+ *
  * Off switches: souffle --no-live (no hooks generated), the compiled
  * program's --no-live, or SOUFFLE_LIVE=0 in the environment.
- * Environment: SOUFFLE_LIVE_MS (interval), SOUFFLE_LIVE_FILE (output path).
+ * Environment: SOUFFLE_LIVE_MS (interval), SOUFFLE_LIVE_FILE (output path),
+ * SOUFFLE_LIVE_THREADS_MS (busy-threads interval).
  * Viewer: souffle-live <file-or-dir>.
  *
  ***********************************************************************/
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -59,9 +71,14 @@
 #include <vector>
 
 #ifndef _MSC_VER
+#include <dirent.h>
+#include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
+#ifdef __linux__
+#include <sys/syscall.h>
 #endif
 
 namespace souffle::live {
@@ -124,7 +141,12 @@ struct State {
     std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
     // serial hooks only (stratum calls, swaps, loop ends): no contention
     std::mutex serial;
-    std::vector<std::pair<const char*, double>> stratumStack;
+    struct OpenStratum {
+        const char* name;
+        double t0;    // wall seconds since session start
+        double cpu0;  // process CPU seconds
+    };
+    std::vector<OpenStratum> stratumStack;
     std::string pendingDelta;
     std::size_t pendingCount = 0;
     // rule versions (registerRules)
@@ -236,6 +258,68 @@ inline std::size_t rssBytes() {
     return static_cast<std::size_t>(res) * static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
 #else
     return 0;
+#endif
+}
+
+/** CPU seconds (user + system) used by all threads of the process so far */
+inline double processCpuSec() {
+#if defined(CLOCK_PROCESS_CPUTIME_ID) && !defined(_MSC_VER)
+    struct timespec ts;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0) return 0;
+    return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) * 1e-9;
+#else
+    return std::clock() / static_cast<double>(CLOCKS_PER_SEC);
+#endif
+}
+
+/** Threads of the process and how many of them are in state R (running or runnable) */
+struct TaskCount {
+    std::uint32_t tasks = 0;
+    std::uint32_t running = 0;
+};
+
+/**
+ * Reads /proc/self/task/<tid>/stat of every thread (one small read each); the thread with id
+ * `skip` (the caller) is counted in tasks but not in running. Linux only (elsewhere: zeros).
+ */
+inline TaskCount countTasks(long skip) {
+    TaskCount c;
+#ifdef __linux__
+    DIR* d = ::opendir("/proc/self/task");
+    if (d == nullptr) return c;
+    const int dfd = ::dirfd(d);
+    char path[32];
+    char buf[512];
+    while (struct dirent* de = ::readdir(d)) {
+        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+        const std::size_t len = std::strlen(de->d_name);
+        if (len > 20) continue;
+        std::memcpy(path, de->d_name, len);
+        std::memcpy(path + len, "/stat", 6);
+        const int fd = ::openat(dfd, path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;  // the thread just exited
+        const ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+        ::close(fd);
+        if (n <= 0) continue;
+        buf[n] = 0;
+        // "tid (comm) S ...": comm may hold spaces and parentheses, the state follows the last ')'
+        const char* p = std::strrchr(buf, ')');
+        if (p == nullptr || p[1] != ' ') continue;
+        c.tasks++;
+        if (p[2] == 'R' && std::atol(de->d_name) != skip) c.running++;
+    }
+    ::closedir(d);
+#else
+    (void)skip;
+#endif
+    return c;
+}
+
+inline long threadId() {
+#if defined(__linux__) && defined(SYS_gettid)
+    return static_cast<long>(::syscall(SYS_gettid));
+#else
+    return -1;
 #endif
 }
 
@@ -478,7 +562,7 @@ inline void stratumBegin(const char* name) {
     std::string l = detail::begin("stratum_begin");
     {
         std::lock_guard<std::mutex> lock(s.serial);
-        s.stratumStack.emplace_back(name, detail::now());
+        s.stratumStack.push_back({name, detail::now(), detail::processCpuSec()});
     }
     l += ",\"s\":";
     detail::appendStr(l, name);
@@ -490,10 +574,12 @@ inline void stratumBegin(const char* name) {
 inline void stratumEnd(const char* name) {
     auto& s = detail::state();
     double t0 = 0;
+    double cpu0 = -1;
     {
         std::lock_guard<std::mutex> lock(s.serial);
         if (!s.stratumStack.empty()) {
-            t0 = s.stratumStack.back().second;
+            t0 = s.stratumStack.back().t0;
+            cpu0 = s.stratumStack.back().cpu0;
             s.stratumStack.pop_back();
         }
     }
@@ -502,6 +588,11 @@ inline void stratumEnd(const char* name) {
     detail::appendStr(l, name);
     l += ",\"sec\":";
     detail::appendNum(l, detail::now() - t0);
+    if (cpu0 >= 0) {
+        // process CPU seconds used while the stratum ran (all threads)
+        l += ",\"cpu\":";
+        detail::appendNum(l, detail::processCpuSec() - cpu0);
+    }
     detail::post(std::move(l), true);
     s.stratum.store("", std::memory_order_relaxed);
 }
@@ -625,8 +716,15 @@ public:
             const long v = std::atol(ms);
             if (v >= 10) intervalMs = v;
         }
+        if (const char* ms = std::getenv("SOUFFLE_LIVE_THREADS_MS"); ms != nullptr && ms[0] != 0) {
+            const long v = std::atol(ms);
+            threadsMs = v <= 0 ? 0 : (v < 50 ? 50 : v);
+        }
         last.assign(this->rels.size(), static_cast<std::size_t>(-1));
         s.start = std::chrono::steady_clock::now();
+        thrPrevT = 0;
+        thrPrevCpu = detail::processCpuSec();
+        cpuAtStart = thrPrevCpu;
         s.posted.store(0);
         s.dropped.store(0);
         s.stratumOrdinal.store(0);
@@ -645,6 +743,10 @@ public:
         detail::appendU(l, static_cast<std::uint64_t>(::getpid()));
 #endif
         l += ",\"member_sec\":\"measured\"";
+        l += ",\"threads_ms\":";
+        detail::appendU(l, static_cast<std::uint64_t>(threadsMs));
+        l += ",\"ncpu\":";
+        detail::appendU(l, std::thread::hardware_concurrency());
         l += ",\"unix_time\":";
         detail::appendU(l, static_cast<std::uint64_t>(std::time(nullptr)));
         l += "}\n";
@@ -696,6 +798,8 @@ public:
         detail::appendNum(l, detail::rssBytes() / 1048576.0, "%.1f");
         l += ",\"peak_rss_mb\":";
         detail::appendNum(l, peakRss / 1048576.0, "%.1f");
+        l += ",\"cpu\":";
+        detail::appendNum(l, detail::processCpuSec() - cpuAtStart);
         l += ",\"events\":";
         detail::appendU(l, detail::state().posted.load());
         l += ",\"dropped\":";
@@ -812,24 +916,85 @@ private:
         out += l;
     }
 
+    /** One "threads" line: busy-thread equivalent since the last one, threads in state R */
+    void threads(std::string& out) {
+        auto& s = detail::state();
+        const double t = detail::now();
+        const double cpu = detail::processCpuSec();
+        const double dt = t - thrPrevT;
+        const double busy = dt > 1e-6 ? (cpu - thrPrevCpu) / dt : 0.0;
+        thrPrevT = t;
+        thrPrevCpu = cpu;
+        if (samplerTid == 0) samplerTid = detail::threadId();
+        const detail::TaskCount tc = detail::countTasks(samplerTid);
+        const std::size_t rss = detail::rssBytes();
+        if (rss > peakRss) peakRss = rss;
+        std::string l = detail::begin("threads");
+        l += ",\"s\":";
+        detail::appendStr(l, s.stratum.load(std::memory_order_relaxed));
+        l += ",\"k\":";
+        detail::appendU(l, s.stratumOrdinal.load(std::memory_order_relaxed));
+        l += ",\"busy\":";
+        detail::appendNum(l, busy < 0 ? 0.0 : busy, "%.2f");
+        l += ",\"run\":";
+        detail::appendU(l, tc.running);
+        l += ",\"tasks\":";
+        detail::appendU(l, tc.tasks);
+        l += ",\"cpu\":";
+        detail::appendNum(l, cpu - cpuAtStart);
+        l += ",\"rss_mb\":";
+        detail::appendNum(l, rss / 1048576.0, "%.1f");
+        // the rule version evaluating for the longest time now, if any
+        std::int64_t oldest = 0;
+        std::size_t rule = 0;
+        for (std::size_t i = 0; i < s.ruleCount; i++) {
+            const std::int64_t since = s.ruleStats[i].since.load(std::memory_order_relaxed);
+            if (since != 0 && (oldest == 0 || since < oldest)) {
+                oldest = since;
+                rule = i;
+            }
+        }
+        if (oldest != 0) {
+            l += ",\"rule\":";
+            detail::appendU(l, rule);
+        }
+        l += "}\n";
+        out += l;
+    }
+
     void loop() {
+        using clock = std::chrono::steady_clock;
+        clock::time_point nextSample = clock::now();
+        clock::time_point nextThreads = nextSample + std::chrono::milliseconds(threadsMs);
         std::unique_lock<std::mutex> lock(mutex);
         while (true) {
             lock.unlock();
             buf.clear();
-            drain(buf);
-            sample(buf);
-            std::fwrite(buf.data(), 1, buf.size(), file);
-            std::fflush(file);
+            const clock::time_point tnow = clock::now();
+            if (tnow >= nextSample) {
+                drain(buf);
+                sample(buf);
+                nextSample = tnow + std::chrono::milliseconds(intervalMs);
+            }
+            if (threadsMs > 0 && tnow >= nextThreads) {
+                threads(buf);
+                nextThreads = tnow + std::chrono::milliseconds(threadsMs);
+            }
+            if (!buf.empty()) {
+                std::fwrite(buf.data(), 1, buf.size(), file);
+                std::fflush(file);
+            }
             buf.clear();
             lock.lock();
             if (stopping) break;
-            cv.wait_for(lock, std::chrono::milliseconds(intervalMs), [this]() { return stopping; });
+            const clock::time_point until = threadsMs > 0 ? std::min(nextSample, nextThreads) : nextSample;
+            cv.wait_until(lock, until, [this]() { return stopping; });
             if (stopping) {
                 // one final sample with the end state
                 lock.unlock();
                 drain(buf);
                 sample(buf);
+                if (threadsMs > 0) threads(buf);
                 lock.lock();
                 break;
             }
@@ -843,6 +1008,11 @@ private:
     std::vector<char> shownGrouped;
     std::FILE* file = nullptr;
     long intervalMs = 500;
+    long threadsMs = 1000;  // busy-threads lines (0: off)
+    double thrPrevT = 0;
+    double thrPrevCpu = 0;
+    double cpuAtStart = 0;
+    long samplerTid = 0;
     std::uint64_t samples = 0;
     static constexpr std::uint64_t fullEvery = 60;
     std::size_t peakRss = 0;

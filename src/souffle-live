@@ -8,6 +8,10 @@
 
 The file is written by every compiled Souffle program and the interpreter unless
 --no-live or SOUFFLE_LIVE=0 is given: <output-dir>/souffle-live.jsonl, or SOUFFLE_LIVE_FILE.
+Busy threads ("threads" lines, about one per second, SOUFFLE_LIVE_THREADS_MS) are drawn under the
+relation curves on the same time axis, with a summary: average busy threads (process CPU / wall),
+share of wall time with <= 2 busy threads, and the strata with the most idle thread-seconds
+(jobs x seconds - CPU seconds used while the stratum ran).
 Python 3 standard library only.
 """
 
@@ -49,7 +53,8 @@ class Run:
         self.sizes = {}        # relation -> latest size
         self.series = {}       # relation -> [(t, size)] at every sample
         self.rss_series = []   # [(t, rss_mb)]
-        self.strata = []       # [(name, t_begin, sec or None)]
+        self.strata = []       # [[name, t_begin, sec or None, cpu or None]]
+        self.thr = []          # threads lines: [(t, busy, run, tasks, cpu, k, stratum, rule)]
         self.last_iter = None
         self.ap = {}           # site -> [S, F]
         self.io = {}           # rel -> state
@@ -115,13 +120,17 @@ class Run:
             for site, sf in e.get("ap", {}).items():
                 self.ap[site] = sf
         elif ev == "stratum_begin":
-            self.strata.append([e.get("s", ""), t, None])
+            self.strata.append([e.get("s", ""), t, None, None])
             self.stratum = e.get("s", "")
         elif ev == "stratum_end":
             for s in reversed(self.strata):
                 if s[0] == e.get("s") and s[2] is None:
                     s[2] = e.get("sec", 0.0)
+                    s[3] = e.get("cpu")
                     break
+        elif ev == "threads":
+            self.thr.append((t, e.get("busy", 0.0), e.get("run", 0), e.get("tasks", 0), e.get("cpu", 0.0),
+                             e.get("k", 0), e.get("s", ""), e.get("rule")))
         elif ev == "iter":
             self.last_iter = e
             self.iteration = e.get("i", 0) + 1
@@ -160,6 +169,69 @@ class Run:
             out.append((rid, secs, tup, ev, tps, flag, secs / tot_s))
         return out
 
+    def jobs(self):
+        """Threads requested (jobs; 0 or missing: the CPUs of the machine)."""
+        j = self.start.get("jobs") or 0
+        return j if j > 0 else (self.start.get("ncpu") or 1)
+
+    def busy_bins(self, width, tmax=None):
+        """Busy threads averaged over `width` equal time bins from 0 to tmax (time-weighted)."""
+        if not self.thr or width <= 0:
+            return []
+        tmax = tmax or max(self.t, self.thr[-1][0], 1e-9)
+        acc = [0.0] * width
+        wt = [0.0] * width
+        prev = 0.0
+        for row in self.thr:
+            t1, busy = row[0], row[1]
+            # spread the interval (prev, t1] over the bins it covers
+            bw = tmax / width
+            for i in range(max(0, int(prev / bw)), min(width, int(t1 / bw) + 1)):
+                ov = min(t1, (i + 1) * bw) - max(prev, i * bw)
+                if ov > 0:
+                    acc[i] += busy * ov
+                    wt[i] += ov
+            prev = t1
+        out, last = [], None
+        for i in range(width):
+            if wt[i] > 0:
+                last = acc[i] / wt[i]
+            out.append(last)
+        return out
+
+    def thread_summary(self, n=5):
+        """(avg busy, % of wall with <= 2 busy, [(stratum, idle thread-s, sec, cpu)] top n, idle outside
+        strata, wall, cpu) or None without threads lines."""
+        if not self.thr:
+            return None
+        jobs = self.jobs()
+        if self.end and "cpu" in self.end:
+            wall, cpu = self.end.get("t", self.t), self.end["cpu"]
+        else:
+            wall, cpu = self.thr[-1][0], self.thr[-1][4]
+        avg = cpu / wall if wall > 0 else 0.0
+        low = tot = 0.0
+        prev = 0.0
+        for row in self.thr:
+            dt = row[0] - prev
+            prev = row[0]
+            if dt <= 0:
+                continue
+            tot += dt
+            if row[1] <= 2.0:
+                low += dt
+        idle = {}
+        for name, _, sec, scpu in self.strata:
+            if sec is None or scpu is None:
+                continue
+            v = idle.setdefault(name, [0.0, 0.0, 0.0])
+            v[0] += max(0.0, jobs * sec - scpu)
+            v[1] += sec
+            v[2] += scpu
+        top = sorted(((k, v[0], v[1], v[2]) for k, v in idle.items()), key=lambda x: -x[1])[:n]
+        outside = max(0.0, (jobs * wall - cpu) - sum(v[0] for v in idle.values()))
+        return avg, (100.0 * low / tot if tot > 0 else 0.0), top, outside, wall, cpu
+
     def rate(self, rel, window=5.0):
         """Tuples per second over the last `window` seconds of samples."""
         s = self.series.get(rel, [])
@@ -185,6 +257,33 @@ def spark(values, width):
     if hi == lo:
         return SPARK[0 if hi == 0 else 3] * len(values)
     return "".join(SPARK[int((v - lo) / (hi - lo) * (len(SPARK) - 1))] for v in values)
+
+
+def spark_scaled(values, hi):
+    """Sparkline on a fixed 0..hi scale (None: blank)."""
+    out = []
+    for v in values:
+        if v is None:
+            out.append(" ")
+        else:
+            f = 0.0 if hi <= 0 else max(0.0, min(1.0, v / hi))
+            out.append(SPARK[int(round(f * (len(SPARK) - 1)))])
+    return "".join(out)
+
+
+def thread_summary_lines(run):
+    ts = run.thread_summary()
+    if ts is None:
+        return []
+    avg, low, top, outside, wall, cpu = ts
+    jobs = run.jobs()
+    lines = ["busy threads: average %.1f of %d (%.0f%%), <=2 busy %.0f%% of wall time, CPU %.1f s in %.1f s" % (
+        avg, jobs, 100.0 * avg / jobs, low, cpu, wall)]
+    if top:
+        lines.append("idle thread-s (%d x sec - CPU) top strata: " % jobs + ", ".join(
+            "%s %.0f (%.1fs, %.1f busy)" % (k, idle, sec, c / sec if sec > 0 else 0.0) for k, idle, sec, c in top) +
+            "; outside strata %.0f" % outside)
+    return lines
 
 
 def human(n):
@@ -232,10 +331,17 @@ def snapshot(run, top=20, show_temp=False, rules_top=10):
         out.append("autoplan: %d sites, rounds S %d F %d" % (len(run.ap), s, f))
     rels = [r for r in run.sizes if show_temp or not r.startswith("@")]
     rels.sort(key=lambda r: -run.sizes[r])
-    namew = min(40, max([8] + [len(r) for r in rels[:top]]))
+    namew = min(40, max([8] + [len(r) for r in rels[:top]] + ([14] if run.thr else [])))
     sparkw = max(10, cols - namew - 34)
     out.append("")
     out.append("%-*s %10s %12s  %s" % (namew, "relation", "size", "growth/s", "size over time"))
+    if run.thr:
+        # busy threads on a 0..jobs scale, over the same time span and width as the relation curves
+        # (those have one point per sample line, squeezed to sparkw columns)
+        last = run.thr[-1]
+        w = max(1, min(sparkw, len(run.rss_series)))
+        out.append("%-*s %10s %12s  %s" % (namew, "(busy threads)", "%.1f/%d" % (last[1], run.jobs()),
+                                          "run %d" % last[2], spark_scaled(run.busy_bins(w), run.jobs())))
     for r in rels[:top]:
         vals = [n for _, n in run.series.get(r, [])]
         out.append("%-*s %10s %12s  %s" % (namew, r[:namew], human(run.sizes[r]), human(run.rate(r)),
@@ -250,10 +356,14 @@ def snapshot(run, top=20, show_temp=False, rules_top=10):
                                                        run.rule_label(rid, max(20, cols - 50))))
     out.append("")
     out.append("RSS  %s" % spark([v for _, v in run.rss_series], max(10, cols - 6)))
+    if run.thr:
+        w = max(1, min(max(10, cols - 6), len(run.rss_series)))
+        out.append("busy %s  (0..%d threads)" % (spark_scaled(run.busy_bins(w), run.jobs()), run.jobs()))
     done = [s for s in run.strata if s[2] is not None]
     if done:
         slow = sorted(done, key=lambda s: -s[2])[:5]
         out.append("slowest strata: " + ", ".join("%s %.1fs" % (s[0], s[2]) for s in slow))
+    out.extend(thread_summary_lines(run))
     if run.end:
         out.append("end: %.1f s, peak RSS %.0f MB, %d events (%d dropped)" % (
             run.end.get("t", 0), run.peak, run.end.get("events", 0), run.end.get("dropped", 0)))
@@ -290,13 +400,15 @@ label{margin-right:12px}
 <label>top <input type="number" id="top" value="12" min="1" max="60" style="width:4em"></label></div>
 <canvas id="c" width="1400" height="420"></canvas>
 <canvas id="m" width="1400" height="120" style="height:120px;margin-top:6px"></canvas>
+<canvas id="b" width="1400" height="140" style="height:140px;margin-top:6px"></canvas>
+<div id="thr" style="white-space:pre;margin-top:4px"></div>
 <div style="display:flex;gap:24px;flex-wrap:wrap"><table id="tab"></table><div><div id="act"></div><table id="rules"></table></div></div>
 <script>
 "use strict";
 const EMBED = __EMBED__;
 const POLL = __POLL__;
 let run = null, offset = 0, buf = "";
-function fresh(){return {start:{},end:null,t:0,s:"",k:0,i:0,rss:0,peak:0,maxrss:0,sizes:{},series:{},rssS:[],strata:[],ap:{},ruleInfo:{},rules:{},grouped:{},active:[]};}
+function fresh(){return {start:{},end:null,t:0,s:"",k:0,i:0,rss:0,peak:0,maxrss:0,sizes:{},series:{},rssS:[],strata:[],ap:{},ruleInfo:{},rules:{},grouped:{},active:[],thr:[]};}
 function feed(e){
   const t = e.t || 0; run.t = Math.max(run.t, t);
   switch(e.ev){
@@ -313,8 +425,9 @@ function feed(e){
     if (e.active) run.active = e.active;
     run.maxrss = Math.max(run.maxrss, e.maxrss_mb || 0);
     break;
-  case "stratum_begin": run.strata.push([e.s, t, null]); break;
-  case "stratum_end": for (let j = run.strata.length - 1; j >= 0; j--) if (run.strata[j][0] === e.s && run.strata[j][2] === null) { run.strata[j][2] = e.sec; break; } break;
+  case "stratum_begin": run.strata.push([e.s, t, null, null]); break;
+  case "stratum_end": for (let j = run.strata.length - 1; j >= 0; j--) if (run.strata[j][0] === e.s && run.strata[j][2] === null) { run.strata[j][2] = e.sec; run.strata[j][3] = e.cpu === undefined ? null : e.cpu; break; } break;
+  case "threads": run.thr.push([t, e.busy || 0, e.run || 0, e.cpu || 0, e.s || ""]); break;
   case "iter": run.i = e.i + 1; break;
   case "end": run.end = e; break;
   }
@@ -352,6 +465,7 @@ function draw(){
   h.fillText("RSS " + run.rss.toFixed(0) + " MB", 4, 14);
   h.strokeStyle = "#c63"; h.beginPath();
   run.rssS.forEach(([t,v], j) => { const px = x(t), py = MH-4-(v/rmax)*(MH-20); j ? h.lineTo(px,py) : h.moveTo(px,py); }); h.stroke();
+  drawThreads(x, W);
   let rows = "<tr><th>relation</th><th>size</th><th>growth/s (5 s)</th></tr>";
   rels.forEach((r, i) => { const s = run.series[r] || []; let rate = 0;
     if (s.length > 1) { const [t1,n1] = s[s.length-1]; let j = s.length-2; while (j > 0 && t1 - s[j-1][0] <= 5) j--; const [t0,n0] = s[j]; rate = t1 > t0 ? (n1-n0)/(t1-t0) : 0; }
@@ -372,6 +486,31 @@ function draw(){
     const flag = sec >= 0.05*totS && sec >= 0.5 && tps < 0.05*avg;
     rr += "<tr><td title=\"" + esc((run.ruleInfo[id]||["",""])[1]) + "\">" + (flag ? "<b>!</b> " : "") + (run.grouped[id] ? "<i>g</i> " : "") + esc(label(id)) + "</td><td>" + sec.toFixed(2) + "</td><td>" + (100*sec/Math.max(totS,1e-9)).toFixed(1) + "%</td><td>" + human(tup) + "</td><td>" + human(tps) + "</td><td>" + ev + "</td></tr>"; });
   document.getElementById("rules").innerHTML = rr;
+}
+function jobsOf(){ const j = run.start.jobs || 0; return j > 0 ? j : (run.start.ncpu || 1); }
+function drawThreads(x, W){
+  const c = document.getElementById("b"), g = c.getContext("2d"), H = c.height, J = jobsOf();
+  g.clearRect(0,0,W,H); g.font = "11px sans-serif"; g.fillStyle = g.strokeStyle = "#888";
+  const y = v => H-6-(Math.min(v, J*1.05)/(J*1.05))*(H-22);
+  g.setLineDash([4,4]); g.beginPath(); g.moveTo(x(0), y(J)); g.lineTo(W-10, y(J)); g.stroke(); g.setLineDash([]);
+  g.fillText(J + " threads requested", 4, y(J)-3);
+  if (!run.thr.length) { g.fillText("busy threads: no data (SOUFFLE_LIVE_THREADS_MS=0 or an older program)", 4, H/2); document.getElementById("thr").textContent = ""; return; }
+  // step area: each threads line covers (previous t, t]
+  g.fillStyle = "rgba(40,140,90,0.35)"; g.strokeStyle = "#2a8c5a"; g.beginPath(); g.moveTo(x(0), y(0));
+  let prev = 0; for (const [t, b] of run.thr) { g.lineTo(x(prev), y(b)); g.lineTo(x(t), y(b)); prev = t; }
+  g.lineTo(x(prev), y(0)); g.closePath(); g.fill(); g.stroke();
+  const last = run.thr[run.thr.length-1];
+  g.fillStyle = "#888"; g.fillText("busy threads " + last[1].toFixed(1) + " (running " + last[2] + ")", 4, 14);
+  // summary: average busy, share of wall time with <= 2 busy, top strata by idle thread-seconds
+  let wall, cpu; if (run.end && run.end.cpu !== undefined) { wall = run.end.t; cpu = run.end.cpu; } else { wall = last[0]; cpu = last[3]; }
+  let low = 0, tot = 0; prev = 0; for (const [t, b] of run.thr) { const dt = t - prev; prev = t; if (dt <= 0) continue; tot += dt; if (b <= 2) low += dt; }
+  const idle = {}; for (const [nm, , sec, sc] of run.strata) { if (sec === null || sc === null) continue; const v = idle[nm] = idle[nm] || [0,0,0]; v[0] += Math.max(0, J*sec - sc); v[1] += sec; v[2] += sc; }
+  const top = Object.entries(idle).sort((a,b) => b[1][0]-a[1][0]).slice(0, 5);
+  let sumIdle = 0; for (const k in idle) sumIdle += idle[k][0];
+  const avg = wall > 0 ? cpu/wall : 0;
+  let txt = "busy threads: average " + avg.toFixed(1) + " of " + J + " (" + (100*avg/J).toFixed(0) + "%), <=2 busy " + (tot > 0 ? 100*low/tot : 0).toFixed(0) + "% of wall time, CPU " + cpu.toFixed(1) + " s in " + wall.toFixed(1) + " s";
+  if (top.length) txt += "\nidle thread-s (" + J + " x sec - CPU) top strata: " + top.map(([k, v]) => k + " " + v[0].toFixed(0) + " (" + v[1].toFixed(1) + "s, " + (v[1] > 0 ? v[2]/v[1] : 0).toFixed(1) + " busy)").join(", ") + "; outside strata " + Math.max(0, J*wall - cpu - sumIdle).toFixed(0);
+  document.getElementById("thr").textContent = txt;
 }
 async function poll(){
   try {
