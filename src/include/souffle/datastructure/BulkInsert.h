@@ -875,6 +875,37 @@ private:
 
 namespace detail {
 
+/**
+ * Position of the sample of the block [b, min(b + stride, size)): a pseudo-random one (splitmix64 of
+ * the block start and a seed), not the first. Lanes are often sorted in another order than the
+ * index the splitters are for (deferred head checks append their sorted queues, merges copy the
+ * source in its own index order); the first tuple of every block then has the smallest values of
+ * the columns that the lane's order puts after its leading ones, so splitters taken from block
+ * starts cluster at the low end of every group of the lane's leading columns. On kafka-ci this made
+ * ranges of up to 97M tuples next to ranges of 4M in a flush of 1.47G tuples (one range sorted for
+ * 8 s while the other threads waited). A uniform position in every block is an unbiased stratified
+ * sample. Deterministic: same input, same splitters (env SOUFFLE_BULK_SAMPLE_FIRST=1: block starts, as before).
+ */
+inline bool sampleFirstOfBlock() {
+    static const bool v = [] {
+        const char* e = std::getenv("SOUFFLE_BULK_SAMPLE_FIRST");
+        return e != nullptr && std::string(e) == "1";
+    }();
+    return v;
+}
+
+inline std::size_t samplePos(std::size_t b, std::size_t stride, std::size_t size, std::uint64_t seed) {
+    const std::size_t len = std::min(stride, size - b);
+    if (len <= 1 || sampleFirstOfBlock()) {
+        return b;
+    }
+    std::uint64_t z = (static_cast<std::uint64_t>(b) + seed * 0x9E3779B97F4A7C15ull) + 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    return b + static_cast<std::size_t>(z % len);
+}
+
 /** P-1 splitters in comparator order, sampled from the lanes. */
 template <class Tuple, class Cmp>
 void sampleSplitters(std::vector<Tuple>& split, const Lanes<Tuple>& src, std::size_t P, const Cmp& cmp) {
@@ -884,10 +915,12 @@ void sampleSplitters(std::vector<Tuple>& split, const Lanes<Tuple>& src, std::si
     }
     std::vector<Tuple> sample;
     const std::size_t stride = std::max<std::size_t>(1, n / (64 * P));
+    std::uint64_t seed = 0;
     for (const auto& lane : src) {
         const auto& v = lane.v;
+        ++seed;
         for (std::size_t i = 0; i < v.size(); i += stride) {
-            sample.push_back(v[i]);
+            sample.push_back(v[samplePos(i, stride, v.size(), seed)]);
         }
     }
     std::sort(sample.begin(), sample.end(), [&](const Tuple& a, const Tuple& b) { return cmp.less(a, b); });
@@ -906,9 +939,11 @@ void sampleSplitters(std::vector<Tuple>& split, const ChunkList<Tuple>& src, std
     const std::size_t n = src.size();
     std::vector<Tuple> sample;
     const std::size_t stride = std::max<std::size_t>(1, n / (64 * P));
+    std::uint64_t seed = 0;
     for (const auto& v : src.v) {
+        ++seed;
         for (std::size_t i = 0; i < v.size(); i += stride) {
-            sample.push_back(v[i]);
+            sample.push_back(v[samplePos(i, stride, v.size(), seed)]);
         }
     }
     std::sort(sample.begin(), sample.end(), [&](const Tuple& a, const Tuple& b) { return cmp.less(a, b); });
