@@ -248,3 +248,18 @@ incumbent rounds above the limit). On spring 2objH it predicted F at 27 ms for |
 rounds there cost a median 0.17 ms, and that made S overrides at small deltas look worth taking.
 Screen (spring n=7, lucene n=4, interleaved): failed overrides 16 -> 10 on spring, 27 -> 17 on
 lucene; CPU equal to ap2 and to the hand plans within noise; row hashes equal.
+
+## Catch-up probe of F (apgap3)
+
+F is probed while |D| lies in (2x, 4x] of its largest measured delta and F is predicted under the
+stakes. When the deltas grow past 4x before such a probe runs, F is predicted pessimistically
+from rounds of a few tuples (mostly fixed cost; ~10x its real cost per tuple) and never runs again,
+while S's cost grows with its outer relation. On spring 2objH this locked one site into S for 420
+rounds (282 s thread time vs 65 s for F; run CPU 801 s instead of ~565 s; 1 in ~30 runs).
+A catch-up probe now runs F once when |D| > 4x F's largest measured delta, S is predicted above
+the stakes, and |D| <= |outer| / 8 (the test of the first trial of an unmeasured F). The probe
+moves F's largest measured delta up, so the next catch-up needs 4x more delta again.
+
+Diagnosis: SOUFFLE_AUTOPLAN_NOWINDOW=id,... lets the windowed probe run only once at those sites,
+which reproduces the lock-in on demand (spring site 119: release18 and apgap2 lock in, about
+770-805 s CPU; apgap3 recovers, 562-588 s).

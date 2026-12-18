@@ -172,6 +172,29 @@ inline bool forcedF(std::size_t id) {
     return std::find(ids.begin(), ids.end(), id) != ids.end();
 }
 
+/**
+ * SOUFFLE_AUTOPLAN_NOWINDOW=id,id,... (diagnosis): at these sites the probe of F inside the
+ * (2x, 4x] window of its largest measured delta runs only once, as if the deltas had jumped past
+ * the window after that (reproduces the lock-in of F's model at small deltas on demand)
+ */
+inline bool noWindow(std::size_t id) {
+    static const std::vector<std::size_t> ids = [] {
+        std::vector<std::size_t> v;
+        const char* e = std::getenv("SOUFFLE_AUTOPLAN_NOWINDOW");
+        if (e == nullptr) return v;
+        std::string s(e);
+        std::size_t pos = 0;
+        while (pos < s.size()) {
+            std::size_t c = s.find(',', pos);
+            if (c == std::string::npos) c = s.size();
+            if (c > pos) v.push_back(std::stoul(s.substr(pos, c - pos)));
+            pos = c + 1;
+        }
+        return v;
+    }();
+    return std::find(ids.begin(), ids.end(), id) != ids.end();
+}
+
 /** Chooser of one rule version */
 class Site {
 public:
@@ -251,9 +274,19 @@ public:
                 predDefault = pDef;
                 predChosen = pOther;
                 overrides++;
-            } else if (!def && dd > 2 * std::max(model[1].maxD(), probedD) && dd <= growth * model[1].maxD() &&
-                       pF <= minStakesNs * team()) {
-                // probe: while F is cheap in absolute terms (predicted under the stakes), run it once
+            } else if (!def && dd > 2 * std::max(model[1].maxD(), probedD) &&
+                       ((!(noWindow(id) && probes >= 1) && dd <= growth * model[1].maxD() && pF <= minStakesNs * team()) ||
+                        (dd > growth * model[1].maxD() && pS >= minStakesNs * team() &&
+                         dd * exploreRatio <= lastOuter))) {
+                // catch-up probe: the deltas grew past growth x F's largest measured delta before a
+                // probe ran, so F is predicted pessimistically and would never run again while S's
+                // cost grows with its outer relation (spring 2objH: one site ran S for 420 rounds,
+                // 282 s, where F costs 65 s). Probe when S costs more than the stakes and F starts
+                // from at most 1/8 as many tuples as S scans (as the first trial of an unmeasured F).
+                // F's fit is no guide here: it comes from rounds of a few tuples, whose cost is
+                // mostly fixed, and overstates F's cost per tuple ~10x. The probe moves F's largest
+                // measured delta up, so the next catch-up needs 4x more delta again.
+                // probe (first form): while F is cheap in absolute terms (predicted under the stakes), run it once
                 // at each doubling of its largest measured delta, so that when S becomes costly F is
                 // predicted from nearby deltas, not from deltas of a few tuples whose cost is mostly
                 // a fixed per-round cost. At most log2(max |D|) probes per site, each under the
