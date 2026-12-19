@@ -1642,7 +1642,9 @@ void flush(Rel& rel, InsertBuffer<Tuple>& buf) {
         return;
     }
     dup::touch(rel);
-    if (n < std::max<std::size_t>(minParallelTuples(), 2) || lanes.size() < 2) {
+    // one lane (a team of one thread) also takes the sorted insert: inserting tuple by tuple in
+    // buffer order cost lucene 2typeH about 40 s of CPU at -j1 (onethread-work)
+    if (n < std::max<std::size_t>(minParallelTuples(), 2)) {
         auto ctx = rel.createContext();
         for (auto& l : lanes) {
             for (const Tuple& x : l.v) {
@@ -1680,13 +1682,14 @@ void merge(Dst& dst, const Src& src) {
         return;
     }
     dup::beginMerge(dst);
-    if (n < minTuples || T < 2) {
+    // a team of one thread also takes the sorted (partitioned) insert, as in flush()
+    if (n < minTuples) {
         auto ctx = dst.createContext();
         for (const auto& x : src) {
             dst.insert(x, ctx);
         }
     } else {
-        Lanes<Tuple> lanes(static_cast<std::size_t>(T));
+        Lanes<Tuple> lanes(static_cast<std::size_t>(std::max(T, 1)));
         detail::partitionedInsert(dst, lanes, &part, detail::sourceSize(src, part));
     }
     dup::endMerge(dst, src);

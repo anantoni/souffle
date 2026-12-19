@@ -154,6 +154,11 @@ protected:
         std::vector<RamDomain>().swap(block.data);
     }
 
+    /** Blocks on the calling thread only with the fast formatter (the iostream path gains nothing). */
+    bool serialBlocks() const override {
+        return fastFormat && fastFormatEnabled();
+    }
+
     void writeNextTupleCSV(std::ostream& destination, const RamDomain* tuple) {
         writeNextTupleElement(destination, typeAttributes.at(0), tuple[0]);
 
