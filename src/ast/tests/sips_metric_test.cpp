@@ -53,5 +53,53 @@ TEST(SipsMetric, LeastFreeVarsCountsUnboundVariables) {
     EXPECT_EQ(std::vector<std::size_t>({0, 2, 1}), sips.getReordering(clause, {"seed", "low", "high"}));
 }
 
+/** Non-recursive rules: the default SIPS does not join an atom that shares no bound variable */
+TEST(SipsMetric, AllBoundAvoidsCrossProduct) {
+    Global glb;
+    ErrorReport e;
+    DebugReport d(glb);
+
+    Own<TranslationUnit> tu = ParserDriver::parseTranslationUnit(glb,
+            R"(
+                .decl heap(h:number)
+                .decl minOrd(o:number, t:number, m:number)
+                .decl rank(h:number, o:number)
+                .decl result(t:number, m:number, h:number)
+
+                result(t, m, h) :- heap(h), minOrd(o, t, m), rank(h, o).
+            )",
+            e, d);
+
+    auto* clause = tu->getProgram().getClauses(QualifiedName::fromString("result"))[0];
+    std::vector<std::string> names = {"heap", "minOrd", "rank"};
+    AllBoundSips allBound(*tu);
+    EXPECT_EQ(std::vector<std::size_t>({0, 2, 1}), allBound.getReordering(clause, names));
+    // the strict SIPS keeps the written order
+    StrictSips strict(*tu);
+    EXPECT_EQ(std::vector<std::size_t>({0, 1, 2}), strict.getReordering(clause, names));
+}
+
+/** Recursive rules keep the plain metric order */
+TEST(SipsMetric, AllBoundRecursiveUnchanged) {
+    Global glb;
+    ErrorReport e;
+    DebugReport d(glb);
+
+    Own<TranslationUnit> tu = ParserDriver::parseTranslationUnit(glb,
+            R"(
+                .decl a(x:number)
+                .decl b(y:number)
+                .decl r(x:number, y:number)
+
+                r(x, y) :- a(x), b(y), r(x, y).
+                r(x, y) :- a(x), b(y).
+            )",
+            e, d);
+
+    auto* clause = tu->getProgram().getClauses(QualifiedName::fromString("r"))[0];
+    AllBoundSips allBound(*tu);
+    EXPECT_EQ(std::vector<std::size_t>({0, 1, 2}), allBound.getReordering(clause, {"a", "b", "r"}));
+}
+
 }  // namespace test
 }  // namespace souffle::ast

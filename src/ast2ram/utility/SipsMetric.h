@@ -111,6 +111,14 @@ public:
             const Clause* clause, const std::vector<std::string>& atomNames, std::size_t first) const;
 
 protected:
+    /** Whether non-recursive rules avoid cross products (false only for the strict, written order) */
+    virtual bool avoidsCrossProducts() const {
+        return true;
+    }
+
+    /** True if the atom is fully bound or shares a bound variable with the atoms placed so far */
+    static bool isConnected(const Atom* atom, const BindingStore& bindingStore);
+
     /**
      * Evaluates the cost of choosing each atom next in the current schedule
      * @param atoms atoms to choose from; may be nullptr
@@ -124,6 +132,11 @@ protected:
 class StrictSips : public StaticSipsMetric {
 public:
     StrictSips(const TranslationUnit& tu) : StaticSipsMetric(tu) {}
+
+protected:
+    bool avoidsCrossProducts() const override {
+        return false;
+    }
 
 protected:
     std::vector<double> evaluateCosts(const std::vector<Atom*> atoms, const BindingStore& bindingStore,
