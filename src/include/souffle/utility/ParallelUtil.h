@@ -20,6 +20,7 @@
 #include "souffle/utility/RoundTeam.h"
 
 #include "souffle/utility/Iteration.h"
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cstddef>
@@ -81,8 +82,13 @@ constexpr std::size_t hardware_destructive_interference_size = 2 * sizeof(max_al
 // support for a parallel region
 #define PARALLEL_START _Pragma("omp parallel num_threads(souffle::roundTeam())") {
 #define SOUFFLE_PRAGMA_(x) _Pragma(#x)
-// parallel region that runs on one thread when the loop has too few chunks to be worth forking
-#define PARALLEL_START_IF(cond) SOUFFLE_PRAGMA_(omp parallel if (cond) num_threads(souffle::roundTeam())) {
+// parallel region that runs on one thread when the loop has too few chunks to be worth forking,
+// or when its outer relation is small and this site's small loops have run fast on one thread
+// (souffle::ParGate); the gate and its scope are block-scope objects of the enclosing block
+#define PARALLEL_START_IF(cond)                                                            \
+    static souffle::ParGate souffleParGate_;                                               \
+    souffle::ParGate::Scope souffleParScope_(souffleParGate_, (cond));                     \
+    SOUFFLE_PRAGMA_(omp parallel if (souffleParScope_.fork()) num_threads(souffle::roundTeam())) {
 #define PARALLEL_END }
 
 // support for parallel loops
@@ -212,29 +218,134 @@ inline std::size_t parallelMinTuples() {
 }
 
 /**
+ * Outer tuples below which a loop counts as small for ParGate (env SOUFFLE_PAR_SMALL_OUTER,
+ * default 32; 0 turns the gate off: every loop that is worth forking forks).
+ */
+inline std::size_t parallelSmallOuter() {
+    static const std::size_t v = [] {
+        const char* e = std::getenv("SOUFFLE_PAR_SMALL_OUTER");
+        return e ? static_cast<std::size_t>(std::strtoull(e, nullptr, 10)) : std::size_t(32);
+    }();
+    return v;
+}
+
+/**
+ * Wall time per thread of the team, in ns, that a one-thread run of a small loop may take
+ * (env SOUFFLE_PAR_SMALL_NS, default 1500: 96 us with 64 threads, 24 us with 16), about what
+ * starting and ending a parallel region of that team costs with passive waiting.
+ */
+inline std::uint64_t parallelSmallNsPerThread() {
+    static const std::uint64_t v = [] {
+        const char* e = std::getenv("SOUFFLE_PAR_SMALL_NS");
+        return e ? static_cast<std::uint64_t>(std::strtoull(e, nullptr, 10)) : std::uint64_t(1500);
+    }();
+    return v;
+}
+
+namespace detail {
+/** Set by parallelWorthIt(): whether the partition it last looked at on this thread was small. */
+inline thread_local bool parallelLastSmall = false;
+}  // namespace detail
+
+/**
  * Whether a parallel loop over the given partition (a list of tuple ranges) is worth forking:
  * at least parallelMinChunks() chunks and parallelMinTuples() tuples. Tuples are counted only up
- * to the threshold, so the check stays cheap for large relations.
+ * to the larger of that threshold and parallelSmallOuter(), so the check stays cheap for large
+ * relations; whether the partition is small is left for ParGate.
  */
 template <class Partition>
 inline bool parallelWorthIt(const Partition& part) {
+    detail::parallelLastSmall = false;
     if (part.empty() || part.size() < parallelMinChunks()) {
         return false;
     }
     const std::size_t minTuples = parallelMinTuples();
-    if (part.size() >= minTuples) {
+    const std::size_t small = parallelSmallOuter();
+    const std::size_t limit = std::max(minTuples, small);
+    if (part.size() >= limit) {
         return true;  // every chunk holds at least one tuple
     }
     std::size_t n = 0;
     for (const auto& chunk : part) {
         for (auto it = chunk.begin(); it != chunk.end(); ++it) {
-            if (++n >= minTuples) {
+            if (++n >= limit) {
                 return true;
             }
         }
     }
-    return false;
+    detail::parallelLastSmall = n < small;
+    return n >= minTuples;
 }
+
+/**
+ * Team or one thread for the loop of one PARALLEL_START_IF site (a static object per site).
+ *
+ * With passive waiting, starting a parallel region wakes every thread of the team one after the
+ * other and ending it puts them back to sleep: about 70-100 us with 64 threads, more than a loop
+ * over a few outer tuples often takes on one thread. A loop over fewer than parallelSmallOuter()
+ * outer tuples runs on the thread that reaches it, and is timed. If such a run took longer than
+ * parallelSmallNsPerThread() times the team size, the site's small loops are worth a team: the
+ * next 64 of them fork (then 128, ... up to 4096 after further slow runs) before one is tried on
+ * one thread again. So a site whose few outer tuples have large inner ranges loses at most one
+ * one-thread run per such stretch. Only the thread that runs the fixpoint loop touches a gate.
+ */
+class ParGate {
+public:
+    class Scope {
+    public:
+        Scope(ParGate& g, bool worth) : gate(g), team(worth) {
+            if (worth && detail::parallelLastSmall && g.serialTurn()) {
+                team = false;
+                serial = true;
+                t0 = nowNs();
+            }
+            detail::parallelLastSmall = false;
+        }
+        Scope(const Scope&) = delete;
+        Scope& operator=(const Scope&) = delete;
+        ~Scope() {
+            if (serial) {
+                gate.serialDone(nowNs() - t0);
+            }
+        }
+        /** Whether the region forks a team. */
+        bool fork() const {
+            return team;
+        }
+
+    private:
+        ParGate& gate;
+        bool team;
+        bool serial = false;
+        std::uint64_t t0 = 0;
+    };
+
+private:
+    static std::uint64_t nowNs() {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                                                  .count());
+    }
+
+    /** Whether this small loop runs on one thread (else it forks and counts down the stretch). */
+    bool serialTurn() {
+        if (skip > 0) {
+            --skip;
+            return false;
+        }
+        return true;
+    }
+
+    void serialDone(std::uint64_t ns) {
+        if (ns > parallelSmallNsPerThread() * static_cast<std::uint64_t>(roundTeam())) {
+            skip = backoff;
+            backoff = std::min<std::uint32_t>(backoff * 2, 4096);
+        }
+    }
+
+    std::uint32_t skip = 0;
+    std::uint32_t backoff = 64;
+};
 
 /**
  * Number of tasks for a task loop of n iterations (num_tasks clause): at most 4 per thread of
