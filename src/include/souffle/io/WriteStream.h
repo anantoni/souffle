@@ -77,6 +77,11 @@ public:
             finish();
             return;
         }
+        if (IOPool::blocksEnabled() && blockRows() > 0 && serialBlocks()) {
+            writeAllBlocksSerial(relation);
+            finish();
+            return;
+        }
         for (const auto& current : relation) {
             writeNext(current);
         }
@@ -474,6 +479,37 @@ protected:
 
     /** Write a formatted block. Called for each block in tuple order, on the writing thread. */
     virtual void writeBlock(Block& /* block */) {}
+
+    /**
+     * True if blocks formatted and written on the calling thread are cheaper than writing tuple
+     * by tuple (used without an IO pool, e.g. -j1 where --io-jobs resolves to 1).
+     */
+    virtual bool serialBlocks() const {
+        return false;
+    }
+
+    /** writeAllBlocks() without a pool: copy, format and write one block at a time, in order. */
+    template <typename T>
+    void writeAllBlocksSerial(const T& relation) {
+        const std::size_t rowsPerBlock = blockRows();
+        Block block;
+        for (const auto& tuple : relation) {
+            if (block.rows == 0) {
+                block.data.reserve(rowsPerBlock * arity);
+            }
+            const RamDomain* data = tupleData(tuple);
+            block.data.insert(block.data.end(), data, data + arity);
+            if (++block.rows == rowsPerBlock) {
+                formatBlock(block);
+                writeBlock(block);
+                block = Block();
+            }
+        }
+        if (block.rows > 0) {
+            formatBlock(block);
+            writeBlock(block);
+        }
+    }
 
 
     /**
