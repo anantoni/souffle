@@ -510,14 +510,17 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
         decl << "const std::size_t inc = static_cast<std::size_t>(src.size());\n";
         decl << "if (inc == 0 || !hyb.wantSwitch(ind_" << masterIndex << ".size() + inc, " << arity << ", "
              << numIndexes << ")) return false;\n";
-        decl << "hyb.start(souffle::hybrid::IndSource<t_ind_" << masterIndex << ">{ind_" << masterIndex << "}, inc, "
-             << numIndexes << ");\n";
+        // the secondary orders are not needed to fill the set layout: free them first
         for (std::size_t i = 0; i < numIndexes; i++) {
-            decl << "ind_" << i << ".clearParallel();\n";
+            if (i != masterIndex) decl << "ind_" << i << ".clearParallel();\n";
         }
+        decl << "hyb.start(souffle::hybrid::IndSource<t_ind_" << masterIndex << ">{ind_" << masterIndex
+             << "}, src, " << numIndexes << ");\n";
+        decl << "ind_" << masterIndex << ".clearParallel();\n";
         if (dupSet) decl << "dupSet.clear();\n";
         if (frozenLookup) decl << "frozen.drop();\n";
-        decl << "}\n";
+        decl << "souffle::hybrid::releaseFreed();\n";
+        decl << "return true;\n}\n";
         decl << "hyb.sl->mergeFrom(src);\n";
         decl << "return true;\n}\n";
     } else {

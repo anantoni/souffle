@@ -51,6 +51,16 @@ inline double switchBytes() {
     return v;
 }
 
+/** Give freed memory back to the OS after a switch, if the allocator is mimalloc (weak symbol). */
+extern "C" void mi_collect(bool force) __attribute__((weak));
+inline void releaseFreed() {
+    static const bool on = []() {
+        const char* e = std::getenv("SOUFFLE_SETLAYOUT_SWITCH_COLLECT");
+        return e == nullptr || std::string(e) != "0";
+    }();
+    if (on && mi_collect != nullptr) mi_collect(true);
+}
+
 inline bool logOn() {
     static const bool v = std::getenv("SOUFFLE_SETLAYOUT_SWITCH_LOG") != nullptr ||
                           std::getenv("SOUFFLE_SETLAYOUT_TIMES") != nullptr;
@@ -189,20 +199,24 @@ struct Holder {
                t;
     }
 
-    /** Make the set layout and fill it from the B-tree master index (`src`), logging the switch. */
-    template <class Src>
-    void start(const Src& src, std::size_t incoming, std::size_t orders) {
+    /**
+     * Make the set layout and fill it, in one round, from the B-tree master index (`btree`) and
+     * the tuples of the merge that triggered the switch (`incoming`); logs the switch.
+     */
+    template <class Src, class In>
+    void start(const Src& btree, const In& incoming, std::size_t orders) {
         const auto t0 = std::chrono::steady_clock::now();
         sl = std::make_unique<SL>(name, keys, searches);
-        const std::size_t n = src.size();
-        if (n > 0) sl->mergeFrom(src);
+        const std::size_t n = btree.size();
+        const std::size_t inc = static_cast<std::size_t>(incoming.size());
+        sl->mergeFromAll(btree, incoming);
         switches++;
         if (logOn()) {
             const double s =
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             std::fprintf(stderr,
-                    "setlayout-switch %s tuples %zu incoming %zu orders %zu convert %.3f s\n", name, n,
-                    incoming, orders, s);
+                    "setlayout-switch %s tuples %zu incoming %zu orders %zu convert+merge %.3f s\n", name,
+                    n, inc, orders, s);
         }
     }
 

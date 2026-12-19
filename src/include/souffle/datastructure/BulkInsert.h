@@ -810,14 +810,16 @@ private:
     static void checkPending(Lane<Tuple>& lane, std::size_t b, std::size_t e, std::vector<Tuple>& out) {
         const auto& p = lane.pend;
         auto& rel = const_cast<Rel&>(*static_cast<const Rel*>(lane.pendRel));
-        if (hybrid::slOn(rel)) {
-            // adaptive relation after its switch to set layout: its B-trees are empty
-            for (std::size_t i = b; i < e; i++) {
-                if (!rel.contains(p[i])) {
-                    out.push_back(p[i]);
+        if constexpr (hybrid::HasSlOn<Rel>::value) {
+            if (rel.slOn()) {
+                // adaptive relation after its switch to set layout: its B-trees are empty
+                for (std::size_t i = b; i < e; i++) {
+                    if (!rel.contains(p[i])) {
+                        out.push_back(p[i]);
+                    }
                 }
+                return;
             }
-            return;
         }
         rel.bulkWithIndex(Rel::BulkMasterIndex, [&](auto& ind, const auto& /* cmp */) {
             using Ind = std::remove_reference_t<decltype(ind)>;
@@ -1691,15 +1693,17 @@ void flush(Rel& rel, InsertBuffer<Tuple>& buf) {
     Times::Scope timeScope(Times::Flush);
     buf.drainAll(false);
     auto& lanes = buf.getLanes();
-    if (hybrid::slOn(rel)) {
-        // adaptive relation after its switch to set layout: single inserts
-        for (auto& l : lanes) {
-            for (const Tuple& x : l.v) {
-                rel.insert(x);
+    if constexpr (hybrid::HasSlOn<Rel>::value) {
+        if (rel.slOn()) {
+            // adaptive relation after its switch to set layout: single inserts
+            for (auto& l : lanes) {
+                for (const Tuple& x : l.v) {
+                    rel.insert(x);
+                }
+                l.v.clear();
             }
-            l.v.clear();
+            return;
         }
-        return;
     }
     std::size_t n = 0;
     for (const auto& l : lanes) {
@@ -2007,8 +2011,8 @@ public:
         info.push_back(Info{'F', &buf, sizeof(Tuple) / sizeof(RamDomain), Rel::BulkIndexCount});
         sizes.push_back([&buf]() { return buf.sizeEstimate(); });
         ops.push_back([&rel, &buf](bool tasked, OpTimes::Stat* st) {
-            if (!tasked || hybrid::slOn(rel)) {
-                if (tasked) {
+            if constexpr (hybrid::HasSlOn<Rel>::value) {
+                if (tasked && rel.slOn()) {
                     // adaptive relation after its switch to set layout (single inserts)
                     buf.drainAll(true);
                     for (auto& l : buf.getLanes()) {
@@ -2019,6 +2023,8 @@ public:
                     }
                     return;
                 }
+            }
+            if (!tasked) {
                 bulk::flush(rel, buf);
                 return;
             }

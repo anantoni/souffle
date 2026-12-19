@@ -928,7 +928,13 @@ public:
      */
     template <typename Src>
     void mergeFrom(const Src& src) {
-        const std::size_t T = mergeThreads(src.size());
+        mergeFromAll(src);
+    }
+
+    /** mergeFrom() of the union of several sources, as one round (the switch of Hybrid.h). */
+    template <typename... Srcs>
+    void mergeFromAll(const Srcs&... srcs) {
+        const std::size_t T = mergeThreads((static_cast<std::size_t>(srcs.size()) + ...));
         // parts[t][owner]: (slot, element) pairs found by thread t for the keys of `owner`
         // (blocks of 64 slots, (slot / 64) % T, so owners do not share cache lines)
         std::vector<std::vector<std::vector<std::pair<uint32_t, uint32_t>>>> parts(
@@ -953,7 +959,7 @@ public:
                 parts[t][(s >> 6) % T].emplace_back(s, e);
             }
         };
-        forEachPart(src, T, lookup);
+        (forEachPart(srcs, T, lookup), ...);
         tock(0);
 
         // 2. create the new keys and elements: in parallel for many misses (RowStore::bulkAdd),
