@@ -139,6 +139,7 @@ TEST(SetLayout, RoundsAgainstStdSet) {
         rel.setPolicy(policy);
         rel.setParMin(parMin);  // 0: every merge runs in parallel
         rel.setBulkMin(bulkMin);  // 1: new keys/elements and promotions by the parallel bulk paths
+        rel.setCountMin(bulkMin == 1 ? 0 : 65536);  // 0: parallel merges bucket by slot (counting sort)
         rel.setStaleMin(age == 1 ? 0 : 65536);  // age 1: compact the reverse lists eagerly
         std::set<t_tuple> expected;
         if (fill) {

@@ -866,12 +866,6 @@ public:
                 r.mode = Mode::SlotList;
                 r.keyMask = ri.keyMask;
                 r.payMask = ri.payMask;
-                if (ri.allPayload) {
-                    // the element is known: per key of the group, a binary search for it
-                    r.probe = elems.find(pv);
-                    r.payMask = 0;
-                    if (r.probe == NONE) return r;  // empty
-                }
                 if (const auto* g = keys.lookupProjection(ri.proj, kv)) {
                     r.list = g->data();
                     r.to = g->size();
@@ -882,6 +876,25 @@ public:
                 r.mode = Mode::Holders;
                 r.keyMask = ri.keyMask;
                 uint32_t e = elems.find(pv);
+                if (e != NONE && ri.keyAlt) {
+                    // two ways: the holders of e filtered by the bound key columns, or the keys
+                    // with those key columns, each probed for e; take the shorter list
+                    const auto* g = keys.lookupProjection(ri.proj, kv);
+                    if (g == nullptr) return r;  // empty
+                    std::size_t est = revYoung[e].size();
+                    for (uint32_t sid : revOld[e]) {
+                        if (est > g->size()) break;
+                        est += sets[sid].keys.size();
+                    }
+                    if (est > g->size()) {
+                        r.mode = Mode::SlotList;
+                        r.keyMask = 0;
+                        r.probe = e;
+                        r.list = g->data();
+                        r.to = g->size();
+                        return r;
+                    }
+                }
                 if (e != NONE) {
                     // one element: split by its units (frozen sets, then young keys)
                     r.list = &elemIds[e];
@@ -1132,9 +1145,56 @@ public:
         std::vector<MergeLocal> local(T, MergeLocal(needReverse ? T : 0));
         auto mergeOwned = [&](std::size_t owner) {
             MergeLocal& L = local[owner];
-            std::vector<std::pair<uint32_t, uint32_t>> pairs;
+            std::vector<uint32_t> fresh;
+            // key s gets the sorted, distinct candidate elements [b, e)
+            auto addKey = [&](uint32_t s, const uint32_t* b, const uint32_t* e) {
+                fresh.clear();
+                for (const uint32_t* p = b; p != e; ++p) {
+                    if (!slotHas(s, *p)) fresh.push_back(*p);
+                }
+                if (fresh.empty()) return;
+                if (keyState[s] != YOUNG) demoteLocal(s, L);
+                mergeInto(young[s], fresh);
+                for (uint32_t x : fresh) {
+                    youngFp[s] += setlayout::elemFingerprint(x);
+                    if (needReverse && !fillMode) L.revAdds[(x >> 4) % T].emplace_back(x, s);
+                }
+                lastChange[s] = static_cast<uint32_t>(round);
+                L.tuples += fresh.size();
+                L.youngEntries += fresh.size();
+            };
             std::size_t n = 0;
             for (std::size_t t = 0; t < T; t++) n += parts[t][owner].size();
+            // the owner's slots: blocks b of 64 with b % T == owner; local index (b / T) * 64 + s % 64
+            const std::size_t nLocal = ((keys.rows() >> 6) / T + 1) * 64;
+            if (n >= countMin && n >= nLocal) {
+                // many pairs: counting sort by slot, then sort each key's (short) element list
+                std::vector<std::size_t> off(nLocal + 1, 0);
+                auto loc = [&](uint32_t sl) { return ((sl >> 6) / T) * 64 + (sl & 63); };
+                for (std::size_t t = 0; t < T; t++) {
+                    for (const auto& pr : parts[t][owner]) off[loc(pr.first) + 1]++;
+                }
+                for (std::size_t k = 0; k < nLocal; k++) off[k + 1] += off[k];
+                std::vector<uint32_t> el(n);
+                {
+                    std::vector<std::size_t> pos(off.begin(), off.end() - 1);
+                    for (std::size_t t = 0; t < T; t++) {
+                        for (const auto& pr : parts[t][owner]) el[pos[loc(pr.first)]++] = pr.second;
+                        std::vector<std::pair<uint32_t, uint32_t>>().swap(parts[t][owner]);
+                    }
+                }
+                for (std::size_t k = 0; k < nLocal; k++) {
+                    if (off[k] == off[k + 1]) continue;
+                    uint32_t* b = el.data() + off[k];
+                    uint32_t* e = el.data() + off[k + 1];
+                    std::sort(b, e);
+                    e = std::unique(b, e);
+                    const auto sl = static_cast<uint32_t>(((k >> 6) * T + owner) * 64 + (k & 63));
+                    addKey(sl, b, e);
+                }
+                return;
+            }
+            std::vector<std::pair<uint32_t, uint32_t>> pairs;
             pairs.reserve(n);
             for (std::size_t t = 0; t < T; t++) {
                 pairs.insert(pairs.end(), parts[t][owner].begin(), parts[t][owner].end());
@@ -1142,27 +1202,12 @@ public:
             }
             std::sort(pairs.begin(), pairs.end());
             pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
-            std::vector<uint32_t> fresh;
+            std::vector<uint32_t> run;
             for (std::size_t i = 0; i < pairs.size();) {
                 const uint32_t s = pairs[i].first;
-                std::size_t j = i;
-                fresh.clear();
-                for (; j < pairs.size() && pairs[j].first == s; j++) {
-                    if (!slotHas(s, pairs[j].second)) {
-                        fresh.push_back(pairs[j].second);
-                    }
-                }
-                i = j;
-                if (fresh.empty()) continue;
-                if (keyState[s] != YOUNG) demoteLocal(s, L);
-                mergeInto(young[s], fresh);
-                for (uint32_t e : fresh) {
-                    youngFp[s] += setlayout::elemFingerprint(e);
-                    if (needReverse && !fillMode) L.revAdds[(e >> 4) % T].emplace_back(e, s);
-                }
-                lastChange[s] = static_cast<uint32_t>(round);
-                L.tuples += fresh.size();
-                L.youngEntries += fresh.size();
+                run.clear();
+                for (; i < pairs.size() && pairs[i].first == s; i++) run.push_back(pairs[i].second);
+                addKey(s, run.data(), run.data() + run.size());
             }
         };
         runParallel(T, mergeOwned);
@@ -1443,6 +1488,11 @@ public:
         bulkNewMin = n == 0 ? ~std::size_t(0) : n;
     }
 
+    /** Fewest (slot, element) pairs of one owner that a merge buckets by slot instead of sorting (default 65536). */
+    void setCountMin(std::size_t n) {
+        countMin = n;
+    }
+
     /** Misses a thread keeps in a merge before it switches to the rescan path (default 2^20). */
     void setMissCap(std::size_t n) {
         missCap = std::max<std::size_t>(1, n);
@@ -1464,6 +1514,7 @@ private:
         uint64_t keyMask = 0;
         uint64_t payMask = 0;
         bool allPayload = false;
+        bool keyAlt = false;  // PayloadExact with some key columns bound: keys projection `proj` as alternative
     };
 
     /** A frozen set: elements arena[off .. off+size), sorted. Frozen sets are never moved or freed. */
@@ -1501,6 +1552,10 @@ private:
             ri.route = Route::PayloadExact;
             ri.payMask = 0;
             needReverse = true;
+            if (!boundKey.empty()) {
+                ri.keyAlt = true;
+                ri.proj = keys.addProjection(boundKey);
+            }
         } else if (!boundKey.empty()) {
             ri.route = Route::KeyProj;
             ri.proj = keys.addProjection(boundKey);
@@ -2120,6 +2175,7 @@ private:
     double times[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // seconds per phase of mergeFrom and gc
     double roundTimes0[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // times[] at the start of the current mergeFrom
     bool fillMode = false;              // fillFrozen() is running
+    std::size_t countMin = 65536;       // fewest pairs per owner merged by counting sort (setCountMin)
     std::size_t missCap = 1u << 20;     // misses kept per thread before the rescan path (SOUFFLE_SETLAYOUT_MISS_CAP)
     std::size_t roundIn = 0, roundFresh = 0, roundDem = 0;  // last mergeFrom: input, new tuples, demotions (TIMES log)
     double roundMin = 0.5;  // SOUFFLE_SETLAYOUT_ROUND_MIN: smallest round printed with SOUFFLE_SETLAYOUT_TIMES
