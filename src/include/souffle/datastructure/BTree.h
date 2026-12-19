@@ -2498,6 +2498,11 @@ private:
         spareInners.push_back(n);
     }
 
+    /** Bytes of the spare nodes kept by clearKeepNodes() (diagnosis, MemDump.h) */
+    size_type spareBytes() const {
+        return spareLeaves.size() * sizeof(leaf_node) + spareInners.size() * sizeof(inner_node);
+    }
+
     /** Frees the spare nodes (their content is stale: an inner node's children are not its own). */
     void freeSpares() {
         for (leaf_node* l : spareLeaves) {

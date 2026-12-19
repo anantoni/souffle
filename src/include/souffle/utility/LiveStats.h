@@ -70,6 +70,8 @@
 #include <utility>
 #include <vector>
 
+#include "souffle/utility/MemDump.h"
+
 #ifndef _MSC_VER
 #include <dirent.h>
 #include <fcntl.h>
@@ -595,6 +597,7 @@ inline void stratumEnd(const char* name) {
     }
     detail::post(std::move(l), true);
     s.stratum.store("", std::memory_order_relaxed);
+    if (memdump::on()) memdump::dump("stratum_end", name, detail::now(), true);
 }
 
 /** After a swap: the delta relation now holds the tuples new in this iteration (empty deltas
@@ -613,6 +616,7 @@ inline void noteDelta(const char* name, std::size_t n) {
 inline void iterEnd(std::uint64_t iter) {
     auto& s = detail::state();
     s.iteration.store(iter + 1, std::memory_order_relaxed);
+    if (memdump::on()) memdump::dump("iter", s.stratum.load(std::memory_order_relaxed), detail::now(), false);
     std::string delta;
     {
         std::lock_guard<std::mutex> lock(s.serial);

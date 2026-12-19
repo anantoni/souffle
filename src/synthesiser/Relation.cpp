@@ -462,6 +462,17 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
         decl << "}\n";
     }
 
+    // bytes held, for SOUFFLE_MEM_DUMP (souffle/utility/MemDump.h)
+    if (!hasErase) {
+        decl << "void memParts(std::size_t& tree, std::size_t& spare, std::size_t& frz) const {\n";
+        for (std::size_t i = 0; i < numIndexes; i++) {
+            decl << "tree += ind_" << i << ".getMemoryUsage(); spare += ind_" << i << ".spareBytes();\n";
+        }
+        if (frozenLookup) {
+            decl << "frz += frozen.bytes();\n";
+        }
+        decl << "(void)frz;\n}\n";
+    }
     // create a struct storing hints for each btree
     if (dupSet) {
         decl << "souffle::dup::MemberSet<t_tuple> dupSet;\n";

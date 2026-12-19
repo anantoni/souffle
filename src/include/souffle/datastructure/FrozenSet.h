@@ -95,6 +95,11 @@ public:
         state.store(SEALED, std::memory_order_release);
     }
 
+    /** Bytes held by the structure (diagnosis, MemDump.h) */
+    std::size_t bytes() const {
+        return slots.capacity() * sizeof(Tuple) + bits.capacity() * sizeof(std::uint64_t);
+    }
+
     /** The relation may change: forget the structure. Not concurrent with lookups. */
     void drop() {
         state.store(CLOSED, std::memory_order_relaxed);

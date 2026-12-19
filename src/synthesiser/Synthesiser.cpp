@@ -5907,6 +5907,12 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
             body << "liveRels.push_back({" << raw_str(rel->getName()) << ", nullptr, &*" << relName
                  << ", &souffle::live::sizeThunk<std::decay_t<decltype(*" << relName << ")>>});\n";
         }
+        body << "if (souffle::memdump::on()) {\n";
+        for (auto rel : prog.getRelations()) {
+            const std::string relName = getRelationName(*rel);
+            body << "souffle::memdump::add(" << raw_str(rel->getName()) << ", &*" << relName << ");\n";
+        }
+        body << "}\n";
         body << "liveSession = std::make_unique<souffle::live::Session>(outputDirectory, std::move(liveRels), "
              << raw_str(baseName(glb.config().get(""))) << ", getNumThreads()"
              << (glb.config().has("autoplan") ? ", souffle::live::autoplanCounts()" : "") << ");\n";
