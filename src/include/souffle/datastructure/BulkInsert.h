@@ -69,6 +69,31 @@ inline std::size_t minParallelTuples() {
 }
 
 /**
+ * Lane buffers of at least this many MB are freed after their tuples were bucketed, instead of
+ * keeping their capacity for the next round (env SOUFFLE_BULK_RELEASE_MB, default 64; 0: always
+ * keep). A large round otherwise holds a second copy of its tuples in the lanes while the buckets,
+ * runs and trees are built, and keeps it for the rest of the loop.
+ */
+inline std::size_t laneReleaseBytes() {
+    static const std::size_t v = [] {
+        const char* e = std::getenv("SOUFFLE_BULK_RELEASE_MB");
+        const std::size_t mb = e ? static_cast<std::size_t>(std::strtoull(e, nullptr, 10)) : std::size_t(64);
+        return mb == 0 ? ~std::size_t(0) : (mb << 20);
+    }();
+    return v;
+}
+
+/** Empties a lane buffer; frees it if it holds at least laneReleaseBytes(). */
+template <class V>
+void releaseLane(V& v) {
+    if (v.capacity() * sizeof(typename V::value_type) >= laneReleaseBytes()) {
+        V().swap(v);
+    } else {
+        v.clear();
+    }
+}
+
+/**
  * A partitioned insert into an empty master index builds the B-tree bottom-up from the sorted
  * ranges (btree::bulkLoad) instead of inserting tuple by tuple: no locks, no node splits
  * (env SOUFFLE_BULK_LOAD=0: off).
@@ -964,6 +989,32 @@ std::size_t bucketOf(const std::vector<Tuple>& split, const Tuple& x, const Cmp&
             split.begin());
 }
 
+/**
+ * Appends the tuples of src to the buckets mine (one per key range of split). A large src
+ * (env SOUFFLE_BULK_EXACT_MB, default 16; 0: off) is counted per bucket first, so every bucket is
+ * allocated once at its exact size instead of growing by doubling (up to 2x its tuples).
+ */
+template <class Tuple, class Src, class Cmp>
+void bucketAll(std::vector<std::vector<Tuple>>& mine, const Src& src, const std::vector<Tuple>& split, const Cmp& cmp) {
+    static const std::size_t exactBytes = [] {
+        const char* e = std::getenv("SOUFFLE_BULK_EXACT_MB");
+        const std::size_t mb = e ? static_cast<std::size_t>(std::strtoull(e, nullptr, 10)) : std::size_t(16);
+        return mb == 0 ? ~std::size_t(0) : (mb << 20);
+    }();
+    if (src.size() * sizeof(Tuple) >= exactBytes) {
+        std::vector<std::size_t> cnt(mine.size(), 0);
+        for (const Tuple& x : src) {
+            cnt[bucketOf(split, x, cmp)]++;
+        }
+        for (std::size_t b = 0; b < mine.size(); b++) {
+            mine[b].reserve(mine[b].size() + cnt[b]);
+        }
+    }
+    for (const Tuple& x : src) {
+        mine[bucketOf(split, x, cmp)].push_back(x);
+    }
+}
+
 /** Move the p-th bucket of every lane into out (the buckets are released). */
 template <class Tuple>
 void gather(std::vector<Tuple>& out, std::vector<std::vector<std::vector<Tuple>>>& buckets, std::size_t p) {
@@ -1359,7 +1410,7 @@ void serialInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part) {
         run.reserve(n);
         for (auto& l : lanes) {
             run.insert(run.end(), l.v.begin(), l.v.end());
-            l.v.clear();
+            releaseLane(l.v);
         }
     }
     rel.bulkWithIndex(M, [&](auto& ind, const auto& cmp) {
@@ -1511,11 +1562,9 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part, std::siz
                     dedupLane(lanes[l].v, cmp);
                 }
                 auto& mine = buckets[l];
-                for (const Tuple& x : lanes[l].v) {
-                    mine[bucketOf(masterSplit, x, cmp)].push_back(x);
-                }
+                bucketAll(mine, lanes[l].v, masterSplit, cmp);
             });
-            lanes[l].v.clear();
+            releaseLane(lanes[l].v);
         }
         SOUFFLE_BULK_MARK(2)
         // master index: sort each range, insert, keep the tuples that were new
@@ -1571,9 +1620,7 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part, std::siz
                     }
                     rel.bulkWithIndex(k, [&](auto& /* ind */, const auto& cmp) {
                         auto& mine = sbuckets[k][p];
-                        for (const Tuple& x : runs[p].v) {
-                            mine[bucketOf(split[k], x, cmp)].push_back(x);
-                        }
+                        bucketAll(mine, runs[p].v, split[k], cmp);
                     });
                 }
             }
@@ -1786,12 +1833,10 @@ void partitionedInsertTasked(
                 for (std::size_t k = 0; k < K; k++) {
                     rel.bulkWithIndex(k, [&](auto& /* ind */, const auto& cmp) {
                         auto& mine = sbuckets[k][l];
-                        for (const Tuple& x : lanes[l].v) {
-                            mine[bucketOf(split[k], x, cmp)].push_back(x);
-                        }
+                        bucketAll(mine, lanes[l].v, split[k], cmp);
                     });
                 }
-                lanes[l].v.clear();
+                releaseLane(lanes[l].v);
             }
             mark(1);
 #pragma omp taskloop default(shared) num_tasks(boundedTasks(K * P))
@@ -1826,11 +1871,9 @@ void partitionedInsertTasked(
                 dedupLane(lanes[l].v, cmp);
             }
             auto& mine = buckets[l];
-            for (const Tuple& x : lanes[l].v) {
-                mine[bucketOf(masterSplit, x, cmp)].push_back(x);
-            }
+            bucketAll(mine, lanes[l].v, masterSplit, cmp);
         });
-        lanes[l].v.clear();
+        releaseLane(lanes[l].v);
     }
     mark(1);
     if (load) {
@@ -1872,9 +1915,7 @@ void partitionedInsertTasked(
                 }
                 rel.bulkWithIndex(k, [&](auto& /* ind */, const auto& cmp) {
                     auto& mine = sbuckets[k][p];
-                    for (const Tuple& x : runs[p].v) {
-                        mine[bucketOf(split[k], x, cmp)].push_back(x);
-                    }
+                    bucketAll(mine, runs[p].v, split[k], cmp);
                 });
             }
         }
