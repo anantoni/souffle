@@ -57,6 +57,7 @@
 #include <mutex>
 #include <type_traits>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -114,6 +115,40 @@ public:
         count++;
     }
 
+    /**
+     * Insert many ids that are not present, with T threads: grows once (old ids re-placed in
+     * parallel), then places the new (hash, id) pairs of every shard in parallel (slots claimed
+     * by compare-and-swap). No find() may run concurrently.
+     */
+    template <typename HashOf>
+    void bulkInsert(const std::vector<std::vector<std::pair<uint64_t, uint32_t>>>& shards, HashOf&& hashOf,
+            std::size_t T) {
+        std::size_t add = 0;
+        for (const auto& v : shards) add += v.size();
+        if (add == 0) return;
+        std::size_t cap = ids.empty() ? 64 : ids.size();
+        while ((count + add) * 10 > cap * 7) cap *= 2;
+        const int nt = static_cast<int>(std::max<std::size_t>(1, T));
+        if (cap != ids.size()) {
+            std::vector<uint32_t> old;
+            old.swap(ids);
+            ids.assign(cap, NONE);
+            tags.assign(cap, 0);
+            mask = cap - 1;
+            const std::size_t m = old.size();
+#pragma omp parallel for schedule(static, 65536) num_threads(nt)
+            for (std::size_t i = 0; i < m; i++) {
+                if (old[i] != NONE) placeAtomic(hashOf(old[i]), old[i]);
+            }
+        }
+        const std::size_t S = shards.size();
+#pragma omp parallel for schedule(dynamic, 1) num_threads(nt)
+        for (std::size_t sh = 0; sh < S; sh++) {
+            for (const auto& [h, id] : shards[sh]) placeAtomic(h, id);
+        }
+        count += add;
+    }
+
     void clear() {
         ids.clear();
         tags.clear();
@@ -130,6 +165,19 @@ public:
     }
 
 private:
+    void placeAtomic(uint64_t h, uint32_t id) {
+        std::size_t i = h & mask;
+        while (true) {
+            uint32_t expected = NONE;
+            if (ids[i] == NONE && __atomic_compare_exchange_n(&ids[i], &expected, id, false, __ATOMIC_RELAXED,
+                                          __ATOMIC_RELAXED)) {
+                tags[i] = static_cast<uint32_t>(h >> 32);
+                return;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
     void place(uint64_t h, uint32_t id) {
         std::size_t i = h & mask;
         while (ids[i] != NONE) {
@@ -193,6 +241,86 @@ public:
             p.add(*this, id);
         }
         return {id, true};
+    }
+
+    /**
+     * Add the rows rowOf(0..m) that are not present (duplicates among them allowed), with T threads.
+     * New rows get ids n, n+1, ... in an order that depends only on the rows (shard by hash, then
+     * hash and contents), not on T. Projection indexes are updated serially.
+     */
+    template <typename RowOf>
+    void bulkAdd(std::size_t m, RowOf&& rowOf, std::size_t T) {
+        if (m == 0) return;
+        T = std::max<std::size_t>(1, T);
+        const int nt = static_cast<int>(T);
+        constexpr unsigned SB = 10;
+        constexpr std::size_t S = std::size_t(1) << SB;
+        std::vector<uint64_t> hs(m);
+        // per thread chunk, per shard: candidate indices
+        std::vector<std::vector<std::vector<uint32_t>>> byShard(T, std::vector<std::vector<uint32_t>>(S));
+#pragma omp parallel for schedule(static, 1) num_threads(nt)
+        for (std::size_t t = 0; t < T; t++) {
+            const std::size_t b = m * t / T, e = m * (t + 1) / T;
+            auto& mine = byShard[t];
+            for (std::size_t i = b; i < e; i++) {
+                hs[i] = hashValues(rowOf(i), width);
+                mine[hs[i] >> (64 - SB)].push_back(static_cast<uint32_t>(i));
+            }
+        }
+        // per shard: distinct rows not yet present, sorted by (hash, contents)
+        std::vector<std::vector<uint32_t>> fresh(S);
+        auto less = [&](std::size_t a, std::size_t b) {
+            if (hs[a] != hs[b]) return hs[a] < hs[b];
+            return std::memcmp(rowOf(a), rowOf(b), width * sizeof(RamDomain)) < 0;
+        };
+        auto same = [&](std::size_t a, std::size_t b) {
+            return hs[a] == hs[b] && std::memcmp(rowOf(a), rowOf(b), width * sizeof(RamDomain)) == 0;
+        };
+#pragma omp parallel for schedule(dynamic, 1) num_threads(nt)
+        for (std::size_t sh = 0; sh < S; sh++) {
+            std::vector<uint32_t> c;
+            std::size_t k = 0;
+            for (std::size_t t = 0; t < T; t++) k += byShard[t][sh].size();
+            c.reserve(k);
+            for (std::size_t t = 0; t < T; t++) {
+                c.insert(c.end(), byShard[t][sh].begin(), byShard[t][sh].end());
+                std::vector<uint32_t>().swap(byShard[t][sh]);
+            }
+            std::sort(c.begin(), c.end(), less);
+            c.erase(std::unique(c.begin(), c.end(), same), c.end());
+            auto& out = fresh[sh];
+            for (uint32_t i : c) {
+                const RamDomain* v = rowOf(i);
+                if (table.find(hs[i], [&](uint32_t id) {
+                        return std::memcmp(row(id), v, width * sizeof(RamDomain)) == 0;
+                    }) == IdTable::NONE) {
+                    out.push_back(i);
+                }
+            }
+        }
+        std::vector<std::size_t> base(S + 1, 0);
+        for (std::size_t sh = 0; sh < S; sh++) base[sh + 1] = base[sh] + fresh[sh].size();
+        const std::size_t total = base[S];
+        if (total == 0) return;
+        const std::size_t n0 = n;
+        vals.resize((n0 + total) * width);
+        std::vector<std::vector<std::pair<uint64_t, uint32_t>>> entries(S);
+#pragma omp parallel for schedule(dynamic, 1) num_threads(nt)
+        for (std::size_t sh = 0; sh < S; sh++) {
+            auto& en = entries[sh];
+            en.reserve(fresh[sh].size());
+            for (std::size_t j = 0; j < fresh[sh].size(); j++) {
+                const std::size_t i = fresh[sh][j];
+                const auto id = static_cast<uint32_t>(n0 + base[sh] + j);
+                std::memcpy(&vals[static_cast<std::size_t>(id) * width], rowOf(i), width * sizeof(RamDomain));
+                en.emplace_back(hs[i], id);
+            }
+        }
+        n = n0 + total;
+        table.bulkInsert(entries, [&](uint32_t i) { return hashValues(row(i), width); }, T);
+        for (auto& p : projections) {
+            for (std::size_t id = n0; id < n; id++) p.add(*this, static_cast<uint32_t>(id));
+        }
     }
 
     /** Add a projection index on the given columns (0-based within the row); returns its number. */
@@ -332,6 +460,10 @@ public:
         if (const char* m = std::getenv("SOUFFLE_SETLAYOUT_MIN_RATIO")) minRatio = std::strtod(m, nullptr);
         if (const char* d = std::getenv("SOUFFLE_SETLAYOUT_STALE_DIV")) staleDiv = std::max(1ul, std::strtoul(d, nullptr, 10));
         if (const char* m = std::getenv("SOUFFLE_SETLAYOUT_PAR_MIN")) parMin = std::strtoul(m, nullptr, 10);
+        if (const char* m = std::getenv("SOUFFLE_SETLAYOUT_BULK_MIN")) {
+            bulkNewMin = std::strtoul(m, nullptr, 10);
+            if (bulkNewMin == 0) bulkNewMin = ~std::size_t(0);
+        }
         if (const char* p = std::getenv("SOUFFLE_SETLAYOUT_POLICY")) {
             std::string ps(p);
             policy = ps == "sticky" ? Policy::Sticky : ps == "double" ? Policy::Double : Policy::Fixed;
@@ -823,7 +955,51 @@ public:
         forEachPart(src, T, lookup);
         tock(0);
 
-        // 2. create the new keys and elements (serial: the hash tables grow)
+        // 2. create the new keys and elements: in parallel for many misses (RowStore::bulkAdd),
+        // else serially (the hash tables grow)
+        std::size_t nMiss = 0;
+        for (const auto& m : misses) nMiss += m.size();
+        if (T > 1 && nMiss >= bulkNewMin && nMiss < (std::size_t(1) << 32)) {
+            const std::size_t kw = keyCols.size(), pw = payCols.size();
+            std::vector<std::size_t> off(T + 1, 0);
+            for (std::size_t t = 0; t < T; t++) off[t + 1] = off[t] + misses[t].size();
+            std::vector<RamDomain> kvRows(nMiss * kw), pvRows(nMiss * pw);
+            runParallel(T, [&](std::size_t t) {
+                RamDomain kv[Arity];
+                RamDomain pv[Arity];
+                for (std::size_t j = 0; j < misses[t].size(); j++) {
+                    splitTuple(misses[t][j], kv, pv);
+                    std::copy(kv, kv + kw, &kvRows[(off[t] + j) * kw]);
+                    std::copy(pv, pv + pw, &pvRows[(off[t] + j) * pw]);
+                }
+                std::vector<t_tuple>().swap(misses[t]);
+            });
+            const std::size_t k0 = keys.rows();
+            keys.bulkAdd(nMiss, [&](std::size_t i) { return &kvRows[i * kw]; }, T);
+            const std::size_t k1 = keys.rows();
+            keyState.resize(k1, YOUNG);
+            young.resize(k1);
+            youngFp.resize(k1, 0);
+            lastChange.resize(k1, static_cast<uint32_t>(round));
+            demotes.resize(k1, 0);
+            youngGen.resize(k1, 0);
+            for (std::size_t sl = k0; sl < k1; sl++) youngSlots.push_back(static_cast<uint32_t>(sl));
+            const std::size_t e0 = elems.rows();
+            elems.bulkAdd(nMiss, [&](std::size_t i) { return &pvRows[i * pw]; }, T);
+            const std::size_t e1 = elems.rows();
+            if (needReverse) {
+                revOld.resize(e1);
+                revYoung.resize(e1);
+                for (std::size_t e = e0; e < e1; e++) elemIds.push_back(static_cast<uint32_t>(e));
+            }
+            runParallel(T, [&](std::size_t t) {
+                for (std::size_t j = 0; j < off[t + 1] - off[t]; j++) {
+                    const uint32_t sl = keys.find(&kvRows[(off[t] + j) * kw]);
+                    const uint32_t e = elems.find(&pvRows[(off[t] + j) * pw]);
+                    parts[t][(sl >> 6) % T].emplace_back(sl, e);
+                }
+            });
+        }
         for (auto& m : misses) {
             RamDomain kv[Arity];
             RamDomain pv[Arity];
@@ -1128,6 +1304,11 @@ public:
         policy = p;
     }
 
+    /** Fewest misses / promotions handled by the parallel bulk paths (SOUFFLE_SETLAYOUT_BULK_MIN; 0: never). */
+    void setBulkMin(std::size_t n) {
+        bulkNewMin = n == 0 ? ~std::size_t(0) : n;
+    }
+
     /** Smallest merge that runs in parallel (default 4096, env SOUFFLE_SETLAYOUT_PAR_MIN). */
     void setParMin(std::size_t n) {
         parMin = n;
@@ -1369,15 +1550,20 @@ private:
     void gc() {
         tick();
         std::vector<uint32_t> stillYoung;
-        std::size_t promoted = 0;
+        std::vector<uint32_t> due;
         for (uint32_t s : youngSlots) {
             // merges since the last change of s (round was already advanced)
             if (round - 1 - lastChange[s] < requiredAge(s)) {
                 stillYoung.push_back(s);
-                continue;
+            } else {
+                due.push_back(s);
             }
-            promote(s);
-            promoted++;
+        }
+        const std::size_t T = mergeThreads(due.size());
+        if (T > 1 && due.size() >= bulkNewMin) {
+            promoteMany(due, T);
+        } else {
+            for (uint32_t s : due) promote(s);
         }
         youngSlots.swap(stillYoung);
         tock(5);
@@ -1467,6 +1653,135 @@ private:
         }
     }
 
+    /**
+     * promote() of every slot in due, with T threads. Slots are sharded by the hash of their
+     * fingerprint, so equal sets (and the existing set a slot may reuse) fall in one shard: each
+     * shard decides serially, reading the intern table, which only changes afterwards. New sets
+     * get ids and arena space by shard (prefix sums), then the intern table and the reverse index
+     * are filled in parallel.
+     */
+    void promoteMany(const std::vector<uint32_t>& due, std::size_t T) {
+        constexpr unsigned SB = 10;
+        constexpr std::size_t S = std::size_t(1) << SB;
+        const int nt = static_cast<int>(T);
+        std::vector<std::vector<uint32_t>> byShard(S);
+        for (uint32_t s : due) byShard[setlayout::mix64(youngFp[s]) >> (64 - SB)].push_back(s);
+        // per shard: target of each slot (existing set id, or NONE - 1 - local index of a new set),
+        // representative slot of each new set
+        std::vector<std::vector<uint32_t>> target(S);
+        std::vector<std::vector<uint32_t>> newRep(S);
+        std::vector<std::size_t> newEntries(S, 0);
+#pragma omp parallel for schedule(dynamic, 1) num_threads(nt)
+        for (std::size_t sh = 0; sh < S; sh++) {
+            auto& tg = target[sh];
+            auto& reps = newRep[sh];
+            std::unordered_multimap<uint64_t, uint32_t> local;  // fingerprint -> index in reps
+            tg.reserve(byShard[sh].size());
+            for (uint32_t s : byShard[sh]) {
+                const std::vector<uint32_t>& v = young[s];
+                const uint64_t fp = youngFp[s];
+                uint32_t sid = intern.find(setlayout::mix64(fp), [&](uint32_t id) {
+                    return sets[id].fp == fp && sets[id].size == v.size() &&
+                           std::equal(v.begin(), v.end(), arena.begin() + sets[id].off);
+                });
+                if (sid == NONE) {
+                    std::size_t k = reps.size();
+                    auto [lb, ub] = local.equal_range(fp);
+                    for (auto it = lb; it != ub; ++it) {
+                        if (young[reps[it->second]] == v) {
+                            k = it->second;
+                            break;
+                        }
+                    }
+                    if (k == reps.size()) {
+                        local.emplace(fp, static_cast<uint32_t>(k));
+                        reps.push_back(s);
+                        newEntries[sh] += v.size();
+                    }
+                    sid = static_cast<uint32_t>(NONE - 1 - k);
+                }
+                tg.push_back(sid);
+            }
+        }
+        std::vector<std::size_t> sidBase(S + 1, 0), arenaBase(S + 1, 0);
+        for (std::size_t sh = 0; sh < S; sh++) {
+            sidBase[sh + 1] = sidBase[sh] + newRep[sh].size();
+            arenaBase[sh + 1] = arenaBase[sh] + newEntries[sh];
+        }
+        const std::size_t sid0 = sets.size(), arena0 = arena.size();
+        sets.resize(sid0 + sidBase[S]);
+        arena.resize(arena0 + arenaBase[S]);
+        std::vector<std::vector<std::pair<uint64_t, uint32_t>>> internAdd(S);
+        // reverse index additions (element, set) by element owner e % T, per shard
+        std::vector<std::vector<std::vector<std::pair<uint32_t, uint32_t>>>> revAdd(
+                needReverse ? S : 0, std::vector<std::vector<std::pair<uint32_t, uint32_t>>>(T));
+        struct Acc {
+            std::size_t created = 0, hits = 0, stale = 0, entries = 0, revived = 0;
+        };
+        std::vector<Acc> acc(S);
+#pragma omp parallel for schedule(dynamic, 1) num_threads(nt)
+        for (std::size_t sh = 0; sh < S; sh++) {
+            Acc& a = acc[sh];
+            std::size_t off = arena0 + arenaBase[sh];
+            for (std::size_t k = 0; k < newRep[sh].size(); k++) {
+                const uint32_t rep = newRep[sh][k];
+                const std::vector<uint32_t>& v = young[rep];
+                const auto sid = static_cast<uint32_t>(sid0 + sidBase[sh] + k);
+                FrozenSet& st = sets[sid];
+                st.off = off;
+                st.size = static_cast<uint32_t>(v.size());
+                st.fp = youngFp[rep];
+                std::copy(v.begin(), v.end(), arena.begin() + off);
+                off += v.size();
+                internAdd[sh].emplace_back(setlayout::mix64(st.fp), sid);
+                if (needReverse) {
+                    for (uint32_t e : v) revAdd[sh][e % T].emplace_back(e, sid);
+                }
+                a.created++;
+            }
+            for (std::size_t i = 0; i < byShard[sh].size(); i++) {
+                const uint32_t s = byShard[sh][i];
+                uint32_t sid = target[sh][i];
+                if (sid >= NONE - 1 - newRep[sh].size() && sid != NONE) {
+                    sid = static_cast<uint32_t>(sid0 + sidBase[sh] + (NONE - 1 - sid));
+                } else {
+                    a.hits++;
+                    if (sets[sid].refs == 0) a.revived += sets[sid].size;  // a dead set comes back
+                }
+                FrozenSet& st = sets[sid];
+                st.refs++;
+                const std::size_t sz = young[s].size();
+                if (needReverse) {
+                    st.keys.push_back(s);
+                    a.stale += sz;
+                }
+                keyState[s] = sid;
+                a.entries += sz;
+                std::vector<uint32_t>().swap(young[s]);
+                youngFp[s] = 0;
+            }
+        }
+        // the hits above are counted per slot that reused an existing set; new-set slots other
+        // than the representative are hits on the set created in this pass (as promote() counts)
+        for (std::size_t sh = 0; sh < S; sh++) {
+            const Acc& a = acc[sh];
+            stats.setsCreated += a.created;
+            stats.internHits += a.hits + (byShard[sh].size() - a.hits - a.created);
+            stats.promotions += byShard[sh].size();
+            deadEntries -= a.revived;
+            staleYoung += a.stale;
+            youngEntries -= a.entries;
+        }
+        intern.bulkInsert(internAdd, [&](uint32_t id) { return setlayout::mix64(sets[id].fp); }, T);
+        if (needReverse) {
+            runParallel(T, [&](std::size_t owner) {
+                for (std::size_t sh = 0; sh < S; sh++) {
+                    for (auto [e, sid] : revAdd[sh][owner]) revOld[e].push_back(sid);
+                }
+            });
+        }
+    }
+
     void promote(uint32_t s) {
         std::vector<uint32_t>& v = young[s];
         const uint64_t fp = youngFp[s];
@@ -1546,6 +1861,9 @@ private:
     std::size_t round = 0;
     std::size_t age = 8;
     std::size_t parMin = 4096;
+    // fewest new-key/element misses (mergeFrom step 2) and promotions (gc) handled in parallel
+    // (env SOUFFLE_SETLAYOUT_BULK_MIN, default 65536; 0: always serial)
+    std::size_t bulkNewMin = 65536;
     bool timesOn = false;
     std::string verdictPath;      // SOUFFLE_SETLAYOUT_VERDICT: append sample and final verdicts here
     std::size_t sampleRound = 32;  // SOUFFLE_SETLAYOUT_SAMPLE_ROUND

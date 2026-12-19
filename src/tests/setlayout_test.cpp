@@ -130,12 +130,14 @@ TEST(SetLayout, RoundsAgainstStdSet) {
     std::size_t freedTotal = 0;
     for (auto policy : {Rel::Policy::Fixed, Rel::Policy::Sticky, Rel::Policy::Double})
     for (std::size_t parMin : {100000, 0})
+    for (std::size_t bulkMin : {0, 1})
     for (std::size_t age : {0, 1, 2, 5}) {
         std::mt19937 rng(static_cast<unsigned>(age + 7));
         Rel rel("test", {2, 3}, allMasks());
         rel.setAge(age);
         rel.setPolicy(policy);
         rel.setParMin(parMin);  // 0: every merge runs in parallel
+        rel.setBulkMin(bulkMin);  // 1: new keys/elements and promotions by the parallel bulk paths
         rel.setStaleMin(age == 1 ? 0 : 65536);  // age 1: compact the reverse lists eagerly
         std::set<t_tuple> expected;
         // a non-recursive start: single inserts
