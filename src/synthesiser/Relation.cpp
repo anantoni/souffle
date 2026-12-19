@@ -228,8 +228,10 @@ bool DirectRelation::computeHybrid() const {
         }
     }
     const bool ok = orders >= minOrders && eqOnly;
+    // which candidates are switchable: on stderr with SOUFFLE_SETLAYOUT_ADAPTIVE_LOG (compile time)
     static std::set<std::string> told;
-    if (told.insert(relation.getName()).second) {
+    static const bool tell = std::getenv("SOUFFLE_SETLAYOUT_ADAPTIVE_LOG") != nullptr;
+    if (tell && told.insert(relation.getName()).second) {
         std::cerr << "adaptive-setlayout: " << relation.getName() << " index orders " << orders
                   << (ok ? std::string(" -> switchable")
                          : eqOnly ? " -> stays B-tree (fewer than " + std::to_string(minOrders) + " orders)"

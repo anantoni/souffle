@@ -1,4 +1,5 @@
 .pragma "auto-setlayout" ""
+.pragma "auto-setlayout-static" ""
 // --auto-setlayout (docs/set-layout.md): the same program as evaluation/setlayout without qualifiers;
 // the compiler picks the set-layout relations and keys from the rule text.
 // Both must give the same outputs. The rules exercise every kind of search:
