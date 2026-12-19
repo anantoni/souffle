@@ -69,6 +69,11 @@ bool AutoSetLayoutTransformer::transform(TranslationUnit& translationUnit) {
     auto& ioType = translationUnit.getAnalysis<analysis::IOTypeAnalysis>();
     const auto& cfg = translationUnit.global().config();
     const bool adaptive = !cfg.has("auto-setlayout-static");
+    // report the choice only when asked for (option, pragma or the debug variable); the
+    // default-on adaptive choice is silent
+    const bool report = cfg.state("auto-setlayout") == MainConfig::State::set ||
+                        cfg.has("auto-setlayout-static") ||
+                        std::getenv("SOUFFLE_AUTO_SETLAYOUT_DEBUG") != nullptr;
     std::set<std::string> rejected;
     if (cfg.has("auto-setlayout-verdicts")) {
         rejected = readRejected(cfg.get("auto-setlayout-verdicts"));
@@ -184,11 +189,11 @@ bool AutoSetLayoutTransformer::transform(TranslationUnit& translationUnit) {
             if (adaptive) {
                 // stays a B-tree; the synthesiser makes it switchable (adaptive set layout) when set
                 // layout would replace a second index order, and the run switches it when it grows
-                std::cerr << "auto-setlayout: " << name << " candidate keys (" << join(keys, ", ")
+                if (report) std::cerr << "auto-setlayout: " << name << " candidate keys (" << join(keys, ", ")
                           << ") payload (" << join(pay, ", ") << ")\n";
             } else {
                 rel->setRepresentation(RelationRepresentation::SETLAYOUT);
-                std::cerr << "auto-setlayout: " << name << " keys (" << join(keys, ", ") << ") payload ("
+                if (report) std::cerr << "auto-setlayout: " << name << " keys (" << join(keys, ", ") << ") payload ("
                           << join(pay, ", ") << ")\n";
             }
             changed = true;

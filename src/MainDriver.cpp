@@ -572,7 +572,8 @@ Own<ast::transform::PipelineTransformer> astTransformationPipeline(Global& glb) 
             mk<ast::transform::AddNullariesToAtomlessAggregatesTransformer>(),
             mk<ast::transform::ExecutionPlanChecker>(), std::move(provenancePipeline),
             mk<ast::transform::ConditionalTransformer>(
-                    glb.config().has("auto-setlayout") && !glb.config().has("provenance"),
+                    glb.config().has("auto-setlayout") && !glb.config().has("no-auto-setlayout") &&
+                            !glb.config().has("provenance"),
                     mk<ast::transform::AutoSetLayoutTransformer>()),
             mk<ast::transform::IOAttributesTransformer>());
     // clang-format on
@@ -720,7 +721,11 @@ std::vector<MainOption> getMainOptions() {
           "by key-range partitions."},
       {"auto-setlayout", nextOptChar++, "", "", false,
           "Compiled programs: store recursive relations whose rules pass some columns through "
-          "unchanged as set layout (keys -> shared sets), keys chosen from the rule text."},
+          "unchanged as set layout (keys -> shared sets), keys chosen from the rule text (on by "
+          "default; --no-auto-setlayout turns it off)."},
+      {"no-auto-setlayout", nextOptChar++, "", "", false,
+          "Compiled programs: no automatic set layout (every relation keeps its declared "
+          "representation)."},
       {"auto-setlayout-verdicts", nextOptChar++, "FILE", "", false,
           "With --auto-setlayout: skip relations rejected in <FILE> (written by a run with "
           "SOUFFLE_SETLAYOUT_VERDICT=<FILE>)."},
@@ -919,7 +924,8 @@ int main(Global& glb, const char* souffle_executable) {
         // Defaults of this release (docs/defaults.md): features measured as wins are on unless
         // switched off. They are defaults, not explicit settings, so pragmas may still change them.
         for (const auto& [feature, off] : {std::pair<const char*, const char*>{"autoplan", "no-autoplan"},
-                     {"parallel-merge", "no-parallel-merge"}}) {
+                     {"parallel-merge", "no-parallel-merge"},
+                     {"auto-setlayout", "no-auto-setlayout"}}) {
             if (glb.config().state(feature) == MainConfig::State::set && glb.config().has(off)) {
                 throw std::runtime_error(
                         std::string("--") + feature + " and --" + off + " cannot be used together.");

@@ -47,7 +47,8 @@ entries).
 
 ### Automatic choice (`--auto-setlayout`)
 
-`--auto-setlayout` (or `.pragma "auto-setlayout" ""`) marks relations itself;
+`--auto-setlayout` (or `.pragma "auto-setlayout" ""`; on by default since release23,
+`--no-auto-setlayout` turns it off, docs/defaults.md) marks relations itself;
 relations with an explicit representation are left alone. It runs after the
 AST transformations (ast/transform/AutoSetLayout.cpp).
 

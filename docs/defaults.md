@@ -1,9 +1,21 @@
-# Defaults of this fork (release1 to release4)
+# Defaults of this fork (release1 to release23)
 
 Everything that was measured as a win is on by default. Each feature keeps an off-switch.
 Plain `souffle -jN -o prog program.dl` gives the configuration all our adopted numbers were
 measured with (it used to need `--parallel-merge --autoplan` when compiling and
 `--io-jobs=N` when running).
+
+## Changed in release23
+
+| feature | default | off-switch |
+|---|---|---|
+| automatic set layout, adaptive choice (docs/set-layout.md, "Adaptive choice"), compiled programs: candidate relations whose B-tree needs two or more index orders start as B-trees and switch to set layout at run time past `SOUFFLE_SETLAYOUT_SWITCH_GB` | on | `--no-auto-setlayout` (or `.pragma "no-auto-setlayout" ""`); run time `SOUFFLE_SETLAYOUT_SWITCH_GB=off` keeps every relation a B-tree |
+
+`--auto-setlayout` is still accepted. The default choice prints nothing; `--auto-setlayout` given
+explicitly (option or pragma), `--auto-setlayout-static`, or `SOUFFLE_AUTO_SETLAYOUT_DEBUG` print
+the chosen relations and keys on stderr as before. Measured on Doop kafka C-ci-nout: 16T -17%
+wall, 64T -13%, peak 204 -> 141 GB; spring, eclipse, lucene, xalan within 2% (same-branch pairs,
+section "Adaptive choice: cheaper rounds" of docs/set-layout.md).
 
 ## Changed in release4
 
@@ -56,5 +68,5 @@ docs/parallel-io.md and docs/parallel-eval.md.
 
 ## Off by default (experimental)
 
-`--auto-setlayout`, `--probe-memo`, `--adaptive-join`, `--autoplan-userplans`,
+`--auto-setlayout-static`, `--probe-memo`, `--adaptive-join`, `--autoplan-userplans`,
 `SOUFFLE_IO_INSERT=parallel`, `SOUFFLE_BATCH_SKIP_IN_QUERY=1`.
