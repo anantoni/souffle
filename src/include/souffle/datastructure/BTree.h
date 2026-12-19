@@ -2466,6 +2466,11 @@ public:
         count.store(0, std::memory_order_relaxed);
     }
 
+    /** Bytes of the spare nodes kept by clearKeepNodes() (diagnosis, MemDump.h) */
+    size_type spareBytes() const {
+        return spareLeaves.size() * sizeof(leaf_node) + spareInners.size() * sizeof(inner_node);
+    }
+
     static bool nodeReuseOn() {
         static const bool on = [] {
             const char* e = std::getenv("SOUFFLE_NODE_REUSE");
@@ -2496,11 +2501,6 @@ private:
             }
         }
         spareInners.push_back(n);
-    }
-
-    /** Bytes of the spare nodes kept by clearKeepNodes() (diagnosis, MemDump.h) */
-    size_type spareBytes() const {
-        return spareLeaves.size() * sizeof(leaf_node) + spareInners.size() * sizeof(inner_node);
     }
 
     /** Frees the spare nodes (their content is stale: an inner node's children are not its own). */
