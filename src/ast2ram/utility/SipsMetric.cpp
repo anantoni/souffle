@@ -35,6 +35,8 @@
 #include "ram/UnsignedConstant.h"
 #include "souffle/utility/SubsetCache.h"
 #include <cmath>
+#include <cstdlib>
+#include <iostream>
 #include <limits>
 #include <numeric>
 #include <unordered_set>
@@ -70,10 +72,31 @@ std::vector<std::size_t> StaticSipsMetric::getReorderingWithFirst(
         if (numAdded == 0 && first < atoms.size()) {
             minIdx = first;
         } else {
-            const auto& costs = evaluateCosts(atoms, bindingStore, atomNames);
+            auto costs = evaluateCosts(atoms, bindingStore, atomNames);
             assert(atoms.size() == costs.size() && "each atom should have exactly one cost");
             minIdx = static_cast<std::size_t>(
                     std::distance(costs.begin(), std::min_element(costs.begin(), costs.end())));
+            // Non-recursive rules: never join an atom that shares no bound variable with the atoms
+            // already placed (a cross product) while an atom that does share one is left.
+            // Recursive rules keep the plain metric (autoplan and delta-first order those).
+            if (sccAtoms.empty() && numAdded > 0 && avoidsCrossProducts() &&
+                    !isConnected(atoms[minIdx], bindingStore)) {
+                std::size_t best = atoms.size();
+                for (std::size_t i = 0; i < atoms.size(); i++) {
+                    if (atoms[i] != nullptr && isConnected(atoms[i], bindingStore) &&
+                            (best == atoms.size() || costs[i] < costs[best])) {
+                        best = i;
+                    }
+                }
+                if (best != atoms.size()) {
+                    if (std::getenv("SOUFFLE_SIPS_REPORT") != nullptr) {
+                        std::cerr << "sips: no cross product: atom " << (best + 1) << " before "
+                                  << (minIdx + 1) << " at step " << (numAdded + 1) << " in "
+                                  << clause->getSrcLoc() << ": " << *clause << std::endl;
+                    }
+                    minIdx = best;
+                }
+            }
         }
         const auto* nextAtom = atoms[minIdx];
         assert(nextAtom != nullptr && "nullptr atoms should have maximal cost");
@@ -91,6 +114,16 @@ std::vector<std::size_t> StaticSipsMetric::getReorderingWithFirst(
     }
 
     return newOrder;
+}
+
+bool StaticSipsMetric::isConnected(const Atom* atom, const BindingStore& bindingStore) {
+    // fully bound (a filter, includes nullary atoms) or shares at least one bound variable
+    if (bindingStore.numBoundArguments(atom) == atom->getArity()) {
+        return true;
+    }
+    bool shares = false;
+    visit(*atom, [&](const Variable& var) { shares = shares || bindingStore.isBound(var.getName()); });
+    return shares;
 }
 
 SelingerProfileSipsMetric::SelingerProfileSipsMetric(const TranslationUnit& tu) : SipsMetric(tu) {
