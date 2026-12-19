@@ -461,6 +461,7 @@ public:
         if (const char* d = std::getenv("SOUFFLE_SETLAYOUT_STALE_DIV")) staleDiv = std::max(1ul, std::strtoul(d, nullptr, 10));
         if (const char* m = std::getenv("SOUFFLE_SETLAYOUT_PAR_MIN")) parMin = std::strtoul(m, nullptr, 10);
         if (const char* m = std::getenv("SOUFFLE_SETLAYOUT_ROUND_MIN")) roundMin = std::strtod(m, nullptr);
+        if (const char* m = std::getenv("SOUFFLE_SETLAYOUT_MISS_CAP")) missCap = std::max(1ul, std::strtoul(m, nullptr, 10));
         if (const char* m = std::getenv("SOUFFLE_SETLAYOUT_BULK_MIN")) {
             bulkNewMin = std::strtoul(m, nullptr, 10);
             if (bulkNewMin == 0) bulkNewMin = ~std::size_t(0);
@@ -491,10 +492,13 @@ public:
 
     // ------------------------------------------------------------------ ranges
 
+    /** A key's elements: one sorted run, or two disjoint sorted runs (a young key on a frozen base). */
     struct Entry {
         uint32_t slot;
         const uint32_t* b;
         const uint32_t* e;
+        const uint32_t* b2 = nullptr;
+        const uint32_t* e2 = nullptr;
     };
 
     /**
@@ -550,10 +554,13 @@ public:
         const uint32_t* list = nullptr;
         bool unitsOuter = false;
         Entry one{0, nullptr, nullptr};
+        uint32_t probe = NONE;  // SlotList with all payload columns bound: the one element to find per key
         bool atEnd = true;
         uint32_t slot = 0;
         const uint32_t* cur = nullptr;
         const uint32_t* end = nullptr;
+        const uint32_t* cur2 = nullptr;  // second run of the key (young key on a frozen base)
+        const uint32_t* end2 = nullptr;
         t_tuple bound{};       // filter values (equality columns of mask)
         uint64_t keyMask = 0;  // bit j: key column j must equal bound
         uint64_t payMask = 0;  // bit j: payload column j must equal bound
@@ -607,19 +614,37 @@ public:
 
         /** Load the entry at the current (valid) position; false if it fails the key filter. */
         bool load() {
+            cur2 = end2 = nullptr;
             switch (mode) {
                 case Mode::Interval:
                     slot = static_cast<uint32_t>(i);
-                    rel->span(slot, cur, end);
+                    rel->span2(slot, cur, end, cur2, end2);
                     break;
                 case Mode::SlotList:
                     slot = list[i];
-                    rel->span(slot, cur, end);
+                    rel->span2(slot, cur, end, cur2, end2);
+                    if (probe != NONE) {
+                        // binary search the element instead of filtering the whole set
+                        const uint32_t* p = std::lower_bound(cur, end, probe);
+                        if (p != end && *p == probe) {
+                            cur = p;
+                            end = p + 1;
+                            cur2 = end2 = nullptr;
+                        } else {
+                            p = std::lower_bound(cur2, end2, probe);
+                            if (p == end2 || *p != probe) return false;
+                            cur = p;
+                            end = p + 1;
+                            cur2 = end2 = nullptr;
+                        }
+                    }
                     break;
                 case Mode::Single:
                     slot = one.slot;
                     cur = one.b;
                     end = one.e;
+                    cur2 = one.b2;
+                    end2 = one.e2;
                     break;
                 case Mode::Holders: {
                     const uint32_t e = holderElem();
@@ -627,7 +652,7 @@ public:
                     if (ui < ro.size()) {
                         const uint32_t sid = ro[ui];
                         slot = rel->sets[sid].keys[pi];
-                        if (rel->keyState[slot] != sid) return false;  // stale: the key left the set
+                        if (!rel->holdsBase(slot, sid)) return false;  // stale: the key left the set
                     } else {
                         const YRef y = rel->revYoung[e][pi];
                         if (rel->keyState[y.s] != YOUNG || rel->youngGen[y.s] != y.gen) return false;  // stale
@@ -671,6 +696,7 @@ public:
             }
             atEnd = true;
             cur = end = nullptr;
+            cur2 = end2 = nullptr;
         }
 
         /** Move to the first matching tuple at or after the current element. */
@@ -679,6 +705,12 @@ public:
                 while (cur != end) {
                     if (elemMatches(*cur)) return;
                     ++cur;
+                }
+                if (cur2 != end2) {
+                    cur = cur2;
+                    end = end2;
+                    cur2 = end2 = nullptr;
+                    continue;
                 }
                 step();
                 findEntry();
@@ -733,6 +765,7 @@ public:
         const uint32_t* list = nullptr;
         bool unitsOuter = false;
         Entry one{0, nullptr, nullptr};
+        uint32_t probe = NONE;
         t_tuple bound{};
         uint64_t keyMask = 0;
         uint64_t payMask = 0;
@@ -746,6 +779,7 @@ public:
             it.list = list;
             it.unitsOuter = unitsOuter;
             it.one = one;
+            it.probe = probe;
             it.to = to;
             it.bound = bound;
             it.keyMask = keyMask;
@@ -772,10 +806,7 @@ public:
         if (s == NONE) return false;
         uint32_t e = elems.find(pv);
         if (e == NONE) return false;
-        const uint32_t* b;
-        const uint32_t* en;
-        span(s, b, en);
-        return std::binary_search(b, en, e);
+        return slotHas(s, e);
     }
 
     /** All tuples. */
@@ -807,14 +838,22 @@ public:
                 uint32_t s = keys.find(kv);
                 if (s != NONE) {
                     Entry en{s, nullptr, nullptr};
-                    span(s, en.b, en.e);
+                    span2(s, en.b, en.e, en.b2, en.e2);
                     if (ri.allPayload) {
-                        // exact tuple: binary search the element
+                        // exact tuple: binary search the element (in both runs)
                         uint32_t e = elems.find(pv);
-                        const uint32_t* p = e == NONE ? en.e : std::lower_bound(en.b, en.e, e);
-                        if (p != en.e && *p == e) {
-                            r.one = Entry{s, p, p + 1};
-                            r.to = 1;
+                        if (e != NONE) {
+                            const uint32_t* p = std::lower_bound(en.b, en.e, e);
+                            if (p != en.e && *p == e) {
+                                r.one = Entry{s, p, p + 1};
+                                r.to = 1;
+                            } else if (en.b2 != en.e2) {
+                                p = std::lower_bound(en.b2, en.e2, e);
+                                if (p != en.e2 && *p == e) {
+                                    r.one = Entry{s, p, p + 1};
+                                    r.to = 1;
+                                }
+                            }
                         }
                     } else {
                         r.one = en;
@@ -827,6 +866,12 @@ public:
                 r.mode = Mode::SlotList;
                 r.keyMask = ri.keyMask;
                 r.payMask = ri.payMask;
+                if (ri.allPayload) {
+                    // the element is known: per key of the group, a binary search for it
+                    r.probe = elems.find(pv);
+                    r.payMask = 0;
+                    if (r.probe == NONE) return r;  // empty
+                }
                 if (const auto* g = keys.lookupProjection(ri.proj, kv)) {
                     r.list = g->data();
                     r.to = g->size();
@@ -907,13 +952,8 @@ public:
         splitTuple(t, kv, pv);
         uint32_t s = keySlot(kv);
         uint32_t e = elemId(pv);
-        if (keyState[s] != YOUNG) {
-            const uint32_t* b;
-            const uint32_t* en;
-            setSpan(keyState[s], b, en);
-            if (std::binary_search(b, en, e)) return false;
-            demote(s);
-        }
+        if (slotHas(s, e)) return false;
+        if (keyState[s] != YOUNG) demote(s);
         auto& v = young[s];
         auto it = std::lower_bound(v.begin(), v.end(), e);
         if (it != v.end() && *it == e) return false;
@@ -931,7 +971,20 @@ public:
         mergeFromAll(src);
     }
 
-    /** mergeFrom() of the union of several sources, as one round (the switch of Hybrid.h). */
+    /**
+     * Fill an empty relation from several sources (the switch of Hybrid.h) and freeze every key
+     * in the same round: no young reverse entries are made for the fill, and later changes go to
+     * young parts on top of the frozen sets (cheap demotion), instead of all keys staying young,
+     * each with its own full vector and reverse entries, for `age` rounds.
+     */
+    template <typename... Srcs>
+    void fillFrozen(const Srcs&... srcs) {
+        fillMode = gcOn && numTuples == 0 && keys.rows() == 0;
+        mergeFromAll(srcs...);
+        fillMode = false;
+    }
+
+    /** mergeFrom() of the union of several sources, as one round. */
     template <typename... Srcs>
     void mergeFromAll(const Srcs&... srcs) {
         const std::size_t T = mergeThreads((static_cast<std::size_t>(srcs.size()) + ...));
@@ -939,8 +992,23 @@ public:
         // (blocks of 64 slots, (slot / 64) % T, so owners do not share cache lines)
         std::vector<std::vector<std::vector<std::pair<uint32_t, uint32_t>>>> parts(
                 T, std::vector<std::vector<std::pair<uint32_t, uint32_t>>>(T));
-        // tuples whose key or element is new: created serially below
+        // tuples whose key or element is new: kept (up to missCap per thread) and created below
         std::vector<std::vector<t_tuple>> misses(T);
+        // past missCap a thread stops keeping misses: their keys and elements go straight into
+        // thread-local stores, and after the new rows are created the sources are scanned again
+        // for the tuples with a new key or element (no copy of a mostly-new source, e.g. the switch)
+        const std::size_t kw = keyCols.size(), pw = payCols.size();
+        std::vector<RowStore> lk, le;
+        if (T > 1) {
+            lk.reserve(T);
+            le.reserve(T);
+            for (std::size_t t = 0; t < T; t++) {
+                lk.emplace_back(kw);
+                le.emplace_back(pw);
+            }
+        }
+        std::vector<char> spilled(T, 0);
+        const std::size_t cap = T > 1 ? missCap : ~std::size_t(0);
 
         std::copy(times, times + 8, roundTimes0);
         tick();
@@ -952,9 +1020,15 @@ public:
             RamDomain pv[Arity];
             splitTuple(tt, kv, pv);
             uint32_t s = keys.find(kv);
-            uint32_t e = s == NONE ? NONE : elems.find(pv);
+            uint32_t e = elems.find(pv);
             if (s == NONE || e == NONE) {
-                misses[t].push_back(tt);
+                if (!spilled[t]) {
+                    misses[t].push_back(tt);
+                    if (misses[t].size() >= cap) spilled[t] = 1;
+                } else {
+                    if (s == NONE) lk[t].findOrAdd(kv);
+                    if (e == NONE) le[t].findOrAdd(pv);
+                }
             } else {
                 parts[t][(s >> 6) % T].emplace_back(s, e);
             }
@@ -965,19 +1039,15 @@ public:
         // 2. create the new keys and elements: in parallel for many misses (RowStore::bulkAdd),
         // else serially (the hash tables grow)
         std::size_t nMiss = 0;
-        for (const auto& m : misses) nMiss += m.size();
-        if (T > 1 && nMiss >= bulkNewMin) {
+        bool rescan = false;
+        for (std::size_t t = 0; t < T; t++) {
+            nMiss += misses[t].size();
+            rescan = rescan || spilled[t];
+        }
+        if (T > 1 && (rescan || nMiss >= bulkNewMin)) {
             // dedupe first: each thread collects the distinct new keys and elements of its misses
             // (thread-local RowStores, usually far fewer rows than misses), those are added in
             // parallel, then every miss is looked up again
-            const std::size_t kw = keyCols.size(), pw = payCols.size();
-            std::vector<RowStore> lk, le;
-            lk.reserve(T);
-            le.reserve(T);
-            for (std::size_t t = 0; t < T; t++) {
-                lk.emplace_back(kw);
-                le.emplace_back(pw);
-            }
             runParallel(T, [&](std::size_t t) {
                 RamDomain kv[Arity];
                 RamDomain pv[Arity];
@@ -1005,6 +1075,7 @@ public:
             lastChange.resize(k1, static_cast<uint32_t>(round));
             demotes.resize(k1, 0);
             youngGen.resize(k1, 0);
+            base.resize(k1, NONE);
             for (std::size_t sl = k0; sl < k1; sl++) youngSlots.push_back(static_cast<uint32_t>(sl));
             const std::size_t e0 = elems.rows();
             elems.bulkAdd(eo[T], [&](std::size_t i) { return rowAt(le, eo, i); }, T);
@@ -1016,17 +1087,33 @@ public:
             }
             std::vector<RowStore>().swap(lk);
             std::vector<RowStore>().swap(le);
-            runParallel(T, [&](std::size_t t) {
-                RamDomain kv[Arity];
-                RamDomain pv[Arity];
-                for (const auto& tt : misses[t]) {
+            if (rescan) {
+                // every tuple with a key or element created now (exactly the misses of step 1)
+                for (auto& m : misses) std::vector<t_tuple>().swap(m);
+                auto again = [&](std::size_t t, const auto& tup) {
+                    t_tuple tt;
+                    for (std::size_t i = 0; i < Arity; i++) tt[i] = tup[i];
+                    RamDomain kv[Arity];
+                    RamDomain pv[Arity];
                     splitTuple(tt, kv, pv);
                     const uint32_t sl = keys.find(kv);
                     const uint32_t e = elems.find(pv);
-                    parts[t][(sl >> 6) % T].emplace_back(sl, e);
-                }
-                std::vector<t_tuple>().swap(misses[t]);
-            });
+                    if (sl >= k0 || e >= e0) parts[t][(sl >> 6) % T].emplace_back(sl, e);
+                };
+                (forEachPart(srcs, T, again), ...);
+            } else {
+                runParallel(T, [&](std::size_t t) {
+                    RamDomain kv[Arity];
+                    RamDomain pv[Arity];
+                    for (const auto& tt : misses[t]) {
+                        splitTuple(tt, kv, pv);
+                        const uint32_t sl = keys.find(kv);
+                        const uint32_t e = elems.find(pv);
+                        parts[t][(sl >> 6) % T].emplace_back(sl, e);
+                    }
+                    std::vector<t_tuple>().swap(misses[t]);
+                });
+            }
         }
         for (auto& m : misses) {
             RamDomain kv[Arity];
@@ -1056,30 +1143,22 @@ public:
             std::sort(pairs.begin(), pairs.end());
             pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
             std::vector<uint32_t> fresh;
-            std::vector<uint32_t> merged;
             for (std::size_t i = 0; i < pairs.size();) {
                 const uint32_t s = pairs[i].first;
                 std::size_t j = i;
                 fresh.clear();
-                const uint32_t* cb;
-                const uint32_t* ce;
-                span(s, cb, ce);
                 for (; j < pairs.size() && pairs[j].first == s; j++) {
-                    if (!std::binary_search(cb, ce, pairs[j].second)) {
+                    if (!slotHas(s, pairs[j].second)) {
                         fresh.push_back(pairs[j].second);
                     }
                 }
                 i = j;
                 if (fresh.empty()) continue;
                 if (keyState[s] != YOUNG) demoteLocal(s, L);
-                auto& v = young[s];
-                merged.clear();
-                merged.reserve(v.size() + fresh.size());
-                std::merge(v.begin(), v.end(), fresh.begin(), fresh.end(), std::back_inserter(merged));
-                v.swap(merged);
+                mergeInto(young[s], fresh);
                 for (uint32_t e : fresh) {
                     youngFp[s] += setlayout::elemFingerprint(e);
-                    if (needReverse) L.revAdds[(e >> 4) % T].emplace_back(e, s);
+                    if (needReverse && !fillMode) L.revAdds[(e >> 4) % T].emplace_back(e, s);
                 }
                 lastChange[s] = static_cast<uint32_t>(round);
                 L.tuples += fresh.size();
@@ -1090,11 +1169,16 @@ public:
         tock(2);
 
         // 4. book-keeping that touches shared state
+        roundIn = (static_cast<std::size_t>(srcs.size()) + ...);
+        roundFresh = 0;
+        roundDem = 0;
         for (auto& L : local) {
+            roundFresh += L.tuples;
+            roundDem += L.demoted.size();
             numTuples += L.tuples;
             youngEntries += L.youngEntries;
             for (auto [s, sid] : L.demoted) {
-                if (--sets[sid].refs == 0) deadEntries += sets[sid].size;
+                (void)sid;  // the set stays referenced as the key's base
                 youngSlots.push_back(s);
                 stats.demotions++;
             }
@@ -1133,10 +1217,12 @@ public:
             (void)before;
             if (tot >= roundMin) {
                 std::fprintf(stderr,
-                        "setlayout-round %s round %zu keys %zu elems %zu lookup %.3f number %.3f merge %.3f book "
-                        "%.3f revadd %.3f gc-promote %.3f gc-prune %.3f gc-free %.3f total %.3f\n",
-                        name.c_str(), round, keys.rows(), elems.rows(), d[0], d[1], d[2], d[3], d[4], d[5], d[6],
-                        d[7], tot);
+                        "setlayout-round %s round %zu keys %zu elems %zu in %zu fresh %zu demoted %zu young %zu "
+                        "lookup %.4f number %.4f merge %.4f book "
+                        "%.4f revadd %.4f gc-promote %.4f gc-prune %.4f gc-free %.4f total %.4f\n",
+                        name.c_str(), round, keys.rows(), elems.rows(), roundIn, roundFresh, roundDem,
+                        youngSlots.size(), d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], tot);
+                roundIn = roundFresh = roundDem = 0;
             }
             std::copy(times, times + 8, roundTimes0);  // a round without mergeFrom starts from here
         }
@@ -1182,6 +1268,8 @@ public:
         revYoung.shrink_to_fit();
         youngGen.clear();
         youngGen.shrink_to_fit();
+        base.clear();
+        base.shrink_to_fit();
         staleYoung = 0;
         elemIds.clear();
         elemIds.shrink_to_fit();
@@ -1205,13 +1293,19 @@ public:
         sn.youngKeys = youngSlots.size();
         sn.oldKeys = keys.rows() - youngSlots.size();
         sn.youngEntries = youngEntries;
-        for (const auto& st : sets) {
+        // references from young keys on a base do not make a set live for these counts
+        std::vector<std::size_t> baseRefs(sets.size(), 0);
+        for (uint32_t s : youngSlots) {
+            if (base[s] != NONE) baseRefs[base[s]]++;
+        }
+        for (std::size_t i = 0; i < sets.size(); i++) {
+            const auto& st = sets[i];
             if (st.freed) {
                 sn.freedSets++;
-            } else if (st.refs > 0) {
+            } else if (st.refs > baseRefs[i]) {
                 sn.liveSets++;
                 sn.liveSetEntries += st.size;
-            } else {
+            } else if (st.refs == 0) {
                 sn.deadSets++;
                 sn.deadSetEntries += st.size;
             }
@@ -1267,18 +1361,26 @@ public:
         std::size_t ys = 0;
         std::vector<std::size_t> refs(sets.size(), 0);
         for (uint32_t s = 0; s < keys.rows(); s++) {
-            const uint32_t* b;
-            const uint32_t* e;
-            span(s, b, e);
-            if (b == e) return "empty key set";
+            const uint32_t *b, *e, *b2, *e2;
+            span2(s, b, e, b2, e2);
+            if (b == e && b2 == e2) return "empty key set";
             if (!std::is_sorted(b, e) || std::adjacent_find(b, e) != e) return "set not strictly sorted";
-            tuples += e - b;
+            if (!std::is_sorted(b2, e2) || std::adjacent_find(b2, e2) != e2) return "set not strictly sorted";
+            for (auto* p = b2; p != e2; ++p) {
+                if (std::binary_search(b, e, *p)) return "young part overlaps base";
+            }
+            tuples += (e - b) + (e2 - b2);
             uint64_t fp = 0;
             for (auto* p = b; p != e; ++p) fp += setlayout::elemFingerprint(*p);
+            for (auto* p = b2; p != e2; ++p) fp += setlayout::elemFingerprint(*p);
             if (fp != slotFingerprint(s)) return "fingerprint mismatch";
             if (keyState[s] == YOUNG) {
                 ys++;
-                ye += e - b;
+                ye += young[s].size();
+                if (base[s] != NONE) {
+                    if (sets[base[s]].freed) return "freed base";
+                    refs[base[s]]++;
+                }
             } else {
                 refs[keyState[s]]++;
                 if (!young[s].empty()) return "old key with young storage";
@@ -1310,17 +1412,11 @@ public:
                 std::sort(hs.begin(), hs.end());
                 if (std::adjacent_find(hs.begin(), hs.end()) != hs.end()) return "duplicate holder";
                 for (uint32_t s : hs) {
-                    const uint32_t* b;
-                    const uint32_t* en;
-                    span(s, b, en);
-                    if (!std::binary_search(b, en, e)) return "holder without element";
+                    if (!slotHas(s, e)) return "holder without element";
                 }
                 std::size_t cnt = 0;
                 for (uint32_t s = 0; s < keys.rows(); s++) {
-                    const uint32_t* b;
-                    const uint32_t* en;
-                    span(s, b, en);
-                    cnt += std::binary_search(b, en, e) ? 1 : 0;
+                    cnt += slotHas(s, e) ? 1 : 0;
                 }
                 if (cnt != hs.size()) return "missing holder";
             }
@@ -1345,6 +1441,11 @@ public:
     /** Fewest misses / promotions handled by the parallel bulk paths (SOUFFLE_SETLAYOUT_BULK_MIN; 0: never). */
     void setBulkMin(std::size_t n) {
         bulkNewMin = n == 0 ? ~std::size_t(0) : n;
+    }
+
+    /** Misses a thread keeps in a merge before it switches to the rescan path (default 2^20). */
+    void setMissCap(std::size_t n) {
+        missCap = std::max<std::size_t>(1, n);
     }
 
     /** Smallest merge that runs in parallel (default 4096, env SOUFFLE_SETLAYOUT_PAR_MIN). */
@@ -1419,12 +1520,66 @@ private:
         for (std::size_t j = 0; j < payCols.size(); j++) pv[j] = t[payCols[j]];
     }
 
+    /** The young storage or frozen set of s (for a young key on a base: only its added elements). */
     void span(uint32_t s, const uint32_t*& b, const uint32_t*& e) const {
         if (keyState[s] == YOUNG) {
             b = young[s].data();
             e = b + young[s].size();
         } else {
             setSpan(keyState[s], b, e);
+        }
+    }
+
+    /** All elements of s as up to two disjoint sorted runs: [b, e) and [b2, e2) (the young part of a based key). */
+    void span2(uint32_t s, const uint32_t*& b, const uint32_t*& e, const uint32_t*& b2, const uint32_t*& e2) const {
+        if (keyState[s] != YOUNG) {
+            setSpan(keyState[s], b, e);
+            b2 = e2 = nullptr;
+        } else if (base[s] != NONE) {
+            setSpan(base[s], b, e);
+            b2 = young[s].data();
+            e2 = b2 + young[s].size();
+        } else {
+            b = young[s].data();
+            e = b + young[s].size();
+            b2 = e2 = nullptr;
+        }
+    }
+
+    /** Whether key s holds element e. */
+    bool slotHas(uint32_t s, uint32_t e) const {
+        const uint32_t *b, *en, *b2, *e2;
+        span2(s, b, en, b2, e2);
+        return std::binary_search(b, en, e) || (b2 != e2 && std::binary_search(b2, e2, e));
+    }
+
+    /** Number of elements of key s. */
+    std::size_t slotSize(uint32_t s) const {
+        const uint32_t *b, *en, *b2, *e2;
+        span2(s, b, en, b2, e2);
+        return static_cast<std::size_t>((en - b) + (e2 - b2));
+    }
+
+    /** Whether key s holds frozen set sid, as its set or as the base of its young part. */
+    bool holdsBase(uint32_t s, uint32_t sid) const {
+        return keyState[s] == sid || (keyState[s] == YOUNG && base[s] == sid);
+    }
+
+    /**
+     * Merge the sorted, new elements `fresh` into the sorted vector v, in place from the back
+     * (no allocation while v has capacity; new ids are mostly larger, so few elements move).
+     */
+    static void mergeInto(std::vector<uint32_t>& v, const std::vector<uint32_t>& fresh) {
+        const std::size_t n = v.size(), m = fresh.size();
+        if (n + m > v.capacity()) v.reserve(n + m + (n + m) / 8);
+        v.resize(n + m);
+        std::size_t i = n, j = m, k = n + m;
+        while (j > 0) {
+            if (i > 0 && v[i - 1] > fresh[j - 1]) {
+                v[--k] = v[--i];
+            } else {
+                v[--k] = fresh[--j];
+            }
         }
     }
 
@@ -1440,7 +1595,7 @@ private:
             const FrozenSet& st = sets[sid];
             if (st.refs == 0) continue;
             for (uint32_t s : st.keys) {
-                if (keyState[s] == sid) f(s);
+                if (holdsBase(s, sid)) f(s);
             }
         }
         for (const YRef& y : revYoung[e]) {
@@ -1457,6 +1612,7 @@ private:
             lastChange.push_back(static_cast<uint32_t>(round));
             demotes.push_back(0);
             youngGen.push_back(0);
+            base.push_back(NONE);
             youngSlots.push_back(s);
         }
         return s;
@@ -1548,40 +1704,27 @@ private:
     /** demote() for the parallel merge: shared counters are left to the caller (via L). */
     void demoteLocal(uint32_t s, MergeLocal& L) {
         const uint32_t sid = keyState[s];
-        const uint32_t* b;
-        const uint32_t* e;
-        setSpan(sid, b, e);
-        young[s].assign(b, e);
+        // the frozen set stays the key's base (still referenced, still in the reverse index via
+        // its key list); young storage holds only the elements added from now on
+        base[s] = sid;
+        young[s].clear();
         youngFp[s] = sets[sid].fp;
         keyState[s] = YOUNG;
         youngGen[s]++;
         if (demotes[s] < 255) demotes[s]++;
-        L.youngEntries += static_cast<std::size_t>(e - b);
         L.demoted.emplace_back(s, sid);
-        if (needReverse) {
-            const std::size_t T = L.revAdds.size();
-            for (const uint32_t* p = b; p != e; ++p) L.revAdds[(*p >> 4) % T].emplace_back(*p, s);
-        }
     }
 
     /** An old key is about to change: copy its frozen set into young storage. */
     void demote(uint32_t s) {
         const uint32_t sid = keyState[s];
-        FrozenSet& st = sets[sid];
-        const uint32_t* b;
-        const uint32_t* e;
-        setSpan(sid, b, e);
-        young[s].assign(b, e);
-        youngFp[s] = st.fp;
-        if (--st.refs == 0) deadEntries += st.size;
+        base[s] = sid;  // as demoteLocal: the frozen set becomes the base
+        young[s].clear();
+        youngFp[s] = sets[sid].fp;
         keyState[s] = YOUNG;
         youngGen[s]++;
         if (demotes[s] < 255) demotes[s]++;
         youngSlots.push_back(s);
-        youngEntries += st.size;
-        if (needReverse) {
-            for (const uint32_t* p = b; p != e; ++p) revYoung[*p].push_back(YRef{s, youngGen[s]});
-        }
         stats.demotions++;
     }
 
@@ -1590,12 +1733,41 @@ private:
         std::vector<uint32_t> stillYoung;
         std::vector<uint32_t> due;
         for (uint32_t s : youngSlots) {
-            // merges since the last change of s (round was already advanced)
-            if (round - 1 - lastChange[s] < requiredAge(s)) {
+            // merges since the last change of s (round was already advanced); a fill freezes all
+            if (!fillMode && round - 1 - lastChange[s] < requiredAge(s)) {
                 stillYoung.push_back(s);
             } else {
                 due.push_back(s);
             }
+        }
+        // based keys: merge base and young part into young storage first (in parallel when many);
+        // their young reverse entries cover only the young part, so the stale count is corrected after
+        std::vector<uint32_t> based;
+        for (uint32_t s : due) {
+            if (base[s] != NONE) based.push_back(s);
+        }
+        std::size_t flatBase = 0;
+        if (!based.empty()) {
+            std::vector<uint32_t> baseOf(based.size());
+            for (std::size_t i = 0; i < based.size(); i++) baseOf[i] = base[based[i]];
+            const std::size_t TF = mergeThreads(based.size() * 64);
+            runParallel(TF, [&](std::size_t t) {
+                for (std::size_t i = t; i < based.size(); i += TF) {
+                    const uint32_t s = based[i];
+                    const uint32_t* b;
+                    const uint32_t* e;
+                    setSpan(baseOf[i], b, e);
+                    std::vector<uint32_t> full(static_cast<std::size_t>(e - b) + young[s].size());
+                    std::merge(b, e, young[s].begin(), young[s].end(), full.begin());
+                    young[s].swap(full);
+                    base[s] = NONE;
+                }
+            });
+            for (uint32_t sid : baseOf) {
+                flatBase += sets[sid].size;
+                if (--sets[sid].refs == 0) deadEntries += sets[sid].size;
+            }
+            youngEntries += flatBase;
         }
         const std::size_t T = mergeThreads(due.size());
         if (T > 1 && due.size() >= bulkNewMin) {
@@ -1603,6 +1775,8 @@ private:
         } else {
             for (uint32_t s : due) promote(s);
         }
+        if (needReverse) staleYoung -= flatBase;
+        if (fillMode) staleYoung = 0;  // the fill made no young reverse entries
         youngSlots.swap(stillYoung);
         tock(5);
         // the promoted keys' young reverse entries are now stale (checked by generation on read);
@@ -1620,7 +1794,11 @@ private:
                     if (v.empty()) {
                         std::vector<YRef>().swap(v);
                     } else if (v.capacity() > 2 * v.size() + 16) {
-                        v.shrink_to_fit();
+                        // keep a quarter of slack: shrinking to fit made the next push copy the whole list
+                        std::vector<YRef> nv;
+                        nv.reserve(v.size() + v.size() / 4 + 16);
+                        nv.insert(nv.end(), v.begin(), v.end());
+                        v.swap(nv);
                     }
                 }
             });
@@ -1660,7 +1838,7 @@ private:
             intern.insert(setlayout::mix64(st.fp), sid, [&](uint32_t id) { return setlayout::mix64(sets[id].fp); });
             if (needReverse) {
                 auto& ks = st.keys;
-                ks.erase(std::remove_if(ks.begin(), ks.end(), [&](uint32_t k) { return keyState[k] != sid; }),
+                ks.erase(std::remove_if(ks.begin(), ks.end(), [&](uint32_t k) { return !holdsBase(k, sid); }),
                         ks.end());
                 ks.shrink_to_fit();
             }
@@ -1873,6 +2051,7 @@ private:
     std::vector<uint64_t> youngFp;             // fingerprint of the young set
     std::vector<uint32_t> lastChange;          // round of the last change
     std::vector<uint32_t> youngSlots;          // the young keys
+    std::vector<uint32_t> base;                // young key: frozen set it was demoted from (its other elements), or NONE
 
     // frozen sets
     std::vector<FrozenSet> sets;
@@ -1916,10 +2095,7 @@ private:
         std::vector<std::pair<uint64_t, uint32_t>> fps;
         fps.reserve(keys.rows());
         for (uint32_t s = 0; s < keys.rows(); s++) {
-            const uint32_t* b;
-            const uint32_t* e;
-            span(s, b, e);
-            fps.emplace_back(slotFingerprint(s), static_cast<uint32_t>(e - b));
+            fps.emplace_back(slotFingerprint(s), static_cast<uint32_t>(slotSize(s)));
         }
         std::sort(fps.begin(), fps.end());
         std::size_t distinct = 0;
@@ -1943,6 +2119,9 @@ private:
     }
     double times[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // seconds per phase of mergeFrom and gc
     double roundTimes0[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // times[] at the start of the current mergeFrom
+    bool fillMode = false;              // fillFrozen() is running
+    std::size_t missCap = 1u << 20;     // misses kept per thread before the rescan path (SOUFFLE_SETLAYOUT_MISS_CAP)
+    std::size_t roundIn = 0, roundFresh = 0, roundDem = 0;  // last mergeFrom: input, new tuples, demotions (TIMES log)
     double roundMin = 0.5;  // SOUFFLE_SETLAYOUT_ROUND_MIN: smallest round printed with SOUFFLE_SETLAYOUT_TIMES
     std::chrono::steady_clock::time_point tick0;
     void tick() {

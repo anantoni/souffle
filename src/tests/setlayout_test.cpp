@@ -131,7 +131,8 @@ TEST(SetLayout, RoundsAgainstStdSet) {
     for (auto policy : {Rel::Policy::Fixed, Rel::Policy::Sticky, Rel::Policy::Double})
     for (std::size_t parMin : {100000, 0})
     for (std::size_t bulkMin : {0, 1})
-    for (std::size_t age : {0, 1, 2, 5}) {
+    for (std::size_t age : {0, 1, 2, 5})
+    for (int fill : {0, 1}) {  // 1: the start is one fillFrozen() (the adaptive switch), few misses kept
         std::mt19937 rng(static_cast<unsigned>(age + 7));
         Rel rel("test", {2, 3}, allMasks());
         rel.setAge(age);
@@ -140,13 +141,25 @@ TEST(SetLayout, RoundsAgainstStdSet) {
         rel.setBulkMin(bulkMin);  // 1: new keys/elements and promotions by the parallel bulk paths
         rel.setStaleMin(age == 1 ? 0 : 65536);  // age 1: compact the reverse lists eagerly
         std::set<t_tuple> expected;
-        // a non-recursive start: single inserts
-        for (int i = 0; i < 300; i++) {
-            auto t = gen(rng, 0);
-            bool fresh = expected.insert(t).second;
-            EXPECT_EQ(rel.insert(t), fresh);
+        if (fill) {
+            rel.setMissCap(7);  // the rescan path whenever the merge runs in parallel
+            std::vector<t_tuple> start;
+            for (int i = 0; i < 300; i++) start.push_back(gen(rng, 0));
+            std::vector<t_tuple> more;
+            for (int i = 0; i < 40; i++) more.push_back(gen(rng, 1));
+            expected.insert(start.begin(), start.end());
+            expected.insert(more.begin(), more.end());
+            rel.fillFrozen(start, more);
+            EXPECT_EQ(rel.youngKeyCount(), 0u);  // every key frozen at once
+        } else {
+            // a non-recursive start: single inserts
+            for (int i = 0; i < 300; i++) {
+                auto t = gen(rng, 0);
+                bool fresh = expected.insert(t).second;
+                EXPECT_EQ(rel.insert(t), fresh);
+            }
+            rel.endRound();
         }
-        rel.endRound();
         EXPECT_EQ(verify(rel, expected, rng), "");
         for (int round = 1; round < 14; round++) {
             std::vector<t_tuple> batch;

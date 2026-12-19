@@ -521,7 +521,7 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
         if (frozenLookup) decl << "frozen.drop();\n";
         decl << "souffle::hybrid::releaseFreed();\n";
         decl << "return true;\n}\n";
-        decl << "hyb.sl->mergeFrom(src);\n";
+        decl << "hyb.merge(src);\n";
         decl << "return true;\n}\n";
     } else {
         decl << "using iterator = t_ind_" << masterIndex << "::iterator;\n";
@@ -624,7 +624,7 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
 
     decl << "bool insert(const t_tuple& t, context& h);\n";
     def << inl << "bool Type::insert(const t_tuple& t, context& h) {\n";
-    if (hy) def << SLON << "return hyb.sl->insert(t);\n";
+    if (hy) def << SLON << "return hyb.insert(t);\n";
     def << "if (ind_" << masterIndex << ".insert(t, h.hints_" << masterIndex << "_lower"
         << ")) {\n";
     if (dupSet) {
@@ -665,7 +665,7 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     // contains methods
     decl << "bool contains(const t_tuple& t, context& h) const;\n";
     def << inl << "bool Type::contains(const t_tuple& t, context& h) const {\n";
-    if (hy) def << SLON << "return hyb.sl->contains(t);\n";
+    if (hy) def << SLON << "return hyb.contains(t);\n";
     if (frozenLookup) {
         def << "{ const int fz = frozen.lookup(t, ind_" << masterIndex << ", h.frozenProbe);\n";
         def << "if (fz >= 0) return fz != 0; }\n";
@@ -697,12 +697,12 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     // (souffle/datastructure/HeadCheck.h)
     if (supportsBulkInsert()) {
         decl << "bool containsFinger(const t_tuple& t, context& h, std::uint64_t* steps = nullptr) const {\n";
-        if (hy) decl << SLON << "return hyb.sl->contains(t);\n";
+        if (hy) decl << SLON << "return hyb.contains(t);\n";
         decl << "return ind_" << masterIndex << ".containsFinger(t, h.hints_" << masterIndex << "_lower, steps);\n";
         decl << "}\n";
         // interleaved membership of a batch of head-check candidates (souffle::hck::HeadBatch)
         decl << "void containsBatch(const t_tuple* ts, std::size_t n, bool* out, context& h) const {\n";
-        if (hy) decl << SLON << "{ for (std::size_t i = 0; i < n; i++) out[i] = hyb.sl->contains(ts[i]); return; }\n";
+        if (hy) decl << SLON << "{ hyb.containsBatch(ts, n, out); return; }\n";
         decl << "ind_" << masterIndex << ".containsBatch(ts, n, out, h.hints_" << masterIndex << "_lower);\n";
         decl << "}\n";
     }
@@ -710,7 +710,7 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     // size method
     decl << "std::size_t size() const;\n";
     def << inl << "std::size_t Type::size() const {\n";
-    if (hy) def << SLON << "return hyb.sl->size();\n";
+    if (hy) def << SLON << "return hyb.size();\n";
     def << "return ind_" << masterIndex << ".size();\n";
     def << "}\n";
 
@@ -718,9 +718,7 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     decl << "iterator find(const t_tuple& t, context& h) const;\n";
     def << inl << "iterator Type::find(const t_tuple& t, context& h) const {\n";
     if (hy) {
-        def << SLON << "{\n";
-        def << "for (auto it = hyb.sl->begin(); it != hyb.sl->end(); ++it) if (*it == t) return iterator(it);\n";
-        def << "return iterator(hyb.sl->end());\n}\n";
+        def << SLON << "return hyb.findIt<iterator>(t);\n";
     }
     def << "return ind_" << masterIndex << ".find(t, h.hints_" << masterIndex << "_lower"
         << ");\n";
@@ -738,7 +736,7 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     def << inl << "range<iterator> Type::lowerUpperRange_" << SearchSignature(arity)
         << "(const t_tuple& /* lower */, const t_tuple& /* upper */, context& /* h */) const "
            "{\n";
-    if (hy) def << SLON << "return souffle::hybrid::fromSl<iterator>(hyb.sl->scan());\n";
+    if (hy) def << SLON << "return hyb.scanIt<iterator>();\n";
 
     def << "return range<iterator>(ind_" << masterIndex << ".begin(),ind_" << masterIndex << ".end());\n";
     def << "}\n";
@@ -747,7 +745,7 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
          << "(const t_tuple& /* lower */, const t_tuple& /* upper */) const;\n";
     def << inl << "range<iterator> Type::lowerUpperRange_" << SearchSignature(arity)
         << "(const t_tuple& /* lower */, const t_tuple& /* upper */) const {\n";
-    if (hy) def << SLON << "return souffle::hybrid::fromSl<iterator>(hyb.sl->scan());\n";
+    if (hy) def << SLON << "return hyb.scanIt<iterator>();\n";
 
     def << "return range<iterator>(ind_" << masterIndex << ".begin(),ind_" << masterIndex << ".end());\n";
     def << "}\n";
@@ -764,8 +762,7 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
                 decl << "range<hiter_" << indNum << "> lowerUpperRange_" << search
                      << "(const t_tuple& lower, const t_tuple& upper" << (withCtx ? ", context& h" : "")
                      << ") const {\n";
-                decl << SLON << "return souffle::hybrid::fromSl<hiter_" << indNum << ">(hyb.sl->range("
-                     << searchNo << ", lower));\n";
+                decl << SLON << "return hyb.rangeIt<hiter_" << indNum << ">(" << searchNo << ", lower);\n";
                 decl << "return souffle::hybrid::fromBtree<hiter_" << indNum << ">(lowerUpperRangeBt_" << search
                      << "(lower, upper" << (withCtx ? ", h" : "") << "));\n}\n";
             }
@@ -841,7 +838,7 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     // empty method
     decl << "bool empty() const;\n";
     def << inl << "bool Type::empty() const {\n";
-    if (hy) def << SLON << "return hyb.sl->empty();\n";
+    if (hy) def << SLON << "return hyb.empty();\n";
     def << "return ind_" << masterIndex << ".empty();\n";
     def << "}\n";
 
@@ -849,10 +846,8 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     decl << "std::vector<range<iterator>> partition() const;\n";
     def << inl << "std::vector<range<iterator>> Type::partition() const {\n";
     if (hy) {
+        def << SLON << "return hyb.partitionIt<iterator>();\n";
         def << "std::vector<range<iterator>> res;\n";
-        def << SLON << "{\n";
-        def << "for (const auto& r : hyb.sl->partition()) res.push_back(souffle::hybrid::fromSl<iterator>(r));\n";
-        def << "return res;\n}\n";
         def << "for (const auto& r : ind_" << masterIndex << ".getChunks(400)) res.push_back(souffle::hybrid::fromBtree<iterator>(r));\n";
         def << "return res;\n";
     } else {
@@ -895,13 +890,13 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     // begin and end iterators
     decl << "iterator begin() const;\n";
     def << inl << "iterator Type::begin() const {\n";
-    if (hy) def << SLON << "return iterator(hyb.sl->begin());\n";
+    if (hy) def << SLON << "return hyb.beginIt<iterator>();\n";
     def << "return ind_" << masterIndex << ".begin();\n";
     def << "}\n";
 
     decl << "iterator end() const;\n";
     def << inl << "iterator Type::end() const {\n";
-    if (hy) def << SLON << "return iterator(hyb.sl->end());\n";
+    if (hy) def << SLON << "return hyb.endIt<iterator>();\n";
     def << "return ind_" << masterIndex << ".end();\n";
     def << "}\n";
 

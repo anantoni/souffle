@@ -102,7 +102,7 @@ public:
     Iter(const BI& x) : b(x), sl(false) {}
     Iter(const SI& y) : s(y), sl(true) {}
     Iter(const Iter& o) : sl(o.sl) {
-        if (sl) {
+        if (__builtin_expect(sl, 0)) {
             new (&s) SI(o.s);
         } else {
             new (&b) BI(o.b);
@@ -112,7 +112,7 @@ public:
         if (this != &o) {
             destroy();
             sl = o.sl;
-            if (sl) {
+            if (__builtin_expect(sl, 0)) {
                 new (&s) SI(o.s);
             } else {
                 new (&b) BI(o.b);
@@ -149,7 +149,7 @@ public:
 
 private:
     void destroy() {
-        if (sl) {
+        if (__builtin_expect(sl, 0)) {
             s.~SI();
         } else {
             b.~BI();
@@ -209,7 +209,7 @@ struct Holder {
         sl = std::make_unique<SL>(name, keys, searches);
         const std::size_t n = btree.size();
         const std::size_t inc = static_cast<std::size_t>(incoming.size());
-        sl->mergeFromAll(btree, incoming);
+        sl->fillFrozen(btree, incoming);
         switches++;
         if (logOn()) {
             const double s =
@@ -223,6 +223,64 @@ struct Holder {
     void purge() {
         sl.reset();
     }
+
+    // Set-layout paths of the generated members, out of line and cold: a member of the relation
+    // type keeps only `if (on) return hyb.f(..);` before its B-tree body, so the B-tree body is
+    // inlined as in a plain B-tree relation (an inlined set-layout path made those members too big
+    // to inline: spring A-2objH +2.5% CPU with nothing switched).
+#define SOUFFLE_HYB_COLD __attribute__((noinline, cold))
+    template <class T>
+    SOUFFLE_HYB_COLD bool insert(const T& t) {
+        return sl->insert(t);
+    }
+    template <class T>
+    SOUFFLE_HYB_COLD bool contains(const T& t) const {
+        return sl->contains(t);
+    }
+    template <class T>
+    SOUFFLE_HYB_COLD void containsBatch(const T* ts, std::size_t n, bool* out) const {
+        for (std::size_t i = 0; i < n; i++) out[i] = sl->contains(ts[i]);
+    }
+    SOUFFLE_HYB_COLD std::size_t size() const {
+        return sl->size();
+    }
+    SOUFFLE_HYB_COLD bool empty() const {
+        return sl->empty();
+    }
+    template <class It>
+    SOUFFLE_HYB_COLD range<It> scanIt() const {
+        return fromSl<It>(sl->scan());
+    }
+    template <class It, class T>
+    SOUFFLE_HYB_COLD range<It> rangeIt(std::size_t route, const T& lower) const {
+        return fromSl<It>(sl->range(route, lower));
+    }
+    template <class It>
+    SOUFFLE_HYB_COLD It beginIt() const {
+        return It(sl->begin());
+    }
+    template <class It>
+    SOUFFLE_HYB_COLD It endIt() const {
+        return It(sl->end());
+    }
+    template <class It, class T>
+    SOUFFLE_HYB_COLD It findIt(const T& t) const {
+        for (auto it = sl->begin(); it != sl->end(); ++it) {
+            if (*it == t) return It(it);
+        }
+        return It(sl->end());
+    }
+    template <class It>
+    SOUFFLE_HYB_COLD std::vector<range<It>> partitionIt() const {
+        std::vector<range<It>> res;
+        for (const auto& r : sl->partition()) res.push_back(fromSl<It>(r));
+        return res;
+    }
+    template <class Src>
+    SOUFFLE_HYB_COLD void merge(const Src& src) {
+        sl->mergeFrom(src);
+    }
+#undef SOUFFLE_HYB_COLD
 };
 
 }  // namespace souffle::hybrid
