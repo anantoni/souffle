@@ -460,6 +460,7 @@ public:
         if (const char* m = std::getenv("SOUFFLE_SETLAYOUT_MIN_RATIO")) minRatio = std::strtod(m, nullptr);
         if (const char* d = std::getenv("SOUFFLE_SETLAYOUT_STALE_DIV")) staleDiv = std::max(1ul, std::strtoul(d, nullptr, 10));
         if (const char* m = std::getenv("SOUFFLE_SETLAYOUT_PAR_MIN")) parMin = std::strtoul(m, nullptr, 10);
+        if (const char* m = std::getenv("SOUFFLE_SETLAYOUT_ROUND_MIN")) roundMin = std::strtod(m, nullptr);
         if (const char* m = std::getenv("SOUFFLE_SETLAYOUT_BULK_MIN")) {
             bulkNewMin = std::strtoul(m, nullptr, 10);
             if (bulkNewMin == 0) bulkNewMin = ~std::size_t(0);
@@ -959,23 +960,38 @@ public:
         // else serially (the hash tables grow)
         std::size_t nMiss = 0;
         for (const auto& m : misses) nMiss += m.size();
-        if (T > 1 && nMiss >= bulkNewMin && nMiss < (std::size_t(1) << 32)) {
+        if (T > 1 && nMiss >= bulkNewMin) {
+            // dedupe first: each thread collects the distinct new keys and elements of its misses
+            // (thread-local RowStores, usually far fewer rows than misses), those are added in
+            // parallel, then every miss is looked up again
             const std::size_t kw = keyCols.size(), pw = payCols.size();
-            std::vector<std::size_t> off(T + 1, 0);
-            for (std::size_t t = 0; t < T; t++) off[t + 1] = off[t] + misses[t].size();
-            std::vector<RamDomain> kvRows(nMiss * kw), pvRows(nMiss * pw);
+            std::vector<RowStore> lk, le;
+            lk.reserve(T);
+            le.reserve(T);
+            for (std::size_t t = 0; t < T; t++) {
+                lk.emplace_back(kw);
+                le.emplace_back(pw);
+            }
             runParallel(T, [&](std::size_t t) {
                 RamDomain kv[Arity];
                 RamDomain pv[Arity];
-                for (std::size_t j = 0; j < misses[t].size(); j++) {
-                    splitTuple(misses[t][j], kv, pv);
-                    std::copy(kv, kv + kw, &kvRows[(off[t] + j) * kw]);
-                    std::copy(pv, pv + pw, &pvRows[(off[t] + j) * pw]);
+                for (const auto& tt : misses[t]) {
+                    splitTuple(tt, kv, pv);
+                    if (keys.find(kv) == NONE) lk[t].findOrAdd(kv);
+                    if (elems.find(pv) == NONE) le[t].findOrAdd(pv);
                 }
-                std::vector<t_tuple>().swap(misses[t]);
             });
+            std::vector<std::size_t> ko(T + 1, 0), eo(T + 1, 0);
+            for (std::size_t t = 0; t < T; t++) {
+                ko[t + 1] = ko[t] + lk[t].rows();
+                eo[t + 1] = eo[t] + le[t].rows();
+            }
+            auto rowAt = [](const std::vector<RowStore>& st, const std::vector<std::size_t>& o, std::size_t i) {
+                std::size_t t = static_cast<std::size_t>(std::upper_bound(o.begin(), o.end(), i) - o.begin()) - 1;
+                return st[t].row(static_cast<uint32_t>(i - o[t]));
+            };
             const std::size_t k0 = keys.rows();
-            keys.bulkAdd(nMiss, [&](std::size_t i) { return &kvRows[i * kw]; }, T);
+            keys.bulkAdd(ko[T], [&](std::size_t i) { return rowAt(lk, ko, i); }, T);
             const std::size_t k1 = keys.rows();
             keyState.resize(k1, YOUNG);
             young.resize(k1);
@@ -985,19 +1001,25 @@ public:
             youngGen.resize(k1, 0);
             for (std::size_t sl = k0; sl < k1; sl++) youngSlots.push_back(static_cast<uint32_t>(sl));
             const std::size_t e0 = elems.rows();
-            elems.bulkAdd(nMiss, [&](std::size_t i) { return &pvRows[i * pw]; }, T);
+            elems.bulkAdd(eo[T], [&](std::size_t i) { return rowAt(le, eo, i); }, T);
             const std::size_t e1 = elems.rows();
             if (needReverse) {
                 revOld.resize(e1);
                 revYoung.resize(e1);
                 for (std::size_t e = e0; e < e1; e++) elemIds.push_back(static_cast<uint32_t>(e));
             }
+            std::vector<RowStore>().swap(lk);
+            std::vector<RowStore>().swap(le);
             runParallel(T, [&](std::size_t t) {
-                for (std::size_t j = 0; j < off[t + 1] - off[t]; j++) {
-                    const uint32_t sl = keys.find(&kvRows[(off[t] + j) * kw]);
-                    const uint32_t e = elems.find(&pvRows[(off[t] + j) * pw]);
+                RamDomain kv[Arity];
+                RamDomain pv[Arity];
+                for (const auto& tt : misses[t]) {
+                    splitTuple(tt, kv, pv);
+                    const uint32_t sl = keys.find(kv);
+                    const uint32_t e = elems.find(pv);
                     parts[t][(sl >> 6) % T].emplace_back(sl, e);
                 }
+                std::vector<t_tuple>().swap(misses[t]);
             });
         }
         for (auto& m : misses) {
@@ -1103,18 +1125,28 @@ public:
                 tot += d[i];
             }
             (void)before;
-            if (tot >= 0.5) {
+            if (tot >= roundMin) {
                 std::fprintf(stderr,
                         "setlayout-round %s round %zu keys %zu elems %zu lookup %.3f number %.3f merge %.3f book "
                         "%.3f revadd %.3f gc-promote %.3f gc-prune %.3f gc-free %.3f total %.3f\n",
                         name.c_str(), round, keys.rows(), elems.rows(), d[0], d[1], d[2], d[3], d[4], d[5], d[6],
                         d[7], tot);
             }
+            std::copy(times, times + 8, roundTimes0);  // a round without mergeFrom starts from here
         }
     }
 
     void purge() {
         std::lock_guard<std::mutex> lock(writeMutex);
+        if (timesOn && stats.rounds > 0) {
+            double tot = 0;
+            for (double x : times) tot += x;
+            std::fprintf(stderr,
+                    "setlayout-purge %s rounds %zu lookup %.3f number %.3f merge %.3f book %.3f revadd %.3f "
+                    "gc-promote %.3f gc-prune %.3f gc-free %.3f total %.3f\n",
+                    name.c_str(), static_cast<std::size_t>(stats.rounds), times[0], times[1], times[2], times[3],
+                    times[4], times[5], times[6], times[7], tot);
+        }
         if (!verdictPath.empty() && !finalWritten && numTuples > 0) {
             writeVerdict("final");  // intermediate relations are purged before the program ends
             finalWritten = true;
@@ -1905,6 +1937,7 @@ private:
     }
     double times[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // seconds per phase of mergeFrom and gc
     double roundTimes0[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // times[] at the start of the current mergeFrom
+    double roundMin = 0.5;  // SOUFFLE_SETLAYOUT_ROUND_MIN: smallest round printed with SOUFFLE_SETLAYOUT_TIMES
     std::chrono::steady_clock::time_point tick0;
     void tick() {
         if (timesOn) tick0 = std::chrono::steady_clock::now();
