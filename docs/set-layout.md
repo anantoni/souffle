@@ -71,10 +71,52 @@ AST transformations (ast/transform/AutoSetLayout.cpp).
    else `reject`. `--auto-setlayout-verdicts=FILE` then skips the relations whose
    last verdict is `reject`.
 
-A program cannot switch a relation's representation in the middle of a run:
-the generated code is typed for one representation, and switching would need a
-range type that wraps both. So the data check takes a second compilation, from
-a run on the same or a smaller input.
+Steps 1 and 2 are the static choice, kept as `--auto-setlayout-static`. By
+default `--auto-setlayout` now uses the adaptive choice below. Step 1 still
+picks the candidates and their keys, but the engine decides at run time which
+of them become set layout.
+
+### Adaptive choice (the default of `--auto-setlayout`)
+
+Set layout costs a fixed amount per round (merge into the young sets, reverse
+index, generational pass). It saves the B-tree's extra index orders and their
+memory, and that saving grows with the relation. On Doop kafka (1-call-site,
+about 1000 rounds) making all 57 candidates set layout cost 72 s more than plain
+B-trees. Making only `InstanceFieldPointsTo` (1.8 billion tuples, two index
+orders) set layout cost 3 s and saved 50 GB. In the rule text,
+`InstanceFieldPointsTo` and `VarPointsTo` look alike (both have two index
+orders, both copy their payload through). Only their size tells them apart:
+`VarPointsTo` stays at 366 million tuples. So the choice is made in two steps:
+
+1. **At compile time: could set layout remove an index order?** A candidate
+   (step 1 above) becomes *switchable* if its B-tree needs at least two index
+   orders (`SOUFFLE_SETLAYOUT_ADAPTIVE_MIN_ORDERS`, default 2) and every search
+   binds columns by equality only, which is what set layout answers. All other
+   candidates stay plain B-trees: with one order, set layout saves no index and
+   only adds its per-round cost. `SOUFFLE_SETLAYOUT_ADAPTIVE_LOG=1` at compile
+   time prints the decision for each candidate.
+2. **At run time: is the B-tree big enough?** A switchable relation starts as a
+   B-tree, with a type that also holds an (empty) set layout
+   (souffle/datastructure/Hybrid.h). At every merge of `@new` into it the run
+   checks (tuples after the merge) x arity x 4 bytes x (index orders) against
+   `SOUFFLE_SETLAYOUT_SWITCH_GB` (default 32; `off` never switches). When the
+   check passes, the relation switches once, for good. The set layout is filled
+   in one round from the B-tree and the `@new` of that merge, the B-trees are
+   freed (the secondary orders before the fill), and from then on every read,
+   insert and merge goes to the set layout. Purging the relation returns it to
+   B-tree mode.
+
+The switchable type answers every operation in both modes. Its iterators and
+ranges hold either a B-tree iterator or a set-layout iterator (one branch per
+step, taken the same way for the whole scan). The bulk paths that write a
+relation directly (`souffle::bulk::merge`, `Group::merge`, flushes, and the head
+check that drains deferred candidates) check the mode first. The type can switch
+only at a merge, and nothing reads or writes the relation then, so no reader
+ever sees both modes. A switched relation is written only through `mergeFrom`
+(merges) or single inserts (flushes, which do not happen in practice: the full
+relation of a recursive stratum is written only by the merge).
+`SOUFFLE_SETLAYOUT_SWITCH_LOG=1` (or `SOUFFLE_SETLAYOUT_TIMES=1`) prints one
+line per switch: tuples in the B-tree, tuples merged, index orders and seconds.
 
 ## The operations a relation must support, and how the layout serves them
 
@@ -468,6 +510,29 @@ only a hint that marking 16-19 relations, several of them small, may cost more
 than it saves. A stricter verdict (higher ratio, a minimum size) is the next
 thing to try, then a timed comparison.
 
+### Adaptive choice: results (sl-auto, 19 Dec 2026)
+
+Installed build ~/opt/souffle-slauto, node 1, 16 threads unless noted, "base" = same build without
+--auto-setlayout. Raw rows: ~/combined/slauto-work/results.tsv. All hashes equal to base.
+
+| case | base wall (runs) | adaptive wall (runs) | base / adaptive peak | switched |
+|---|---|---|---|---|
+| kafka C-ci-nout 16T | 172.4 (173.0 172.4 171.4 173.2) | 181.1 (179.0 185.5 177.7 181.1) | 200-206 / 162-176 GB | IFPT only |
+| kafka C-ci-nout 64T | 83.5 (79.4 87.5 83.7) | 95.2 (100.0 87.9 97.8) | 201-207 / 152-157 GB | IFPT only |
+| spring A-2objH | 41.3 (40.8 41.2 42.4 40.9) | 42.5 (43.1 43.0 42.7 41.2) | 18.2 / 18.3 GB | none |
+| eclipse A-ci | 27.7 | 26.3 | 13.6 / 13.8 GB | none |
+| lucene B-2typeH | 23.1 | 22.3 | 12.0 / 12.0 GB | none |
+| xalan B-2objH | 18.0 | 18.3 | 9.6 / 9.5 GB | none |
+
+Kafka: the switch runs once, at the merge of the 1.47 billion tuple delta into IFPT (241.9 million
+tuples), 27-30 s for convert+merge. Up to that round the run matches static IFPT-only; afterwards
+each of the ~1000 small rounds pays the set-layout fixed cost (about 24 ms a round, mostly merge
+and reverse-index adds), which costs more than the B-tree it replaced. Peak drops by 25-40 GB but
+wall rises 5% at 16 threads and 14% at 64. Turning mi_collect off after the switch did not help
+(184.4, 184.3 s). Spring: no switch, yet +2.9% wall and +2.5% CPU over 4 runs: the hybrid type's
+dispatch costs something even in B-tree mode. Verdict: fails the bars (kafka wall, kafka peak at
+16T in one run, spring wall); not a default.
+
 ## What the prototype does not do yet
 
 - Young sets are sorted vectors (one heap block per young key), frozen sets
@@ -522,6 +587,12 @@ here:
 | `SOUFFLE_SETLAYOUT_STALE_DIV=n` (run time) | compact the young reverse lists when stale entries exceed live/n + 65,536 (default 8) |
 | `--auto-setlayout` (souffle) | choose set-layout relations and keys from the rule text |
 | `--auto-setlayout-verdicts=FILE` (souffle) | with `--auto-setlayout`: skip relations rejected in FILE |
+| `--auto-setlayout-static` (souffle) | with `--auto-setlayout`: every candidate is set layout from the start (the old choice) |
+| `SOUFFLE_SETLAYOUT_ADAPTIVE_MIN_ORDERS=n` (compile time) | index orders a candidate needs to be switchable (default 2) |
+| `SOUFFLE_SETLAYOUT_ADAPTIVE_LOG=1` (compile time) | print which candidates are switchable and why the others are not |
+| `SOUFFLE_SETLAYOUT_SWITCH_GB=x` (run time) | switch a switchable relation when tuples x arity x 4 bytes x index orders reaches x GiB (default 32; `off` = never) |
+| `SOUFFLE_SETLAYOUT_SWITCH_LOG=1` (run time) | one line per switch on stderr |
+| `SOUFFLE_SETLAYOUT_SWITCH_COLLECT=0` (run time) | do not call `mi_collect` after a switch |
 | `SOUFFLE_SETLAYOUT_VERDICT=FILE` (run time) | append sample and final verdicts (keys, distinct sets, ratio) to FILE |
 | `SOUFFLE_SETLAYOUT_SAMPLE_ROUND=n`, `SOUFFLE_SETLAYOUT_MIN_RATIO=x` (run time) | merge of the sample verdict (default 32); ratio needed to confirm (default 2) |
 | `SOUFFLE_SETLAYOUT_TIMES=1` (run time) | print per-phase merge and GC times of each set-layout relation at exit |
@@ -538,5 +609,13 @@ here:
   route. The interpreted run (B-trees) and the compiled run (set layout) must
   give the same outputs.
 - `evaluation/setlayout_auto`: the same program without qualifiers, with
-  `.pragma "auto-setlayout"`; checks the chosen relations (stderr) and outputs.
+  `.pragma "auto-setlayout"` and `.pragma "auto-setlayout-static"`; checks the
+  chosen relations (stderr) and outputs.
+- `evaluation/setlayout_adaptive`: the same program with equality searches only
+  and the adaptive choice (`VarPointsTo` switchable, nothing switches at the
+  default threshold); outputs must equal the interpreter's. The switch itself
+  was checked by hand on the same program with `SOUFFLE_SETLAYOUT_SWITCH_GB=0`
+  (switch at the first merge) and `=0.000001` (switch mid-run, from a non-empty
+  B-tree) with `SOUFFLE_SETLAYOUT_ADAPTIVE_MIN_ORDERS=1`: all 11 outputs equal the
+  interpreter's.
 - `semantic/setlayout_keys`: the qualifier's errors.
