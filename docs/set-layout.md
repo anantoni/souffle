@@ -533,6 +533,62 @@ wall rises 5% at 16 threads and 14% at 64. Turning mi_collect off after the swit
 dispatch costs something even in B-tree mode. Verdict: fails the bars (kafka wall, kafka peak at
 16T in one run, spring wall); not a default.
 
+### Adaptive choice: cheaper rounds (sl-round, 19 Dec 2026)
+
+Commits f06553f72 and 7d78e2b3b on sl-auto. Installed build ~/opt/souffle-slround, node 1. Raw rows:
+~/combined/slround-work/results.tsv (`f-*` against release22, `g-*` against the same branch without
+--auto-setlayout). All output hashes equal to base in every run.
+
+What made sl-auto slow on kafka, and what changed:
+
+1. **Demotion copied the frozen set.** A change to a frozen key copied its whole set into young
+   storage and added a young reverse entry per element. Kafka re-demoted the same ~104,700 keys every
+   few rounds, 2 s a time (merge 0.45 s, reverse adds 1.8 s). Now a demoted key keeps its frozen set
+   as a *base* (still referenced, still found through the set's key list in the reverse index) and
+   young storage holds only the elements added since; reads see two sorted runs. The two runs are
+   merged when the key is frozen again (in parallel in the generational pass).
+2. **Young merges allocated per key and round.** They now merge in place from the back.
+3. **Reverse-list compaction shrank lists to fit**, so the next pushes copied whole lists. It now
+   keeps a quarter of slack.
+4. **The switch filled young keys.** The switch round now freezes every key at once
+   (`fillFrozen`, no young reverse entries), and a merge whose misses pass 2^20 per thread stops
+   copying them and scans the source again after creating the new rows
+   (`SOUFFLE_SETLAYOUT_MISS_CAP`). Large merges bucket (slot, element) pairs by slot instead of
+   sorting them. Switch round 29.8 s -> 21.5 s; peak 160-167 -> 138-144 GB.
+5. **The iteration-394 stall** (5.7-10 s on 16 threads against 0.13 s on the B-tree) was not the
+   merge: a rule search on IFPT binding part of the key and all of the payload walked long set key
+   lists through the reverse index (78% of samples in the iterator). Such searches now take the
+   shorter of the element's holders and the key-projection group, binary-searching the element in
+   each key of the group.
+6. **Dispatch cost with nothing switched.** The generated members inlined the set-layout path and
+   stopped being inlined themselves; they now call cold out-of-line paths (`hyb.contains`, ...).
+
+Set-layout time after the switch on kafka 16T: 23.5 s -> 4.3 s over 1,010 rounds.
+
+Against release22 (base = release22 without --auto-setlayout), 3 alternating pairs, wall s:
+
+| case | base | adaptive | median | base / adaptive peak |
+|---|---|---|---|---|
+| kafka C-ci-nout 16T | 166.7 168.9 167.9 | 139.7 139.1 140.2 | -16.8% | 203-205 / 139-143 GB |
+| kafka C-ci-nout 64T | 74.4 72.8 71.7 | 62.9 63.2 63.2 | -13.2% | 202-207 / 138-144 GB |
+| spring A-2objH 16T | 40.3 40.3 40.5 | 40.8 40.5 40.8 | +1.3% | 18 / 18 GB |
+| spring A-2objH 64T | 22.7 24.7 23.6 | 24.2 23.5 24.4 | +2.4% | 21 / 21 GB |
+| eclipse A-ci 16T | 25.7 25.7 24.9 | 26.6 26.1 25.3 | +1.3% | 14 / 14 GB |
+| lucene B-2typeH 16T | 22.1 21.9 22.0 | 22.1 22.1 22.1 | +0.4% | 12 / 12 GB |
+| xalan B-2objH 16T | 17.5 17.5 17.0 | 17.9 17.4 17.4 | -0.3% | 9.6 / 9.6 GB |
+
+Nothing switches outside kafka, so the small-program differences above mix branch lineage with
+adaptive overhead. Same branch without --auto-setlayout as base:
+
+| case | base | adaptive | median | CPU median |
+|---|---|---|---|---|
+| spring A-2objH 64T (5 pairs) | 22.8 22.3 22.2 22.2 24.1 | 22.2 22.6 22.8 22.2 22.8 | +1.3% | 896 / 891 s |
+| eclipse A-ci 16T (3 pairs) | 24.9 24.8 25.4 | 24.5 25.3 24.9 | +0.3% | 295 / 294 s |
+
+ctest (set-layout and batchskip, 47 tests) passes. Verdict: all bars met (kafka wall and peak at
+16T and 64T; small programs within 2%), with the spring 64T release22 comparison settled by the
+same-branch pairs. Adaptive set layout can become the default for `--auto-setlayout` builds.
+
 ## What the prototype does not do yet
 
 - Young sets are sorted vectors (one heap block per young key), frozen sets
@@ -593,6 +649,7 @@ here:
 | `SOUFFLE_SETLAYOUT_SWITCH_GB=x` (run time) | switch a switchable relation when tuples x arity x 4 bytes x index orders reaches x GiB (default 32; `off` = never) |
 | `SOUFFLE_SETLAYOUT_SWITCH_LOG=1` (run time) | one line per switch on stderr |
 | `SOUFFLE_SETLAYOUT_SWITCH_COLLECT=0` (run time) | do not call `mi_collect` after a switch |
+| `SOUFFLE_SETLAYOUT_MISS_CAP=n` (run time) | misses a merge thread keeps before it rescans the source instead (default 1,048,576) |
 | `SOUFFLE_SETLAYOUT_VERDICT=FILE` (run time) | append sample and final verdicts (keys, distinct sets, ratio) to FILE |
 | `SOUFFLE_SETLAYOUT_SAMPLE_ROUND=n`, `SOUFFLE_SETLAYOUT_MIN_RATIO=x` (run time) | merge of the sample verdict (default 32); ratio needed to confirm (default 2) |
 | `SOUFFLE_SETLAYOUT_TIMES=1` (run time) | print per-phase merge and GC times of each set-layout relation at exit |
