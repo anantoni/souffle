@@ -803,6 +803,7 @@ public:
         // tuples whose key or element is new: created serially below
         std::vector<std::vector<t_tuple>> misses(T);
 
+        std::copy(times, times + 8, roundTimes0);
         tick();
         // 1. look up slots and element ids (read-only, in parallel over the source)
         auto lookup = [&](std::size_t t, const auto& tup) {
@@ -912,8 +913,28 @@ public:
         round++;
         stats.rounds++;
         if (!verdictPath.empty() && round == sampleRound) writeVerdict("sample");
+        double before[8];
+        std::copy(times, times + 8, before);
         if (gcOn) gc();
         if (logOn) log();
+        if (timesOn) {
+            // slow rounds: one line with this round's phase seconds (mergeFrom phases 0-4 were
+            // recorded before endRound; roundTimes0 holds their values at the start of mergeFrom)
+            double d[8];
+            double tot = 0;
+            for (int i = 0; i < 8; i++) {
+                d[i] = times[i] - roundTimes0[i];
+                tot += d[i];
+            }
+            (void)before;
+            if (tot >= 0.5) {
+                std::fprintf(stderr,
+                        "setlayout-round %s round %zu keys %zu elems %zu lookup %.3f number %.3f merge %.3f book "
+                        "%.3f revadd %.3f gc-promote %.3f gc-prune %.3f gc-free %.3f total %.3f\n",
+                        name.c_str(), round, keys.rows(), elems.rows(), d[0], d[1], d[2], d[3], d[4], d[5], d[6],
+                        d[7], tot);
+            }
+        }
     }
 
     void purge() {
@@ -1565,6 +1586,7 @@ private:
         }
     }
     double times[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // seconds per phase of mergeFrom and gc
+    double roundTimes0[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // times[] at the start of the current mergeFrom
     std::chrono::steady_clock::time_point tick0;
     void tick() {
         if (timesOn) tick0 = std::chrono::steady_clock::now();
