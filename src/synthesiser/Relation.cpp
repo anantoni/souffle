@@ -207,6 +207,36 @@ void DirectRelation::computeIndices() {
         }
     }
     computedIndices = inds;
+    hybrid = computeHybrid();
+}
+
+bool DirectRelation::computeHybrid() const {
+    const auto& keys = relation.getLayoutKeys();
+    if (!supportsBulkInsert() || keys.empty() || keys.size() >= getArity() ||
+            relation.getRepresentation() == RelationRepresentation::SETLAYOUT) {
+        return false;
+    }
+    std::size_t minOrders = 2;
+    if (const char* e = std::getenv("SOUFFLE_SETLAYOUT_ADAPTIVE_MIN_ORDERS")) {
+        minOrders = std::strtoul(e, nullptr, 10);
+    }
+    const std::size_t orders = indexSelection.getAllOrders().size();
+    bool eqOnly = true;
+    for (const auto& search : indexSelection.getSearches()) {
+        for (std::size_t c = 0; c < getArity(); c++) {
+            if (search[c] == analysis::AttributeConstraint::Inequal) eqOnly = false;
+        }
+    }
+    const bool ok = orders >= minOrders && eqOnly;
+    static std::set<std::string> told;
+    if (told.insert(relation.getName()).second) {
+        std::cerr << "adaptive-setlayout: " << relation.getName() << " index orders " << orders
+                  << (ok ? std::string(" -> switchable")
+                         : eqOnly ? " -> stays B-tree (fewer than " + std::to_string(minOrders) + " orders)"
+                                  : std::string(" -> stays B-tree (inequality search)"))
+                  << "\n";
+    }
+    return ok;
 }
 
 /** Generate type name of a direct indexed relation */
@@ -232,6 +262,11 @@ std::string DirectRelation::getTypeNamespace() {
         res << "__" << search;
     }
 
+    if (hybrid) {
+        // one type per adaptive relation (its name and keys go into the set layout)
+        res << "__h_k" << join(relation.getLayoutKeys(), "_") << "__" << relation.getName();
+        return uniqueCppIdent(res.str());
+    }
     return res.str();
 }
 
@@ -269,6 +304,12 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     if (frozenLookup) {
         cl.addInclude("\"souffle/datastructure/FrozenSet.h\"");
     }
+    const bool hy = hybrid;
+    if (hy) {
+        cl.addInclude("\"souffle/datastructure/Hybrid.h\"");
+    }
+    // the guard every member of an adaptive relation starts with
+    const std::string SLON = "if (__builtin_expect(hyb.sl != nullptr, 0)) ";
 
     // struct definition
     decl << "struct Type {\n";
@@ -445,7 +486,41 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     }
 
     // typedef master index iterator to be struct iterator
-    decl << "using iterator = t_ind_" << masterIndex << "::iterator;\n";
+    if (hy) {
+        decl << "using t_sl = souffle::SetLayoutRelation<" << arity << ">;\n";
+        for (std::size_t i = 0; i < numIndexes; i++) {
+            decl << "using hiter_" << i << " = souffle::hybrid::Iter<t_ind_" << i << "::iterator, t_sl::iterator>;\n";
+            def << "using hiter_" << i << " = Type::hiter_" << i << ";\n";
+        }
+        decl << "using iterator = hiter_" << masterIndex << ";\n";
+        std::vector<std::string> sq;
+        for (auto& search : indexSelection.getSearches()) {
+            std::stringstream ss;
+            ss << search;
+            sq.push_back("\"" + ss.str() + "\"");
+        }
+        decl << "souffle::hybrid::Holder<t_sl> hyb{\"" << relation.getName() << "\", {"
+             << join(relation.getLayoutKeys(), ",") << "}, {" << join(sq, ",") << "}};\n";
+        decl << "bool slOn() const { return hyb.sl != nullptr; }\n";
+        // the switch rule and the merge after the switch (Hybrid.h); called by souffle::bulk::merge
+        decl << "template <class Src> bool hybridMerge(const Src& src) {\n";
+        decl << "if (hyb.sl == nullptr) {\n";
+        decl << "const std::size_t inc = static_cast<std::size_t>(src.size());\n";
+        decl << "if (inc == 0 || !hyb.wantSwitch(ind_" << masterIndex << ".size() + inc, " << arity << ", "
+             << numIndexes << ")) return false;\n";
+        decl << "hyb.start(souffle::hybrid::IndSource<t_ind_" << masterIndex << ">{ind_" << masterIndex << "}, inc, "
+             << numIndexes << ");\n";
+        for (std::size_t i = 0; i < numIndexes; i++) {
+            decl << "ind_" << i << ".clearParallel();\n";
+        }
+        if (dupSet) decl << "dupSet.clear();\n";
+        if (frozenLookup) decl << "frozen.drop();\n";
+        decl << "}\n";
+        decl << "hyb.sl->mergeFrom(src);\n";
+        decl << "return true;\n}\n";
+    } else {
+        decl << "using iterator = t_ind_" << masterIndex << "::iterator;\n";
+    }
     def << "using iterator = Type::iterator;\n";
 
     // access to the indexes for partitioned bulk inserts (souffle/datastructure/BulkInsert.h)
@@ -465,6 +540,7 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     // bytes held, for SOUFFLE_MEM_DUMP (souffle/utility/MemDump.h)
     if (!hasErase) {
         decl << "void memParts(std::size_t& tree, std::size_t& spare, std::size_t& frz) const {\n";
+        if (hy) decl << "if (hyb.sl != nullptr) { tree += hyb.sl->memoryBytes(); }\n";
         for (std::size_t i = 0; i < numIndexes; i++) {
             decl << "tree += ind_" << i << ".getMemoryUsage(); spare += ind_" << i << ".spareBytes();\n";
         }
@@ -543,6 +619,7 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
 
     decl << "bool insert(const t_tuple& t, context& h);\n";
     def << inl << "bool Type::insert(const t_tuple& t, context& h) {\n";
+    if (hy) def << SLON << "return hyb.sl->insert(t);\n";
     def << "if (ind_" << masterIndex << ".insert(t, h.hints_" << masterIndex << "_lower"
         << ")) {\n";
     if (dupSet) {
@@ -583,6 +660,7 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     // contains methods
     decl << "bool contains(const t_tuple& t, context& h) const;\n";
     def << inl << "bool Type::contains(const t_tuple& t, context& h) const {\n";
+    if (hy) def << SLON << "return hyb.sl->contains(t);\n";
     if (frozenLookup) {
         def << "{ const int fz = frozen.lookup(t, ind_" << masterIndex << ", h.frozenProbe);\n";
         def << "if (fz >= 0) return fz != 0; }\n";
@@ -605,6 +683,7 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     // size check of every index (souffle::checkedSize, BTreeCount.h)
     decl << "void checkCounts(const char* name) const;\n";
     def << inl << "void Type::checkCounts(const char* name) const {\n";
+    if (hy) def << SLON << "return;\n";
     for (std::size_t i = 0; i < numIndexes; i++) {
         def << "ind_" << i << ".checkCount(name, " << i << ");\n";
     }
@@ -613,10 +692,12 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     // (souffle/datastructure/HeadCheck.h)
     if (supportsBulkInsert()) {
         decl << "bool containsFinger(const t_tuple& t, context& h, std::uint64_t* steps = nullptr) const {\n";
+        if (hy) decl << SLON << "return hyb.sl->contains(t);\n";
         decl << "return ind_" << masterIndex << ".containsFinger(t, h.hints_" << masterIndex << "_lower, steps);\n";
         decl << "}\n";
         // interleaved membership of a batch of head-check candidates (souffle::hck::HeadBatch)
         decl << "void containsBatch(const t_tuple* ts, std::size_t n, bool* out, context& h) const {\n";
+        if (hy) decl << SLON << "{ for (std::size_t i = 0; i < n; i++) out[i] = hyb.sl->contains(ts[i]); return; }\n";
         decl << "ind_" << masterIndex << ".containsBatch(ts, n, out, h.hints_" << masterIndex << "_lower);\n";
         decl << "}\n";
     }
@@ -624,12 +705,18 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     // size method
     decl << "std::size_t size() const;\n";
     def << inl << "std::size_t Type::size() const {\n";
+    if (hy) def << SLON << "return hyb.sl->size();\n";
     def << "return ind_" << masterIndex << ".size();\n";
     def << "}\n";
 
     // find methods
     decl << "iterator find(const t_tuple& t, context& h) const;\n";
     def << inl << "iterator Type::find(const t_tuple& t, context& h) const {\n";
+    if (hy) {
+        def << SLON << "{\n";
+        def << "for (auto it = hyb.sl->begin(); it != hyb.sl->end(); ++it) if (*it == t) return iterator(it);\n";
+        def << "return iterator(hyb.sl->end());\n}\n";
+    }
     def << "return ind_" << masterIndex << ".find(t, h.hints_" << masterIndex << "_lower"
         << ");\n";
     def << "}\n";
@@ -646,6 +733,7 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     def << inl << "range<iterator> Type::lowerUpperRange_" << SearchSignature(arity)
         << "(const t_tuple& /* lower */, const t_tuple& /* upper */, context& /* h */) const "
            "{\n";
+    if (hy) def << SLON << "return souffle::hybrid::fromSl<iterator>(hyb.sl->scan());\n";
 
     def << "return range<iterator>(ind_" << masterIndex << ".begin(),ind_" << masterIndex << ".end());\n";
     def << "}\n";
@@ -654,18 +742,34 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
          << "(const t_tuple& /* lower */, const t_tuple& /* upper */) const;\n";
     def << inl << "range<iterator> Type::lowerUpperRange_" << SearchSignature(arity)
         << "(const t_tuple& /* lower */, const t_tuple& /* upper */) const {\n";
+    if (hy) def << SLON << "return souffle::hybrid::fromSl<iterator>(hyb.sl->scan());\n";
 
     def << "return range<iterator>(ind_" << masterIndex << ".begin(),ind_" << masterIndex << ".end());\n";
     def << "}\n";
 
     // lowerUpperRange methods for each pattern which is used to search this relation
+    const std::string lur = hy ? "lowerUpperRangeBt_" : "lowerUpperRange_";
+    std::size_t searchNo = 0;
     for (auto search : indexSelection.getSearches()) {
         auto& lexOrder = indexSelection.getLexOrder(search);
         std::size_t indNum = indexToNumMap[lexOrder];
+        if (hy) {
+            // public range: the set layout (route searchNo) after the switch, else the B-tree
+            for (int withCtx = 1; withCtx >= 0; withCtx--) {
+                decl << "range<hiter_" << indNum << "> lowerUpperRange_" << search
+                     << "(const t_tuple& lower, const t_tuple& upper" << (withCtx ? ", context& h" : "")
+                     << ") const {\n";
+                decl << SLON << "return souffle::hybrid::fromSl<hiter_" << indNum << ">(hyb.sl->range("
+                     << searchNo << ", lower));\n";
+                decl << "return souffle::hybrid::fromBtree<hiter_" << indNum << ">(lowerUpperRangeBt_" << search
+                     << "(lower, upper" << (withCtx ? ", h" : "") << "));\n}\n";
+            }
+        }
+        searchNo++;
 
-        decl << "range<t_ind_" << indNum << "::iterator> lowerUpperRange_" << search;
+        decl << "range<t_ind_" << indNum << "::iterator> " << lur << search;
         decl << "(const t_tuple& lower, const t_tuple& upper, context& h) const;\n";
-        def << inl << "range<t_ind_" << indNum << "::iterator> Type::lowerUpperRange_" << search;
+        def << inl << "range<t_ind_" << indNum << "::iterator> Type::" << lur << search;
         def << "(const t_tuple& lower, const t_tuple& upper, context& h) const {\n";
 
         // count size of search pattern
@@ -719,31 +823,42 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
 
         def << "}\n";
 
-        decl << "range<t_ind_" << indNum << "::iterator> lowerUpperRange_" << search;
+        decl << "range<t_ind_" << indNum << "::iterator> " << lur << search;
         decl << "(const t_tuple& lower, const t_tuple& upper) const;\n";
-        def << inl << "range<t_ind_" << indNum << "::iterator> Type::lowerUpperRange_" << search;
+        def << inl << "range<t_ind_" << indNum << "::iterator> Type::" << lur << search;
         def << "(const t_tuple& lower, const t_tuple& upper) const {\n";
 
         def << "context h;\n";
-        def << "return lowerUpperRange_" << search << "(lower,upper,h);\n";
+        def << "return " << lur << search << "(lower,upper,h);\n";
         def << "}\n";
     }
 
     // empty method
     decl << "bool empty() const;\n";
     def << inl << "bool Type::empty() const {\n";
+    if (hy) def << SLON << "return hyb.sl->empty();\n";
     def << "return ind_" << masterIndex << ".empty();\n";
     def << "}\n";
 
     // partition method for parallelism
     decl << "std::vector<range<iterator>> partition() const;\n";
     def << inl << "std::vector<range<iterator>> Type::partition() const {\n";
-    def << "return ind_" << masterIndex << ".getChunks(400);\n";
+    if (hy) {
+        def << "std::vector<range<iterator>> res;\n";
+        def << SLON << "{\n";
+        def << "for (const auto& r : hyb.sl->partition()) res.push_back(souffle::hybrid::fromSl<iterator>(r));\n";
+        def << "return res;\n}\n";
+        def << "for (const auto& r : ind_" << masterIndex << ".getChunks(400)) res.push_back(souffle::hybrid::fromBtree<iterator>(r));\n";
+        def << "return res;\n";
+    } else {
+        def << "return ind_" << masterIndex << ".getChunks(400);\n";
+    }
     def << "}\n";
 
     // purge method (big B-trees are freed by parallel tasks, see btree::clearParallel)
     decl << "void purge();\n";
     def << inl << "void Type::purge() {\n";
+    if (hy) def << "hyb.purge();\n";
     for (std::size_t i = 0; i < numIndexes; i++) {
         def << "ind_" << i << (hasErase ? ".clear();\n" : ".clearParallel();\n");
     }
@@ -759,6 +874,7 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     if (!hasErase && !hasAuxiliary) {
         decl << "void purgeKeepNodes();\n";
         def << inl << "void Type::purgeKeepNodes() {\n";
+        if (hy) def << "hyb.purge();\n";
         for (std::size_t i = 0; i < numIndexes; i++) {
             def << "ind_" << i << ".clearKeepNodes();\n";
         }
@@ -774,11 +890,13 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     // begin and end iterators
     decl << "iterator begin() const;\n";
     def << inl << "iterator Type::begin() const {\n";
+    if (hy) def << SLON << "return iterator(hyb.sl->begin());\n";
     def << "return ind_" << masterIndex << ".begin();\n";
     def << "}\n";
 
     decl << "iterator end() const;\n";
     def << inl << "iterator Type::end() const {\n";
+    if (hy) def << SLON << "return iterator(hyb.sl->end());\n";
     def << "return ind_" << masterIndex << ".end();\n";
     def << "}\n";
 
@@ -797,6 +915,7 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
     // printStatistics method
     decl << "void printStatistics(std::ostream& o) const;\n";
     def << inl << "void Type::printStatistics(std::ostream& o) const {\n";
+    if (hy) def << SLON << "{ o << \" adaptive: set layout\\n\"; hyb.sl->printStatistics(o); return; }\n";
     for (std::size_t i = 0; i < numIndexes; i++) {
         def << "o << \" arity " << arity << " direct b-tree index " << i << " lex-order " << inds[i]
             << "\\n\";\n";

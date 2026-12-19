@@ -724,6 +724,11 @@ std::vector<MainOption> getMainOptions() {
       {"auto-setlayout-verdicts", nextOptChar++, "FILE", "", false,
           "With --auto-setlayout: skip relations rejected in <FILE> (written by a run with "
           "SOUFFLE_SETLAYOUT_VERDICT=<FILE>)."},
+      {"auto-setlayout-static", nextOptChar++, "", "", false,
+          "With --auto-setlayout: make every candidate set layout from the start (the old choice). "
+          "Default: adaptive; a candidate whose B-tree needs two or more index orders starts as a "
+          "B-tree and switches to set layout at run time when its B-tree grows past "
+          "SOUFFLE_SETLAYOUT_SWITCH_GB (docs/set-layout.md, \"Adaptive choice\")."},
       {"no-insert-buffers", nextOptChar++, "", "", false,
           "Compiled programs: rules insert new tuples directly into the shared B-trees instead of "
           "per-thread buffers."},

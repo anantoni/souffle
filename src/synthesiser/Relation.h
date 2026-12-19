@@ -174,10 +174,24 @@ private:
         return frozenLookupNames().count(relation.getName()) > 0;
     }
 
+    /**
+     * Adaptive set layout (Hybrid.h): the relation has candidate set-layout keys (--auto-setlayout),
+     * plain set semantics, at least SOUFFLE_SETLAYOUT_ADAPTIVE_MIN_ORDERS (default 2) B-tree index
+     * orders (set layout replaces them all with one structure), and only equality
+     * searches (what set layout answers). Decided in computeIndices().
+     */
+    bool computeHybrid() const;
+
     const bool hasAuxiliary;
     const bool hasProvenance;
     const bool hasErase;
     const bool frozenLookup;
+    bool hybrid = false;
+
+public:
+    bool isHybrid() const {
+        return hybrid;
+    }
 };
 
 class IndirectRelation : public Relation {

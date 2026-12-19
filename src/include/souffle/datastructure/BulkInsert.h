@@ -38,6 +38,7 @@
 #include "souffle/datastructure/DupFilter.h"
 #include "souffle/datastructure/HeadCheck.h"
 #include "souffle/utility/ParallelUtil.h"
+#include "souffle/datastructure/HybridTraits.h"
 #include <algorithm>
 #include <atomic>
 #include <cassert>
@@ -809,6 +810,15 @@ private:
     static void checkPending(Lane<Tuple>& lane, std::size_t b, std::size_t e, std::vector<Tuple>& out) {
         const auto& p = lane.pend;
         auto& rel = const_cast<Rel&>(*static_cast<const Rel*>(lane.pendRel));
+        if (hybrid::slOn(rel)) {
+            // adaptive relation after its switch to set layout: its B-trees are empty
+            for (std::size_t i = b; i < e; i++) {
+                if (!rel.contains(p[i])) {
+                    out.push_back(p[i]);
+                }
+            }
+            return;
+        }
         rel.bulkWithIndex(Rel::BulkMasterIndex, [&](auto& ind, const auto& /* cmp */) {
             using Ind = std::remove_reference_t<decltype(ind)>;
             typename Ind::operation_hints hints;
@@ -1681,6 +1691,16 @@ void flush(Rel& rel, InsertBuffer<Tuple>& buf) {
     Times::Scope timeScope(Times::Flush);
     buf.drainAll(false);
     auto& lanes = buf.getLanes();
+    if (hybrid::slOn(rel)) {
+        // adaptive relation after its switch to set layout: single inserts
+        for (auto& l : lanes) {
+            for (const Tuple& x : l.v) {
+                rel.insert(x);
+            }
+            l.v.clear();
+        }
+        return;
+    }
     std::size_t n = 0;
     for (const auto& l : lanes) {
         n += l.v.size();
@@ -1711,6 +1731,12 @@ void flush(Rel& rel, InsertBuffer<Tuple>& buf) {
 template <class Dst, class Src>
 void merge(Dst& dst, const Src& src) {
     requireOutsideParallel("bulk::merge");
+    if constexpr (hybrid::IsAdaptive<Dst, Src>::value) {
+        // adaptive set layout: the relation may switch now; after the switch it merges itself
+        if (dst.hybridMerge(src)) {
+            return;
+        }
+    }
     Times::Scope timeScope(Times::Merge);
     using Tuple = typename Dst::t_tuple;
     const std::size_t minTuples = std::max<std::size_t>(minParallelTuples(), 2);
@@ -1981,7 +2007,18 @@ public:
         info.push_back(Info{'F', &buf, sizeof(Tuple) / sizeof(RamDomain), Rel::BulkIndexCount});
         sizes.push_back([&buf]() { return buf.sizeEstimate(); });
         ops.push_back([&rel, &buf](bool tasked, OpTimes::Stat* st) {
-            if (!tasked) {
+            if (!tasked || hybrid::slOn(rel)) {
+                if (tasked) {
+                    // adaptive relation after its switch to set layout (single inserts)
+                    buf.drainAll(true);
+                    for (auto& l : buf.getLanes()) {
+                        for (const Tuple& x : l.v) {
+                            rel.insert(x);
+                        }
+                        l.v.clear();
+                    }
+                    return;
+                }
                 bulk::flush(rel, buf);
                 return;
             }
@@ -2016,6 +2053,12 @@ public:
 
     template <class Dst, class Src>
     void merge(Dst& dst, const Src& src) {
+        if constexpr (hybrid::IsAdaptive<Dst, Src>::value) {
+            // adaptive set layout: decided (and, after the switch, merged) now, outside the group
+            if (dst.hybridMerge(src)) {
+                return;
+            }
+        }
         info.push_back(Info{'M', &dst, sizeof(typename Dst::t_tuple) / sizeof(RamDomain), Dst::BulkIndexCount});
         if constexpr (detail::HasSize<Src>::value) {
             sizes.push_back([&src]() { return static_cast<std::size_t>(src.size()); });

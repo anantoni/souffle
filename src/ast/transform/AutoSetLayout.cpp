@@ -68,6 +68,7 @@ bool AutoSetLayoutTransformer::transform(TranslationUnit& translationUnit) {
     auto& sccGraph = translationUnit.getAnalysis<analysis::SCCGraphAnalysis>();
     auto& ioType = translationUnit.getAnalysis<analysis::IOTypeAnalysis>();
     const auto& cfg = translationUnit.global().config();
+    const bool adaptive = !cfg.has("auto-setlayout-static");
     std::set<std::string> rejected;
     if (cfg.has("auto-setlayout-verdicts")) {
         rejected = readRejected(cfg.get("auto-setlayout-verdicts"));
@@ -179,10 +180,17 @@ bool AutoSetLayoutTransformer::transform(TranslationUnit& translationUnit) {
                           << join(keys, ", ") << ")\n";
                 continue;
             }
-            rel->setRepresentation(RelationRepresentation::SETLAYOUT);
             rel->setLayoutKeys(keys);
-            std::cerr << "auto-setlayout: " << name << " keys (" << join(keys, ", ") << ") payload ("
-                      << join(pay, ", ") << ")\n";
+            if (adaptive) {
+                // stays a B-tree; the synthesiser makes it switchable (adaptive set layout) when set
+                // layout would replace a second index order, and the run switches it when it grows
+                std::cerr << "auto-setlayout: " << name << " candidate keys (" << join(keys, ", ")
+                          << ") payload (" << join(pay, ", ") << ")\n";
+            } else {
+                rel->setRepresentation(RelationRepresentation::SETLAYOUT);
+                std::cerr << "auto-setlayout: " << name << " keys (" << join(keys, ", ") << ") payload ("
+                          << join(pay, ", ") << ")\n";
+            }
             changed = true;
         }
     }

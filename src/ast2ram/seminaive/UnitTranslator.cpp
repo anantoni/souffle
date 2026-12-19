@@ -855,7 +855,12 @@ Own<ram::Relation> UnitTranslator::createRamRelation(const ast::Relation* baseRe
     // representation where the layout cannot apply (derived relations whose attributes
     // differ, lattices, provenance)
     std::vector<std::size_t> layoutKeys;
-    if (representation == RelationRepresentation::SETLAYOUT) {
+    // adaptive set layout (--auto-setlayout): a B-tree main relation with candidate keys keeps them;
+    // the synthesiser decides whether it can switch to set layout at run time
+    const bool adaptiveKeys = representation == RelationRepresentation::DEFAULT &&
+                              !baseRelation->getLayoutKeys().empty() &&
+                              ramRelationName == getConcreteRelationName(baseRelation->getQualifiedName());
+    if (representation == RelationRepresentation::SETLAYOUT || adaptiveKeys) {
         bool ok = auxArity == 0 && baseRelation->getAuxiliaryArity() == 0 &&
                   !glb->config().has("provenance") && !baseRelation->getLayoutKeys().empty();
         for (const auto& key : baseRelation->getLayoutKeys()) {
