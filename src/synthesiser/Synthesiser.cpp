@@ -317,6 +317,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
 
         std::ostringstream preamble;
         bool preambleIssued = false;
+        bool innerSplitSite = false;  // visiting the body of a SplittingLoop (first inner range splits)
 
         // set while emitting the per-thread body of a rule of a RuleGroup: the name of its loop
         std::string groupLoopName;
@@ -3114,8 +3115,11 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 out << preamble.str();
                 out << groupLoopName << ".step(mode, [&](auto& blk) {\n";
                 out << "try{\n";
-                out << "for(const auto& env0 : blk) {\n";
+                out << "for(auto o0 = blk.begin(); o0 != blk.end(); ++o0) {\n";
+                out << "const auto& env0 = *o0;\n";
+                innerSplitSite = true;
                 visit_(type_identity<TupleOperation>(), op, out);
+                innerSplitSite = false;
                 out << "}\n";
                 out << "} catch(std::exception &e) { signalHandler->error(e.what());}\n";
                 out << "});\n";
@@ -3130,9 +3134,11 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             out << preamble.str();
             out << "loop.run([&](auto& blk) {\n";
             out << "try{\n";
-            out << "for(const auto& env0 : blk) {\n";
-
+            out << "for(auto o0 = blk.begin(); o0 != blk.end(); ++o0) {\n";
+            out << "const auto& env0 = *o0;\n";
+            innerSplitSite = true;
             visit_(type_identity<TupleOperation>(), op, out);
+            innerSplitSite = false;
 
             out << "}\n";
             out << "} catch(std::exception &e) { signalHandler->error(e.what());}\n";
@@ -3295,7 +3301,25 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             out << "auto range = " << relName << "->"
                 << "lowerUpperRange_" << keys << "(" << rangeBounds.first.str() << ","
                 << rangeBounds.second.str() << "," << ctxName << ");\n";
-            out << "for(const auto& env" << identifier << " : range) {\n";
+            const bool innerSplit = innerSplitSite && identifier == 1 &&
+                    Relation::getSynthesiserRelation(*rel, isa->getIndexSelection(rel->getName()))
+                                    ->getTypeName()
+                                    .rfind("t_btree_", 0) == 0;
+            if (innerSplit) {
+                // the first inner range of a SplittingLoop body: an idle thread can take the second
+                // half of what is left of it (one outer tuple with a large inner range is otherwise
+                // a piece of work nobody can share)
+                out << "auto isI = range.begin(); auto isE = range.end();\n";
+                out << "blk.adoptInner(isI, isE);\n";
+                out << "std::size_t isK = 0; std::uint64_t isT0 = 0; bool isOn = true;\n";
+                out << "const std::size_t isS = std::decay_t<decltype(blk)>::loop_type::innerSplitStride();\n";
+                out << "isOn = isS > 0;\n";
+                out << "for(; isI != isE; ++isI) {\n";
+                out << "if (isOn && ++isK % isS == 0 && blk.idleWaiting()) isOn = blk.splitInner(o0, isI, isE, isK - isS, isT0);\n";
+                out << "const auto& env" << identifier << " = *isI;\n";
+            } else {
+                out << "for(const auto& env" << identifier << " : range) {\n";
+            }
 
             visit_(type_identity<TupleOperation>(), iscan, out);
 

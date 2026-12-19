@@ -477,7 +477,49 @@ template <class Chunk, bool Timed = false>
 class SplittingLoop {
     /** A sub-range of a chunk; chunk types need not be constructible from two iterators. */
     using Iter = std::decay_t<decltype(std::declval<const Chunk&>().begin())>;
-    using Sub = range<Iter>;
+
+public:
+    /**
+     * What the loop body gets: a sub-range of a chunk. A sub-range split off inside the inner
+     * range of one outer tuple (splitInner) holds that one outer tuple and, in `inner`, the
+     * [begin, end) of the rest of its inner range; the body resumes the inner loop there
+     * (adoptInner). Only the body of the loop's own rule makes and reads these pieces, so the
+     * iterator type behind `inner` is the one the body asks for.
+     */
+    struct Sub : range<Iter> {
+        using loop_type = SplittingLoop;
+        Sub(Iter a, Iter b) : range<Iter>(std::move(a), std::move(b)) {}
+        std::shared_ptr<void> inner;
+        SplittingLoop* loop = nullptr;
+
+        /** Replaces [b, e) by the carried inner range, if this sub-range carries one. */
+        template <class I>
+        void adoptInner(I& b, I& e) const {
+            if (inner) {
+                const auto* p = static_cast<const std::pair<I, I>*>(inner.get());
+                b = p->first;
+                e = p->second;
+            }
+        }
+
+        /** Cheap check, every innerSplitStride() inner tuples: are threads idle with nothing on offer? */
+        bool idleWaiting() const {
+            return loop != nullptr && loop->idleWaiting();
+        }
+
+        /**
+         * Offers the second half of the rest [cur, end) of the inner range of the outer tuple at
+         * `o` to an idle thread, if that half is worth a hand-over at the pace so far (`done`
+         * inner tuples since `t0`, 0 = not started). Returns false when the rest is too small to
+         * split now or later (the body stops checking this inner range).
+         */
+        template <class O, class I>
+        bool splitInner(const O& o, I& cur, I& end, std::size_t done, std::uint64_t& t0) const {
+            return loop == nullptr || loop->splitInner(o, cur, end, done, t0);
+        }
+    };
+
+private:
 
 public:
     explicit SplittingLoop(const std::vector<Chunk>& part, std::size_t block = parallelSplitBlock())
@@ -607,6 +649,51 @@ public:
         { fn(2); }
     }
 
+public:
+    bool idleWaiting() const {
+        return st->idle.load(std::memory_order_relaxed) > st->offered.load(std::memory_order_relaxed);
+    }
+
+    template <class O, class I>
+    bool splitInner(const O& o, I& cur, I& end, std::size_t done, std::uint64_t& t0) {
+        const std::uint64_t now = loopClockNs();
+        if (t0 == 0) {
+            t0 = now;    // the pace is measured from the first check on
+            return true;
+        }
+        std::size_t left = 0;
+        for (auto i = cur; i != end; ++i) {
+            ++left;
+        }
+        if (left < 2 * innerSplitStride()) {
+            return false;
+        }
+        const double perTuple = static_cast<double>(now - t0) / static_cast<double>(std::max<std::size_t>(done, 1));
+        if (perTuple * static_cast<double>(left / 2) < minSplitSeconds * 1e9) {
+            return true;    // maybe later, at a slower pace
+        }
+        auto mid = cur;
+        for (std::size_t j = 0; j < left - left / 2; ++j) {
+            ++mid;
+        }
+        Iter next = o;
+        ++next;
+        Sub piece(o, next);
+        piece.inner = std::make_shared<std::pair<I, I>>(mid, end);
+        offer(std::move(piece));
+        end = mid;
+        return true;
+    }
+
+    /** Inner tuples between two idle checks of an inner range (env SOUFFLE_PAR_INNER_SPLIT, 0 = off). */
+    static std::size_t innerSplitStride() {
+        static const std::size_t v = [] {
+            const char* e = std::getenv("SOUFFLE_PAR_INNER_SPLIT");
+            return e ? static_cast<std::size_t>(std::strtoull(e, nullptr, 10)) : std::size_t(64);
+        }();
+        return v;
+    }
+
 private:
     /** Takes an offered range; the caller then counts as working (under the mutex). */
     std::optional<Sub> popOffer() {
@@ -665,6 +752,7 @@ private:
     void process(const Sub& chunk, Body& body) {
         if (block == 0) {
             Sub all(chunk.begin(), chunk.end());
+            all.inner = chunk.inner;
             body(all);
             return;
         }
@@ -674,6 +762,7 @@ private:
         std::size_t left = 0;    // tuples left in [cur, end), once counted (0: not counted)
         auto cur = chunk.begin();
         auto end = chunk.end();
+        bool first = true;
         while (cur != end) {
             auto stop = cur;
             std::size_t k = 0;
@@ -681,6 +770,11 @@ private:
                 ++stop;
             }
             Sub blk(cur, stop);
+            blk.loop = this;
+            if (first) {
+                blk.inner = chunk.inner;
+                first = false;
+            }
             body(blk);
             cur = stop;
             done += k;
