@@ -12,6 +12,7 @@ set(PARALLEL_IO_TEST_CASES
     many_relations
     special
     same_file
+    same_relation
     errors
     options
     output_flags

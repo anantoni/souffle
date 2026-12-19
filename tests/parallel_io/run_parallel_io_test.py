@@ -438,10 +438,74 @@ def case_output_flags(args, work):
         raise TestFailure("Reach.csv too small to have several blocks")
 
 
+SAME_RELATION_RUNS = 20
+
+
+def case_same_relation(args, work):
+    """Several .input statements of one relation (one file twice, files that overlap): the
+    relation holds the union, as with --io-jobs=1. Two loads into one relation must not run at
+    once (both used to see it empty and bulk load it: abort on btree::bulkLoad's assert(empty())
+    or a tree built twice). A race, so the parallel runs are repeated."""
+    rnd = random.Random(11)
+    facts = fresh_dir(work / "facts")
+    write_facts(facts / "A1.facts", [[i] for i in range(0, 300000)])
+    write_facts(facts / "A2.facts", [[i] for i in range(150000, 450000)])
+    write_facts(facts / "P1.facts", [[i, "p{}".format(rnd.randint(0, 999))] for i in range(120000)])
+    write_facts(facts / "P2.facts", [[i, "p{}".format(rnd.randint(0, 999))] for i in range(60000, 180000)])
+    program = work / "samerel.dl"
+    program.write_text("\n".join([
+        ".decl A(x:number)",
+        '.input A(filename="A1.facts")', '.input A(filename="A1.facts")', '.input A(filename="A2.facts")',
+        ".decl P(x:number, y:symbol)",
+        '.input P(filename="P1.facts")', '.input P(filename="P2.facts")',
+        ".decl OutA(x:number)", ".output OutA", "OutA(x) :- A(x).",
+        ".decl OutP(x:number, y:symbol)", ".output OutP", "OutP(x, y) :- P(x, y).",
+        ".decl N(n:number)", ".output N", "N(n) :- n = count : A(_).",
+    ]) + "\n", encoding="utf-8")
+    union_a = sorted(set(read_bytes(facts / "A1.facts").split(b"\n")) | set(read_bytes(facts / "A2.facts").split(b"\n")))
+    union_p = sorted(set(read_bytes(facts / "P1.facts").split(b"\n")) | set(read_bytes(facts / "P2.facts").split(b"\n")))
+
+    def check(out):
+        if sorted_lines(out / "OutA.csv") != union_a:
+            raise TestFailure("{} is not the union of A's inputs".format(out / "OutA.csv"))
+        if sorted_lines(out / "OutP.csv") != union_p:
+            raise TestFailure("{} is not the union of P's inputs".format(out / "OutP.csv"))
+        if read_bytes(out / "N.csv") != b"450000\n":
+            raise TestFailure("{}: count of A is {!r}".format(out / "N.csv", read_bytes(out / "N.csv")))
+
+    ref = fresh_dir(work / "out1")
+    run(args, program, work, 1, ["-F", str(facts), "-D", str(ref)])
+    check(ref)
+    if args.mode == "interpreted":
+        for jobs in PARALLEL_JOBS:
+            out = fresh_dir(work / "out{}".format(jobs))
+            run(args, program, work, jobs, ["-F", str(facts), "-D", str(out)])
+            check(out)
+        return
+    # compiled: build once, run the binary many times (the bulk load of compiled programs raced)
+    binary = work / "samerel_bin"
+    proc = subprocess.run([args.souffle, "-o", str(binary), str(program)], cwd=work,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if proc.returncode != 0:
+        raise TestFailure("compilation failed: " + proc.stderr.decode(errors="replace"))
+    env = dict(os.environ)
+    env.pop("SOUFFLE_IO_JOBS", None)
+    for i in range(SAME_RELATION_RUNS):
+        jobs = PARALLEL_JOBS[i % len(PARALLEL_JOBS)]
+        out = fresh_dir(work / "outrun")
+        proc = subprocess.run([str(binary), "-j4", "--io-jobs={}".format(jobs), "-F", str(facts), "-D", str(out)],
+                              cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        if proc.returncode != 0:
+            raise TestFailure("run {} (io-jobs {}) failed ({}): {}".format(
+                i, jobs, proc.returncode, proc.stderr.decode(errors="replace")))
+        check(out)
+
+
 CASES = {
     "many_relations": case_many_relations,
     "special": case_special,
     "same_file": case_same_file,
+    "same_relation": case_same_relation,
     "errors": case_errors,
     "options": case_options,
     "parquet": case_parquet,

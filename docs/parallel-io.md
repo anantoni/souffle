@@ -51,7 +51,11 @@ biggest input file first (`SOUFFLE_IO_ORDER=program`: program order). Inputs are
 evaluation. When evaluation reaches a load statement it only waits for that
 relation. A load is eligible if its IO type is `file` or `parquet` and its
 file is not written by a `.output` of the same program (other IO types,
-`stdin` and `sqlite` for example, load as before).
+`stdin` and `sqlite` for example, load as before). Only the first load of a
+relation is queued: a relation with several `.input` statements gets its
+later loads at their statements, one after the other, because a load into an
+empty relation bulk loads it and two concurrent loads into one relation are
+not safe.
 
 Stores. An eligible `.output` (IO type `file` or `parquet`) is queued on the
 IO pool and evaluation goes on. A relation is read by later strata only, so
@@ -184,7 +188,7 @@ the evaluation waited for it, not the time of the work.
 and with 4 and 16 IO threads, interpreted and compiled, and compares outputs
 and error messages: 60 relations in and out (two with several blocks), empty
 and nullary relations, headers, `rfc4180` with multi-line fields, delimiters,
-gzip, printsize, several stores to one file, load and store errors, option
+gzip, printsize, several stores to one file, several loads into one relation, load and store errors, option
 checks, `SOUFFLE_IO_JOBS`, `--io-jobs` of compiled binaries, Parquet in and out.
 `PARALLEL_IO_TEST_EVAL_JOBS=1` runs them without OpenMP (for ThreadSanitizer).
 The whole suite can be run with the option forced on:

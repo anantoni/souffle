@@ -24,7 +24,9 @@
  *
  * Eligible = IO type `file` or `parquet` (other types run synchronously as
  * before). A load is not prefetched if its file is also written by a store
- * of the same program. Stores to the same file are kept in program order.
+ * of the same program, or if an earlier load of the same relation is prefetched
+ * (it then runs at its statement, after that load). Stores to the same file
+ * are kept in program order.
  *
  * With io-jobs <= 1 nothing here is used and IO runs as before.
  * SOUFFLE_IO_STATS=1 prints timing totals to stderr at the end of the run.
@@ -456,6 +458,7 @@ public:
         startTime = Clock::now();
         ioJobs = jobs;
         prefetchedIds.clear();
+        prefetchedRels.clear();
         storeTargets.clear();
         if (jobs > 1 && !pool) {
             pool = std::make_unique<IOPool>(jobs, firstLane);
@@ -500,14 +503,21 @@ public:
 
     /**
      * Queue the load with id `id` if it is eligible. `fn` performs the load and may throw.
+     * Only the first load of a relation is queued: two loads into one relation must not run
+     * at the same time (a load checks that the relation is empty and then bulk loads it,
+     * BulkInsert.h; two concurrent loads both see it empty, and the second one aborts on
+     * btree::bulkLoad's assert(empty()) or, if they overlap, both build the tree). A later load
+     * of the same relation runs at its own statement, after waitRelation() has waited for the
+     * first one, in program order as with --io-jobs=1.
      * @return true if queued; then the load statement must call finishLoad(id).
      */
     bool prefetch(std::size_t id, const void* rel, const Directives& d, std::function<void()> fn,
             const std::string& relName) {
         if (!enabled() || !deferrable(d) || storeTargets.count(targetPath(d, true)) > 0 ||
-                !prefetchedIds.insert(id).second) {
+                prefetchedRels.count(rel) > 0 || !prefetchedIds.insert(id).second) {
             return false;
         }
+        prefetchedRels.insert(rel);
         auto task = IOPool::makeTask([this, fn = std::move(fn), relName]() {
             const auto t0 = Clock::now();
             try {
@@ -1250,6 +1260,8 @@ private:
     std::vector<IOPool::TaskPtr> stores;
     std::set<std::string> storeTargets;
     std::set<std::size_t> prefetchedIds;
+    /** Relations with a queued load (at most one load per relation is queued, see prefetch()). */
+    std::set<const void*> prefetchedRels;
     std::vector<PendingLoad> pendingLoads;
 
     std::mutex errorMutex;
