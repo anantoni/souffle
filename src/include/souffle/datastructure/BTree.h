@@ -2565,11 +2565,13 @@ private:
 
     /**
      * Deletes an inner node and its subtree. Called inside a parallel region (a task of a
-     * souffle::bulk::ClearGroup), the subtrees of the top two levels are freed by tasks.
+     * souffle::bulk::ClearGroup), the subtrees of the top three levels are freed by tasks (two
+     * levels gave a few hundred tasks for a tree of a billion tuples: the last ones kept the team
+     * waiting).
      */
     static void freeInner(inner_node* n, int depth) {
 #ifdef _OPENMP
-        if (depth < 2 && omp_in_parallel() && n->getChild(0)->isInner()) {
+        if (depth < 3 && omp_in_parallel() && n->getChild(0)->isInner()) {
             const unsigned k = n->numElements + 1;
             for (unsigned i = 0; i < k; ++i) {
                 auto* c = static_cast<inner_node*>(n->children[i]);
