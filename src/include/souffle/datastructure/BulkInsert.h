@@ -1817,6 +1817,21 @@ void merge(Dst& dst, const Src& src) {
 }
 
 
+/**
+ * SOUFFLE_BULK_CHUNK_LANES=0: a tasked merge copies the source chunks into the lane of the thread
+ * that runs the copy task and buckets by lane (old). By default every source chunk gets its own lane
+ * and the bucket loop runs over the chunks, into the buckets of the running thread: in a bulk group
+ * only the threads free at the time took copy tasks (kafka-ci, 64 threads: ~15 lanes per call), so
+ * the bucket loop of a big merge had ~15 uneven items (VarPointsTo: bucket phase util 6 of 64).
+ */
+inline bool chunkLanesOn() {
+    static const bool v = [] {
+        const char* e = std::getenv("SOUFFLE_BULK_CHUNK_LANES");
+        return e == nullptr || std::string(e) != "0";
+    }();
+    return v;
+}
+
 namespace detail {
 
 /**
@@ -1879,7 +1894,21 @@ void partitionedInsertTasked(
         }
     }
 
-    if (part != nullptr) {
+    // chunk lanes (see chunkLanesOn): one lane per source chunk, bucketed by chunk into the
+    // buckets of the thread that runs the task
+    const bool byChunk = part != nullptr && chunkLanesOn();
+    Lanes<Tuple> clanes(byChunk ? part->size() : 0);
+    Lanes<Tuple>& srcLanes = byChunk ? clanes : lanes;
+    if (byChunk) {
+#pragma omp taskloop default(shared) num_tasks(boundedTasks(part->size()))
+        for (std::size_t c = 0; c < part->size(); c++) {
+            OpTimes::Probe probe_(probes, 0);
+            auto& mine = clanes[c].v;
+            for (const auto& x : (*part)[c]) {
+                mine.push_back(x);
+            }
+        }
+    } else if (part != nullptr) {
         // copy the chunks into the lane of the thread that runs the task
 #pragma omp taskloop default(shared) num_tasks(boundedTasks(part->size()))
         for (std::size_t c = 0; c < part->size(); c++) {
@@ -1890,27 +1919,30 @@ void partitionedInsertTasked(
             }
         }
     }
+    const std::size_t L = srcLanes.size();
+    auto bucketLane = [&](std::size_t l) { return byChunk ? static_cast<std::size_t>(threadIndex()) : l; };
     mark(0);
     if constexpr (K > 1) {
         if (!load && indepIndexesOn() && allIndexesSets(rel)) {
             // every index independently: splitters, buckets [k][lane][range], then all (k, range) inserts
             for (std::size_t k = 0; k < K; k++) {
-                rel.bulkWithIndex(k, [&](auto& /* ind */, const auto& cmp) { sampleSplitters(split[k], lanes, P, cmp); });
+                rel.bulkWithIndex(k, [&](auto& /* ind */, const auto& cmp) { sampleSplitters(split[k], srcLanes, P, cmp); });
                 sbuckets[k].assign(T, std::vector<std::vector<Tuple>>(P));
             }
-#pragma omp taskloop default(shared) num_tasks(boundedTasks(T))
-            for (std::size_t l = 0; l < T; l++) {
+#pragma omp taskloop default(shared) num_tasks(boundedTasks(L))
+            for (std::size_t l = 0; l < L; l++) {
                 OpTimes::Probe probe_(probes, 1);
                 if (part == nullptr) {
                     rel.bulkWithIndex(M, [&](auto& /* ind */, const auto& cmp) { dedupLane(lanes[l].v, cmp); });
                 }
+                const std::size_t bl = bucketLane(l);
                 for (std::size_t k = 0; k < K; k++) {
                     rel.bulkWithIndex(k, [&](auto& /* ind */, const auto& cmp) {
-                        auto& mine = sbuckets[k][l];
-                        bucketAll(mine, lanes[l].v, split[k], cmp);
+                        auto& mine = sbuckets[k][bl];
+                        bucketAll(mine, srcLanes[l].v, split[k], cmp);
                     });
                 }
-                releaseLane(lanes[l].v);
+                releaseLane(srcLanes[l].v);
             }
             mark(1);
 #pragma omp taskloop default(shared) num_tasks(boundedTasks(K * P))
@@ -1931,23 +1963,23 @@ void partitionedInsertTasked(
             return;
         }
     }
-    rel.bulkWithIndex(M, [&](auto& /* ind */, const auto& cmp) { sampleSplitters(masterSplit, lanes, P, cmp); });
+    rel.bulkWithIndex(M, [&](auto& /* ind */, const auto& cmp) { sampleSplitters(masterSplit, srcLanes, P, cmp); });
     for (std::size_t k = 0; k < K; k++) {
         if (k != M) {
             sbuckets[k].assign(P, std::vector<std::vector<Tuple>>(P));
         }
     }
-#pragma omp taskloop default(shared) num_tasks(boundedTasks(T))
-    for (std::size_t l = 0; l < T; l++) {
+#pragma omp taskloop default(shared) num_tasks(boundedTasks(L))
+    for (std::size_t l = 0; l < L; l++) {
         OpTimes::Probe probe_(probes, 1);
         rel.bulkWithIndex(M, [&](auto& /* ind */, const auto& cmp) {
             if (part == nullptr) {
                 dedupLane(lanes[l].v, cmp);
             }
-            auto& mine = buckets[l];
-            bucketAll(mine, lanes[l].v, masterSplit, cmp);
+            auto& mine = buckets[bucketLane(l)];
+            bucketAll(mine, srcLanes[l].v, masterSplit, cmp);
         });
-        releaseLane(lanes[l].v);
+        releaseLane(srcLanes[l].v);
     }
     mark(1);
     if (load) {
