@@ -1147,7 +1147,9 @@ public:
             MergeLocal& L = local[owner];
             std::vector<uint32_t> fresh;
             // key s gets the sorted, distinct candidate elements [b, e)
+            mergeMaxKey = 0;
             auto addKey = [&](uint32_t s, const uint32_t* b, const uint32_t* e) {
+                if (static_cast<std::size_t>(e - b) > mergeMaxKey) mergeMaxKey = static_cast<std::size_t>(e - b);
                 fresh.clear();
                 for (const uint32_t* p = b; p != e; ++p) {
                     if (!slotHas(s, *p)) fresh.push_back(*p);
@@ -1210,13 +1212,49 @@ public:
                 addKey(s, run.data(), run.data() + run.size());
             }
         };
-        runParallel(T, mergeOwned);
+        if (T > 1 && mergeSplitOn()) {
+            mergeSplit(T, parts, local);
+        } else if (mergeStatsOn() && T > 1) {
+            // SOUFFLE_SETLAYOUT_MERGE_STATS=1 (diagnosis): per call of the merge step, the wall, the
+            // owners' mean and longest time, pairs of the longest owner and the largest key's pairs
+            std::vector<double> ot(T, 0);
+            std::vector<std::size_t> on(T, 0), okey(T, 0);
+            const auto w0 = std::chrono::steady_clock::now();
+            runParallel(T, [&](std::size_t owner) {
+                const auto t0 = std::chrono::steady_clock::now();
+                std::size_t n = 0;
+                for (std::size_t t = 0; t < T; t++) n += parts[t][owner].size();
+                on[owner] = n;
+                mergeOwned(owner);
+                ot[owner] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                okey[owner] = mergeMaxKey;
+            });
+            const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count();
+            std::size_t mx = 0;
+            double sum = 0;
+            for (std::size_t o = 0; o < T; o++) {
+                sum += ot[o];
+                if (ot[o] > ot[mx]) mx = o;
+            }
+            std::size_t ntot = 0, kmax = 0;
+            for (std::size_t o = 0; o < T; o++) {
+                ntot += on[o];
+                kmax = std::max(kmax, okey[o]);
+            }
+            std::fprintf(stderr,
+                    "setlayout-merge %s round %zu T %zu pairs %zu wall %.5f mean %.5f max %.5f maxowner_pairs %zu "
+                    "maxowner_keymax %zu keymax %zu\n",
+                    name.c_str(), round, T, ntot, wall, sum / static_cast<double>(T), ot[mx], on[mx], okey[mx], kmax);
+        } else {
+            runParallel(T, mergeOwned);
+        }
         tock(2);
 
         // 4. book-keeping that touches shared state
         roundIn = (static_cast<std::size_t>(srcs.size()) + ...);
         roundFresh = 0;
         roundDem = 0;
+        std::vector<uint32_t> demotedSlots;
         for (auto& L : local) {
             roundFresh += L.tuples;
             roundDem += L.demoted.size();
@@ -1224,10 +1262,14 @@ public:
             youngEntries += L.youngEntries;
             for (auto [s, sid] : L.demoted) {
                 (void)sid;  // the set stays referenced as the key's base
-                youngSlots.push_back(s);
+                demotedSlots.push_back(s);
                 stats.demotions++;
             }
         }
+        // the split merge step demotes keys on whichever thread runs them: slot order keeps the
+        // young list independent of the schedule (the owner path gave owner, then slot order)
+        if (T > 1 && mergeSplitOn()) std::sort(demotedSlots.begin(), demotedSlots.end());
+        youngSlots.insert(youngSlots.end(), demotedSlots.begin(), demotedSlots.end());
         tock(3);
         // 5. young reverse lists, in parallel by element owner ((e / 16) % T)
         if (needReverse) {
@@ -1710,6 +1752,159 @@ private:
         (void)n;
         return 1;
 #endif
+    }
+
+    static inline thread_local std::size_t mergeMaxKey = 0;
+
+    /**
+     * SOUFFLE_SETLAYOUT_MERGE_SPLIT=0: the merge step runs each owner's keys on the owner's thread (old).
+     * By default the owners only group their pairs by key; the keys are then merged by a dynamic
+     * loop over pieces of about equal pair counts (total / (32 T)). Keys are owned in blocks of 64 slots, and keys
+     * created together are often all heavy (kafka-ci, 64 threads: rounds where one owner got 14 keys
+     * of ~15K pairs and all others none; 0.4 s of the 0.7 s of per-round merge wall was waiting).
+     */
+    static bool mergeSplitOn() {
+        static const bool on = [] {
+            const char* e = std::getenv("SOUFFLE_SETLAYOUT_MERGE_SPLIT");
+            return e == nullptr || std::string(e) != "0";
+        }();
+        return on;
+    }
+
+    /** One key's candidate elements: el[b, e) of an owner (not yet sorted for the counting path). */
+    struct KeyRun {
+        uint32_t slot;
+        uint32_t sorted;
+        std::size_t b, e;
+    };
+
+    /** Step 3 of mergeFromAll with mergeSplitOn(): group by key per owner, then merge keys by pieces. */
+    void mergeSplit(std::size_t T, std::vector<std::vector<std::vector<std::pair<uint32_t, uint32_t>>>>& parts,
+            std::vector<MergeLocal>& local) {
+        std::vector<std::vector<uint32_t>> el(T);
+        std::vector<std::vector<KeyRun>> runs(T);
+        const std::size_t nLocal = ((keys.rows() >> 6) / T + 1) * 64;
+        runParallel(T, [&](std::size_t owner) {
+            std::size_t n = 0;
+            for (std::size_t t = 0; t < T; t++) n += parts[t][owner].size();
+            if (n == 0) return;
+            auto& E = el[owner];
+            auto& R = runs[owner];
+            if (n >= countMin && n >= nLocal) {
+                // counting sort by slot (as the owner path)
+                std::vector<std::size_t> off(nLocal + 1, 0);
+                auto loc = [&](uint32_t sl) { return ((sl >> 6) / T) * 64 + (sl & 63); };
+                for (std::size_t t = 0; t < T; t++) {
+                    for (const auto& pr : parts[t][owner]) off[loc(pr.first) + 1]++;
+                }
+                for (std::size_t k = 0; k < nLocal; k++) off[k + 1] += off[k];
+                E.resize(n);
+                {
+                    std::vector<std::size_t> pos(off.begin(), off.end() - 1);
+                    for (std::size_t t = 0; t < T; t++) {
+                        for (const auto& pr : parts[t][owner]) E[pos[loc(pr.first)]++] = pr.second;
+                        std::vector<std::pair<uint32_t, uint32_t>>().swap(parts[t][owner]);
+                    }
+                }
+                for (std::size_t k = 0; k < nLocal; k++) {
+                    if (off[k] == off[k + 1]) continue;
+                    const auto sl = static_cast<uint32_t>(((k >> 6) * T + owner) * 64 + (k & 63));
+                    R.push_back(KeyRun{sl, 0, off[k], off[k + 1]});
+                }
+                return;
+            }
+            std::vector<std::pair<uint32_t, uint32_t>> pairs;
+            pairs.reserve(n);
+            for (std::size_t t = 0; t < T; t++) {
+                pairs.insert(pairs.end(), parts[t][owner].begin(), parts[t][owner].end());
+                std::vector<std::pair<uint32_t, uint32_t>>().swap(parts[t][owner]);
+            }
+            std::sort(pairs.begin(), pairs.end());
+            pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
+            E.resize(pairs.size());
+            for (std::size_t i = 0; i < pairs.size();) {
+                const uint32_t s = pairs[i].first;
+                const std::size_t b = i;
+                for (; i < pairs.size() && pairs[i].first == s; i++) E[i] = pairs[i].second;
+                R.push_back(KeyRun{s, 1, b, i});
+            }
+        });
+        // pieces of about total / (T * 32) pairs (whole keys; T * 8 left the fill round of kafka-ci,
+        // 1.7G pairs, with 8 pieces per thread and a 0.3 s tail)
+        struct Piece {
+            uint32_t owner;
+            std::size_t rb, re;
+        };
+        std::size_t total = 0;
+        for (std::size_t o = 0; o < T; o++) total += el[o].size();
+        const std::size_t target = std::max<std::size_t>(total / (T * 32) + 1, 1024);
+        std::vector<Piece> pieces;
+        for (std::size_t o = 0; o < T; o++) {
+            std::size_t acc = 0, start = 0;
+            for (std::size_t r = 0; r < runs[o].size(); r++) {
+                acc += runs[o][r].e - runs[o][r].b;
+                if (acc >= target) {
+                    pieces.push_back(Piece{static_cast<uint32_t>(o), start, r + 1});
+                    start = r + 1;
+                    acc = 0;
+                }
+            }
+            if (start < runs[o].size()) pieces.push_back(Piece{static_cast<uint32_t>(o), start, runs[o].size()});
+        }
+        const bool timed = mergeStatsOn();
+        const auto w0 = std::chrono::steady_clock::now();
+#ifdef _OPENMP
+#pragma omp parallel num_threads(static_cast<int>(T))
+#endif
+        {
+#ifdef _OPENMP
+            const auto tid = static_cast<std::size_t>(omp_get_thread_num());
+#else
+            const std::size_t tid = 0;
+#endif
+            MergeLocal& L = local[tid];
+            std::vector<uint32_t> fresh;
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 1)
+#endif
+            for (std::size_t p = 0; p < pieces.size(); p++) {
+                const Piece& pc = pieces[p];
+                auto& E = el[pc.owner];
+                for (std::size_t r = pc.rb; r < pc.re; r++) {
+                    const KeyRun& kr = runs[pc.owner][r];
+                    uint32_t* b = E.data() + kr.b;
+                    uint32_t* e = E.data() + kr.e;
+                    if (kr.sorted == 0) {
+                        std::sort(b, e);
+                        e = std::unique(b, e);
+                    }
+                    const uint32_t s = kr.slot;
+                    fresh.clear();
+                    for (const uint32_t* q = b; q != e; ++q) {
+                        if (!slotHas(s, *q)) fresh.push_back(*q);
+                    }
+                    if (fresh.empty()) continue;
+                    if (keyState[s] != YOUNG) demoteLocal(s, L);
+                    mergeInto(young[s], fresh);
+                    for (uint32_t x : fresh) {
+                        youngFp[s] += setlayout::elemFingerprint(x);
+                        if (needReverse && !fillMode) L.revAdds[(x >> 4) % T].emplace_back(x, s);
+                    }
+                    lastChange[s] = static_cast<uint32_t>(round);
+                    L.tuples += fresh.size();
+                    L.youngEntries += fresh.size();
+                }
+            }
+        }
+        if (timed) {
+            std::fprintf(stderr, "setlayout-merge-split %s round %zu T %zu pairs %zu pieces %zu wall %.5f\n",
+                    name.c_str(), round, T, total, pieces.size(),
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count());
+        }
+    }
+    static bool mergeStatsOn() {
+        static const bool on = std::getenv("SOUFFLE_SETLAYOUT_MERGE_STATS") != nullptr;
+        return on;
     }
 
     template <typename F>
