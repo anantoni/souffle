@@ -356,6 +356,30 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             return code;
         }
 
+        /**
+         * Batch skip of a query guarded by a PlanChoice: "if (<code>) " before its endQuery, so the
+         * rule's bookkeeping counts only rounds where that plan was chosen (AutoPlan.h Site::counts);
+         * "" if the query has no PlanChoice (or in the flip test mode, which has no sites).
+         */
+        std::string planBatchSkipGuard(const Query& query) {
+            if (glb.config().get("autoplan") == "flip") return "";
+            std::set<const PlanChoice*> negated;
+            visit(query, [&](const Negation& neg) {
+                if (const auto* pc = as<PlanChoice>(neg.getOperand())) {
+                    negated.insert(pc);
+                }
+            });
+            std::string code;
+            const std::string round = planRoundVars.empty() ? "0" : planRoundVars.back();
+            visit(query, [&](const PlanChoice& pc) {
+                if (code.empty()) {
+                    code = "if ([&]() { static auto& aps = " + planSiteCode(pc) + "; return aps.counts(" +
+                           (negated.count(&pc) > 0 ? "false" : "true") + ", " + round + "); }()) ";
+                }
+            });
+            return code;
+        }
+
         // Per-thread insert buffers (souffle/datastructure/BulkInsert.h), decided per loop:
         // the inserts that push into a buffer, and the buffers to flush before each loop exit.
         std::map<const Insert*, std::string> bufferedInserts;
@@ -1801,7 +1825,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 emitPlainQuery(query, out);
                 out << "}\n";
                 out << "BS_PROF(" << bsF << ".profQuery(bsQS, souffle::batchskip::nowNs() - bsQ0);)\n";
-                out << bsF << ".endQuery();\n";
+                out << planBatchSkipGuard(query) << bsF << ".endQuery();\n";
                 out << "}\n";
                 PRINT_END_COMMENT(out);
                 return;
@@ -2410,7 +2434,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     const std::string id = std::to_string(k);
                     out << "BS_PROF(" << bs->field << ".profQuery(rg_bsqs_" << id
                         << ", souffle::batchskip::nowNs() - rg_bsq0_" << id << ");)\n";
-                    out << bs->field << ".endQuery();\n";
+                    out << planBatchSkipGuard(*group[k].query) << bs->field << ".endQuery();\n";
                     schedNote("batch-skip queries in groups");
                 }
             }

@@ -21,7 +21,8 @@
  * cheaper by a margin; failed overrides back off exponentially.
  *
  * Env: SOUFFLE_AUTOPLAN=0 (static rule), =alt (F whenever it exists), default/1 (choose);
- *      SOUFFLE_AUTOPLAN_REPORT=1 (per-site report to stderr at exit).
+ *      SOUFFLE_AUTOPLAN_REPORT=1 (per-site report to stderr at exit);
+ *      SOUFFLE_AUTOPLAN_BS_IDLE=1 (batch skip counts the query of the plan not chosen; see counts()).
  *
  ***********************************************************************/
 
@@ -332,6 +333,33 @@ public:
                     (unsigned long long)cooldown);
         }
         return f;
+    }
+
+    /**
+     * Whether the batch-skip bookkeeping (Rule::endQuery) of the query of plan F (true) or S (false)
+     * counts in round `round`. A batch-skip rule judges in queries: its probe window, its decay of the
+     * recent skip share and its re-probe wait all advance once per query. The query of the plan not
+     * chosen in a round does not run, so ending it as a query fed the rule an empty "skipping" query
+     * per round: on Doop lucene 2typeH the windows of VarPointsTo <- OptArgAssign shifted by the 70 S
+     * rounds of its site, so the rule sat in a back-off exactly in the rounds where it skips 75-85%
+     * (+29 s CPU, +10%). Now a round counts for the chosen plan only; in a round with no decision (an
+     * empty relation short-circuited the test) for F only, as a program with F as its only plan would.
+     * SOUFFLE_AUTOPLAN_BS_IDLE=1 (or SOUFFLE_AUTOPLAN=0/alt): every round counts for both (the old way).
+     */
+    bool counts(bool deltaFirstPlan, std::uint64_t round) {
+        if (mode() != Mode::Choose || idleQueriesCount()) return true;
+        std::lock_guard<std::mutex> lock(mutex);
+        if (decided && round == lastRound) return lastF == deltaFirstPlan;
+        return deltaFirstPlan;
+    }
+
+    /** SOUFFLE_AUTOPLAN_BS_IDLE=1: the query of the plan not chosen still counts for batch skip */
+    static bool idleQueriesCount() {
+        static const bool b = [] {
+            const char* e = std::getenv("SOUFFLE_AUTOPLAN_BS_IDLE");
+            return e != nullptr && std::strcmp(e, "0") != 0;
+        }();
+        return b;
     }
 
     void report(std::FILE* out) const {
