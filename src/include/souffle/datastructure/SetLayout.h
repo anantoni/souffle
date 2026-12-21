@@ -1787,12 +1787,39 @@ private:
         tick();
         std::vector<uint32_t> stillYoung;
         std::vector<uint32_t> due;
-        for (uint32_t s : youngSlots) {
-            // merges since the last change of s (round was already advanced); a fill freezes all
-            if (!fillMode && round - 1 - lastChange[s] < requiredAge(s)) {
-                stillYoung.push_back(s);
-            } else {
-                due.push_back(s);
+        // merges since the last change of s (round was already advanced); a fill freezes all
+        auto isYoung = [&](uint32_t s) { return !fillMode && round - 1 - lastChange[s] < requiredAge(s); };
+        const std::size_t TY = youngSlots.size() >= (std::size_t(1) << 16) ? mergeThreads(youngSlots.size()) : 1;
+        if (TY > 1) {
+            // a scan of millions of young slots (a random read of lastChange each) on the main
+            // thread alone while the team waited (kafka-ci, 64 threads: about 0.26 s): contiguous
+            // pieces in parallel, joined in order (the same lists as the serial scan)
+            std::vector<std::vector<uint32_t>> py(TY), pd(TY);
+            const std::size_t N = youngSlots.size();
+            runParallel(TY, [&](std::size_t t) {
+                for (std::size_t i = t * N / TY; i < (t + 1) * N / TY; i++) {
+                    const uint32_t s = youngSlots[i];
+                    (isYoung(s) ? py[t] : pd[t]).push_back(s);
+                }
+            });
+            std::size_t ny = 0, nd = 0;
+            for (std::size_t t = 0; t < TY; t++) {
+                ny += py[t].size();
+                nd += pd[t].size();
+            }
+            stillYoung.reserve(ny);
+            due.reserve(nd);
+            for (std::size_t t = 0; t < TY; t++) {
+                stillYoung.insert(stillYoung.end(), py[t].begin(), py[t].end());
+                due.insert(due.end(), pd[t].begin(), pd[t].end());
+            }
+        } else {
+            for (uint32_t s : youngSlots) {
+                if (isYoung(s)) {
+                    stillYoung.push_back(s);
+                } else {
+                    due.push_back(s);
+                }
             }
         }
         // based keys: merge base and young part into young storage first (in parallel when many);
