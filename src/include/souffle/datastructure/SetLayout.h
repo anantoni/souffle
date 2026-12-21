@@ -1894,30 +1894,51 @@ private:
     /**
      * Free the frozen sets no key holds any more (when they are a quarter of the arena or more):
      * compact the arena, rebuild the intern table, and drop them from the reverse index. Also
-     * drops stale entries from the key lists of the live sets.
+     * drops stale entries from the key lists of the live sets. The arena copy, the key lists and
+     * the reverse lists are done in parallel (kafka-ci, 64 threads: the reverse lists of a few
+     * elements held by millions of sets kept one thread busy for about 0.4 s while the team
+     * waited): a long reverse list is filtered in pieces by several threads. The result is the
+     * same as a serial pass: live sets keep their order in the arena, lists keep their order.
      */
     void freeDeadSets() {
-        std::vector<uint32_t> newArena;
-        newArena.reserve(arena.size() - deadEntries);
-        std::vector<uint32_t> touched;  // elements of freed sets
-        intern.clear();
-        for (uint32_t sid = 0; sid < sets.size(); sid++) {
+        const std::size_t NS = sets.size();
+        const std::size_t T = mergeThreads(arena.size());
+        // new offsets of the live sets (in set order, as before)
+        std::vector<std::size_t> newOff(NS, 0);
+        std::size_t live = 0;
+        std::size_t nFreed = 0;
+        for (uint32_t sid = 0; sid < NS; sid++) {
+            const FrozenSet& st = sets[sid];
+            if (st.freed) continue;
+            if (st.refs == 0) {
+                nFreed++;
+                continue;
+            }
+            newOff[sid] = live;
+            live += st.size;
+        }
+        std::vector<uint32_t> newArena(live);
+        // elements of the sets freed now (marks; the reverse lists of these are filtered below)
+        std::vector<char> touchedMark(needReverse ? revOld.size() : 0, 0);
+        const int nt = static_cast<int>(T);
+#pragma omp parallel for schedule(dynamic, 256) num_threads(nt) if (T > 1)
+        for (std::size_t i = 0; i < NS; i++) {
+            const auto sid = static_cast<uint32_t>(i);
             FrozenSet& st = sets[sid];
             if (st.freed) continue;
             const uint32_t* b = arena.data() + st.off;
             if (st.refs == 0) {
-                if (needReverse) touched.insert(touched.end(), b, b + st.size);
-                st.freed = true;
-                st.size = 0;
-                st.off = 0;
+                if (needReverse) {
+                    for (const uint32_t* p = b; p != b + st.size; ++p) {
+                        if (__atomic_load_n(&touchedMark[*p], __ATOMIC_RELAXED) == 0) {
+                            __atomic_store_n(&touchedMark[*p], 1, __ATOMIC_RELAXED);
+                        }
+                    }
+                }
                 std::vector<uint32_t>().swap(st.keys);
-                stats.setsFreed++;
                 continue;
             }
-            const std::size_t off = newArena.size();
-            newArena.insert(newArena.end(), b, b + st.size);
-            st.off = off;
-            intern.insert(setlayout::mix64(st.fp), sid, [&](uint32_t id) { return setlayout::mix64(sets[id].fp); });
+            std::copy(b, b + st.size, newArena.begin() + static_cast<std::ptrdiff_t>(newOff[sid]));
             if (needReverse) {
                 auto& ks = st.keys;
                 ks.erase(std::remove_if(ks.begin(), ks.end(), [&](uint32_t k) { return !holdsBase(k, sid); }),
@@ -1925,18 +1946,100 @@ private:
                 ks.shrink_to_fit();
             }
         }
+        // book-keeping in set order (the freed flags are read by the reverse-list filter below)
+        intern.clear();
+        std::vector<std::vector<std::pair<uint64_t, uint32_t>>> internAdd(1);
+        internAdd[0].reserve(NS - nFreed);
+        for (uint32_t sid = 0; sid < NS; sid++) {
+            FrozenSet& st = sets[sid];
+            if (st.freed) continue;
+            if (st.refs == 0) {
+                st.freed = true;
+                st.size = 0;
+                st.off = 0;
+                stats.setsFreed++;
+                continue;
+            }
+            st.off = newOff[sid];
+            internAdd[0].emplace_back(setlayout::mix64(st.fp), sid);
+        }
+        std::vector<std::size_t>().swap(newOff);
         arena.swap(newArena);
+        std::vector<uint32_t>().swap(newArena);
         deadEntries = 0;
-        if (needReverse) {
-            std::sort(touched.begin(), touched.end());
-            touched.erase(std::unique(touched.begin(), touched.end()), touched.end());
-            const std::size_t T = mergeThreads(touched.size());
-            runParallel(T, [&](std::size_t t) {
-                for (std::size_t i = t; i < touched.size(); i += T) {
-                    auto& v = revOld[touched[i]];
-                    v.erase(std::remove_if(v.begin(), v.end(), [&](uint32_t sid) { return sets[sid].freed; }),
-                            v.end());
-                    v.shrink_to_fit();
+        // the intern table holds one entry per live set; its slot order does not matter (equal sets
+        // are interned once, so a find has at most one match)
+        if (T > 1 && internAdd[0].size() >= (std::size_t(1) << 16)) {
+            // shards for the parallel insert
+            std::vector<std::vector<std::pair<uint64_t, uint32_t>>> sh(T);
+            const std::size_t n = internAdd[0].size();
+            for (std::size_t t = 0; t < T; t++) {
+                sh[t].assign(internAdd[0].begin() + static_cast<std::ptrdiff_t>(n * t / T),
+                        internAdd[0].begin() + static_cast<std::ptrdiff_t>(n * (t + 1) / T));
+            }
+            std::vector<std::pair<uint64_t, uint32_t>>().swap(internAdd[0]);
+            intern.bulkInsert(sh, [&](uint32_t id) { return setlayout::mix64(sets[id].fp); }, T);
+        } else {
+            for (auto [h, sid] : internAdd[0]) {
+                intern.insert(h, sid, [&](uint32_t id) { return setlayout::mix64(sets[id].fp); });
+            }
+        }
+        if (!needReverse) return;
+        // the reverse lists of the touched elements: short lists one per item, long ones in pieces
+        constexpr std::size_t PIECE = std::size_t(1) << 15;
+        struct Item {
+            uint32_t e;
+            std::size_t lo, hi;  // piece [lo, hi) of a long list; hi == 0: the whole (short) list
+        };
+        std::vector<Item> items;
+        std::vector<uint32_t> longLists;
+        std::vector<std::size_t> first;  // items of long list l: [first[l], first[l + 1])
+        for (std::size_t e = 0; e < touchedMark.size(); e++) {
+            if (__atomic_load_n(&touchedMark[e], __ATOMIC_RELAXED) == 0) continue;
+            const std::size_t n = revOld[e].size();
+            if (T > 1 && n > 2 * PIECE) {
+                longLists.push_back(static_cast<uint32_t>(e));
+                first.push_back(items.size());
+                for (std::size_t lo = 0; lo < n; lo += PIECE) {
+                    items.push_back(Item{static_cast<uint32_t>(e), lo, std::min(n, lo + PIECE)});
+                }
+            } else {
+                items.push_back(Item{static_cast<uint32_t>(e), 0, 0});
+            }
+        }
+        std::vector<char>().swap(touchedMark);
+        auto isFreed = [&](uint32_t sid) { return sets[sid].freed; };
+        // kept entries of each piece of a long list
+        std::vector<std::vector<uint32_t>> kept(items.size());
+#pragma omp parallel for schedule(dynamic, 16) num_threads(nt) if (T > 1)
+        for (std::size_t i = 0; i < items.size(); i++) {
+            const Item& it = items[i];
+            auto& v = revOld[it.e];
+            if (it.hi == 0) {
+                v.erase(std::remove_if(v.begin(), v.end(), isFreed), v.end());
+                v.shrink_to_fit();
+            } else {
+                auto& k = kept[i];
+                for (std::size_t j = it.lo; j < it.hi; j++) {
+                    if (!isFreed(v[j])) k.push_back(v[j]);
+                }
+            }
+        }
+        // long lists: the pieces joined in order
+        if (!longLists.empty()) {
+            first.push_back(items.size());
+            runParallel(std::min(T, longLists.size()), [&](std::size_t t) {
+                const std::size_t TL = std::min(T, longLists.size());
+                for (std::size_t l = t; l < longLists.size(); l += TL) {
+                    std::size_t n = 0;
+                    for (std::size_t i = first[l]; i < first[l + 1]; i++) n += kept[i].size();
+                    std::vector<uint32_t> nv;
+                    nv.reserve(n);
+                    for (std::size_t i = first[l]; i < first[l + 1]; i++) {
+                        nv.insert(nv.end(), kept[i].begin(), kept[i].end());
+                        std::vector<uint32_t>().swap(kept[i]);
+                    }
+                    revOld[longLists[l]].swap(nv);
                 }
             });
         }
@@ -1953,53 +2056,114 @@ private:
 
     /**
      * promote() of every slot in due, with T threads. Slots are sharded by the hash of their
-     * fingerprint, so equal sets (and the existing set a slot may reuse) fall in one shard: each
-     * shard decides serially, reading the intern table, which only changes afterwards. New sets
-     * get ids and arena space by shard (prefix sums), then the intern table and the reverse index
-     * are filled in parallel.
+     * fingerprint, so equal sets (and the existing set a slot may reuse) fall in one shard. The
+     * lookups in the intern table (a compare of the whole set on a hit) run in parallel over the
+     * slots, not the shards: many keys with one equal set (kafka: a million slots, one shard) held
+     * one thread for about a second while the team waited. Each shard then picks, serially and
+     * by fingerprint only, a representative for every new set; the slots are checked against their
+     * representative in parallel, and a shard where a check fails (a fingerprint shared by two
+     * different sets) is decided again exactly, as before. The result does not depend on T. New
+     * sets get ids and arena space by shard (prefix sums), then the intern table and the reverse
+     * index are filled in parallel.
      */
     void promoteMany(const std::vector<uint32_t>& due, std::size_t T) {
         constexpr unsigned SB = 10;
         constexpr std::size_t S = std::size_t(1) << SB;
         const int nt = static_cast<int>(T);
-        std::vector<std::vector<uint32_t>> byShard(S);
-        for (uint32_t s : due) byShard[setlayout::mix64(youngFp[s]) >> (64 - SB)].push_back(s);
-        // per shard: target of each slot (existing set id, or NONE - 1 - local index of a new set),
-        // representative slot of each new set
-        std::vector<std::vector<uint32_t>> target(S);
+        const std::size_t N = due.size();
+        auto shardOf = [&](uint32_t s) { return static_cast<std::size_t>(setlayout::mix64(youngFp[s]) >> (64 - SB)); };
+        // the slots grouped by shard (in the order of due within a shard): slots of shard sh are
+        // flat[shOff[sh], shOff[sh + 1])
+        std::vector<std::size_t> shOff(S + 1, 0);
+        std::vector<uint32_t> flat(N);
+        {
+            std::vector<uint16_t> shOfDue(N);
+            for (std::size_t i = 0; i < N; i++) {
+                shOfDue[i] = static_cast<uint16_t>(shardOf(due[i]));
+                shOff[shOfDue[i] + 1]++;
+            }
+            for (std::size_t sh = 0; sh < S; sh++) shOff[sh + 1] += shOff[sh];
+            std::vector<std::size_t> pos(shOff.begin(), shOff.end() - 1);
+            for (std::size_t i = 0; i < N; i++) flat[pos[shOfDue[i]]++] = due[i];
+        }
+        // target of each slot: existing set id, or NONE - 1 - local index of a new set of its shard
+        std::vector<uint32_t> tgt(N);
+        auto findSet = [&](uint32_t s) {
+            const std::vector<uint32_t>& v = young[s];
+            const uint64_t fp = youngFp[s];
+            return intern.find(setlayout::mix64(fp), [&](uint32_t id) {
+                return sets[id].fp == fp && sets[id].size == v.size() &&
+                       std::equal(v.begin(), v.end(), arena.begin() + sets[id].off);
+            });
+        };
+#pragma omp parallel for schedule(dynamic, 256) num_threads(nt)
+        for (std::size_t j = 0; j < N; j++) {
+            tgt[j] = findSet(flat[j]);
+        }
+        // per shard: representative slot of each new set
         std::vector<std::vector<uint32_t>> newRep(S);
         std::vector<std::size_t> newEntries(S, 0);
-#pragma omp parallel for schedule(dynamic, 1) num_threads(nt)
-        for (std::size_t sh = 0; sh < S; sh++) {
-            auto& tg = target[sh];
+        // exact choice of the representatives of one shard (the slots of a set not in the intern table
+        // are compared with the earlier representatives of equal fingerprint)
+        auto exactShard = [&](std::size_t sh) {
             auto& reps = newRep[sh];
+            reps.clear();
+            newEntries[sh] = 0;
             std::unordered_multimap<uint64_t, uint32_t> local;  // fingerprint -> index in reps
-            tg.reserve(byShard[sh].size());
-            for (uint32_t s : byShard[sh]) {
+            for (std::size_t j = shOff[sh]; j < shOff[sh + 1]; j++) {
+                if (tgt[j] != NONE) continue;  // an existing set
+                const uint32_t s = flat[j];
                 const std::vector<uint32_t>& v = young[s];
                 const uint64_t fp = youngFp[s];
-                uint32_t sid = intern.find(setlayout::mix64(fp), [&](uint32_t id) {
-                    return sets[id].fp == fp && sets[id].size == v.size() &&
-                           std::equal(v.begin(), v.end(), arena.begin() + sets[id].off);
-                });
-                if (sid == NONE) {
-                    std::size_t k = reps.size();
-                    auto [lb, ub] = local.equal_range(fp);
-                    for (auto it = lb; it != ub; ++it) {
-                        if (young[reps[it->second]] == v) {
-                            k = it->second;
-                            break;
-                        }
+                std::size_t k = reps.size();
+                auto [lb, ub] = local.equal_range(fp);
+                for (auto it = lb; it != ub; ++it) {
+                    if (young[reps[it->second]] == v) {
+                        k = it->second;
+                        break;
                     }
-                    if (k == reps.size()) {
-                        local.emplace(fp, static_cast<uint32_t>(k));
-                        reps.push_back(s);
-                        newEntries[sh] += v.size();
-                    }
-                    sid = static_cast<uint32_t>(NONE - 1 - k);
                 }
-                tg.push_back(sid);
+                if (k == reps.size()) {
+                    local.emplace(fp, static_cast<uint32_t>(k));
+                    reps.push_back(s);
+                    newEntries[sh] += v.size();
+                }
+                tgt[j] = static_cast<uint32_t>(NONE - 1 - k);
             }
+        };
+        std::vector<char> bad(S, 0);
+#pragma omp parallel for schedule(dynamic, 1) num_threads(nt)
+        for (std::size_t sh = 0; sh < S; sh++) {
+            auto& reps = newRep[sh];
+            std::unordered_map<uint64_t, uint32_t> local;  // fingerprint -> index in reps
+            for (std::size_t j = shOff[sh]; j < shOff[sh + 1]; j++) {
+                if (tgt[j] != NONE) continue;
+                const uint32_t s = flat[j];
+                auto [it, fresh] = local.emplace(youngFp[s], static_cast<uint32_t>(reps.size()));
+                if (fresh) {
+                    reps.push_back(s);
+                    newEntries[sh] += young[s].size();
+                }
+                tgt[j] = static_cast<uint32_t>(NONE - 1 - it->second);
+            }
+        }
+        // check every non-representative new-set slot against its representative, in parallel
+#pragma omp parallel for schedule(dynamic, 256) num_threads(nt)
+        for (std::size_t j = 0; j < N; j++) {
+            const uint32_t t = tgt[j];
+            if (t >= NONE || t < NONE - 1 - N) continue;  // an existing set
+            const uint32_t s = flat[j];
+            const std::size_t sh = shardOf(s);
+            const uint32_t rep = newRep[sh][NONE - 1 - t];
+            if (rep != s && young[rep] != young[s]) __atomic_store_n(&bad[sh], 1, __ATOMIC_RELAXED);
+        }
+        for (std::size_t sh = 0; sh < S; sh++) {
+            if (bad[sh] == 0) continue;
+            // undo the fingerprint-only choice of this shard and decide it exactly
+            for (std::size_t j = shOff[sh]; j < shOff[sh + 1]; j++) {
+                if (tgt[j] >= NONE - 1 - N && tgt[j] != NONE) tgt[j] = NONE;
+            }
+            exactShard(sh);
         }
         std::vector<std::size_t> sidBase(S + 1, 0), arenaBase(S + 1, 0);
         for (std::size_t sh = 0; sh < S; sh++) {
@@ -2037,15 +2201,16 @@ private:
                 }
                 a.created++;
             }
-            for (std::size_t i = 0; i < byShard[sh].size(); i++) {
-                const uint32_t s = byShard[sh][i];
-                uint32_t sid = target[sh][i];
+            for (std::size_t j = shOff[sh]; j < shOff[sh + 1]; j++) {
+                const uint32_t s = flat[j];
+                uint32_t sid = tgt[j];
                 if (sid >= NONE - 1 - newRep[sh].size() && sid != NONE) {
                     sid = static_cast<uint32_t>(sid0 + sidBase[sh] + (NONE - 1 - sid));
                 } else {
                     a.hits++;
                     if (sets[sid].refs == 0) a.revived += sets[sid].size;  // a dead set comes back
                 }
+                tgt[j] = sid;
                 FrozenSet& st = sets[sid];
                 st.refs++;
                 const std::size_t sz = young[s].size();
@@ -2053,19 +2218,26 @@ private:
                     st.keys.push_back(s);
                     a.stale += sz;
                 }
-                keyState[s] = sid;
                 a.entries += sz;
-                std::vector<uint32_t>().swap(young[s]);
-                youngFp[s] = 0;
             }
+        }
+        // the young sets of the promoted slots are dropped in parallel over the slots (a shard can
+        // hold most of them)
+#pragma omp parallel for schedule(dynamic, 1024) num_threads(nt)
+        for (std::size_t j = 0; j < N; j++) {
+            const uint32_t s = flat[j];
+            keyState[s] = tgt[j];
+            std::vector<uint32_t>().swap(young[s]);
+            youngFp[s] = 0;
         }
         // the hits above are counted per slot that reused an existing set; new-set slots other
         // than the representative are hits on the set created in this pass (as promote() counts)
         for (std::size_t sh = 0; sh < S; sh++) {
             const Acc& a = acc[sh];
+            const std::size_t cnt = shOff[sh + 1] - shOff[sh];
             stats.setsCreated += a.created;
-            stats.internHits += a.hits + (byShard[sh].size() - a.hits - a.created);
-            stats.promotions += byShard[sh].size();
+            stats.internHits += a.hits + (cnt - a.hits - a.created);
+            stats.promotions += cnt;
             deadEntries -= a.revived;
             staleYoung += a.stale;
             youngEntries -= a.entries;
