@@ -42,6 +42,7 @@
  *                                        default "backoff": the stop is a back-off like any other, judged
  *                                        per probe window, and the rule re-probes later
  *   SOUFFLE_BATCH_SKIP_FIRST_MAX_ROWS=n  before MIN_ACTS, payload-delta queries larger than this run plain (100000)
+ *   SOUFFLE_BATCH_SKIP_ALONE_MIN_ROWS=n  payload-delta queries smaller than this run plain, in the rule group (512)
  *   SOUFFLE_BATCH_SKIP_STATS=1           print per-rule counters to stderr at the end of the loop
  *   SOUFFLE_BATCH_SKIP_LOCAL=B           per thread, a direct-mapped cache of up to 2^B recent claims of the
  *                                        running query (default 16, 0 = off): a repeated claim is skipped
@@ -406,6 +407,7 @@ public:
         reprobe = static_cast<uint64_t>(envD("SOUFFLE_BATCH_SKIP_REPROBE", 32));
         reprobeWait = reprobe;
         probeMaxRows = static_cast<uint64_t>(envD("SOUFFLE_BATCH_SKIP_FIRST_MAX_ROWS", 100000));
+        aloneMinRows = static_cast<uint64_t>(envD("SOUFFLE_BATCH_SKIP_ALONE_MIN_ROWS", 512));
         const char* mh = std::getenv("SOUFFLE_BATCH_SKIP_MIN_HIT");
         minHit = mh != nullptr ? std::strtod(mh, nullptr) : 0.50;
         const char* lc = std::getenv("SOUFFLE_BATCH_SKIP_LOCAL");
@@ -476,9 +478,16 @@ public:
      * probeMaxRows outer tuples runs plain: a rule that never skips would otherwise pay the grouping of
      * a huge delta before the in-query check can stop it. Edge-delta queries keep the plain loop order
      * and stop claiming as soon as the in-query check fires, so they always may skip.
+     * A payload-delta query with fewer than aloneMinRows outer tuples runs plain too: its skipping form
+     * runs alone (a parallel region of its own before the rule group), and a few groups of heavy rows
+     * kept most of the team waiting (kafka-ci, 64 threads: one such rule, 316 regions, about 1.1 s of
+     * wall time on 7 thread-s of work); the plain form runs in the group, where its loop splits.
      */
     bool useSkip(bool payloadOuter, std::size_t outerSize) const {
         if (!active()) {
+            return false;
+        }
+        if (payloadOuter && outerSize < aloneMinRows) {
             return false;
         }
         return !payloadOuter || st.acts >= minActs || outerSize <= probeMaxRows;
@@ -1405,6 +1414,7 @@ private:
     uint64_t lastElems = 0, lastSkipped = 0, skipQueries = 0, plainQueries = 0, probeQueries = 0, offQueries = 0;
     uint64_t switchesOff = 0, reprobes = 0, reprobeWait = 32;
     uint64_t probeMaxRows = 100000;
+    uint64_t aloneMinRows = 512;
     double recentElems = 0, recentSkipped = 0;
     double minHit = 0.50;
     uint64_t queries = 0;
