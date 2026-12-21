@@ -49,6 +49,7 @@
 #include <cstdlib>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -2283,6 +2284,56 @@ void purgeKeepNodes(Rel& rel) {
 }
 
 /**
+ * SOUFFLE_CLEAR_TIMES=1 (run time, diagnosis): wall time of every clear of a ClearGroup, summed per
+ * (group size, position) and printed at exit with the region wall times.
+ */
+struct ClearTimes {
+    struct Slot {
+        std::atomic<std::uint64_t> ns{0}, maxns{0}, calls{0};
+    };
+    static bool on() {
+        static const bool v = [] {
+            const char* e = std::getenv("SOUFFLE_CLEAR_TIMES");
+            return e != nullptr && std::string(e) != "0";
+        }();
+        return v;
+    }
+    static ClearTimes& get() {
+        static ClearTimes t;
+        return t;
+    }
+    Slot& slot(std::size_t n, std::size_t i) {
+        std::lock_guard<std::mutex> lock(m);
+        return slots[{n, i}];
+    }
+    std::mutex m;
+    std::map<std::pair<std::size_t, std::size_t>, Slot> slots;
+    std::atomic<std::uint64_t> wall{0}, runs{0};
+    ~ClearTimes() {
+        if (!on()) {
+            return;
+        }
+        std::vector<std::pair<std::uint64_t, std::string>> rows;
+        std::uint64_t sum = 0;
+        for (auto& [k, v] : slots) {
+            sum += v.ns.load();
+            char b[160];
+            std::snprintf(b, sizeof b, "  group %zu op %zu: %.3f s, max %.3f ms, calls %llu", k.first, k.second,
+                    static_cast<double>(v.ns.load()) * 1e-9, static_cast<double>(v.maxns.load()) * 1e-6,
+                    static_cast<unsigned long long>(v.calls.load()));
+            rows.push_back({v.ns.load(), b});
+        }
+        std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::fprintf(stderr, "clear times: %llu group runs, wall %.3f s, sum of clears %.3f s\n",
+                static_cast<unsigned long long>(runs.load()), static_cast<double>(wall.load()) * 1e-9,
+                static_cast<double>(sum) * 1e-9);
+        for (std::size_t i = 0; i < rows.size() && i < 20; i++) {
+            std::fprintf(stderr, "%s\n", rows[i].second.c_str());
+        }
+    }
+};
+
+/**
  * Independent clears (relation purges) run as concurrent tasks: the nodes of several relations
  * are freed at the same time. The synthesiser only groups clears of different relations that no
  * later statement of their run touches. SOUFFLE_CLEAR_GROUP=0: one after another.
@@ -2291,11 +2342,47 @@ class ClearGroup {
 public:
     template <class F>
     void add(F&& f) {
+        if (ClearTimes::on()) {
+            const std::size_t i = ops.size();
+            ops.emplace_back([this, i, g = std::function<void()>(std::forward<F>(f))]() {
+                const auto t0 = std::chrono::steady_clock::now();
+                g();
+                const auto ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - t0)
+                                                                   .count());
+                pending.push_back({i, ns});
+            });
+            return;
+        }
         ops.emplace_back(std::forward<F>(f));
     }
 
     /** Run all clears; must be called outside of a parallel region. */
     void run() {
+        if (ClearTimes::on()) {
+            const auto t0 = std::chrono::steady_clock::now();
+            pending.reserve(ops.size());
+            runOps();
+            auto& ct = ClearTimes::get();
+            ct.wall += static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+            ct.runs++;
+            for (auto& [i, ns] : pending.v) {
+                auto& sl = ct.slot(ops.size(), i);
+                sl.ns += ns;
+                sl.calls++;
+                std::uint64_t m = sl.maxns.load();
+                while (ns > m && !sl.maxns.compare_exchange_weak(m, ns)) {
+                }
+            }
+            pending.v.clear();
+            return;
+        }
+        runOps();
+    }
+
+private:
+    void runOps() {
         Times::Scope timeScope(Times::Clear);
         const int T = std::min(maxThreads(), roundTeam());
         if (ops.size() < 2 || T < 2 || !enabled()) {
@@ -2318,6 +2405,7 @@ public:
 #endif
     }
 
+public:
     /** SOUFFLE_CLEAR_WIDE=0: a team of one thread per clear, as before. */
     static bool wideTeam() {
         static const bool on = [] {
@@ -2337,6 +2425,18 @@ public:
 
 private:
     std::vector<std::function<void()>> ops;
+    /** SOUFFLE_CLEAR_TIMES: (op, ns) of this run; pushed by the tasks */
+    struct Pending {
+        std::mutex m;
+        std::vector<std::pair<std::size_t, std::uint64_t>> v;
+        void reserve(std::size_t n) {
+            v.reserve(n);
+        }
+        void push_back(std::pair<std::size_t, std::uint64_t> x) {
+            std::lock_guard<std::mutex> lock(m);
+            v.push_back(x);
+        }
+    } pending;
 };
 
 }  // namespace bulk
