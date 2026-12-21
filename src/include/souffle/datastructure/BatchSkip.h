@@ -1082,7 +1082,13 @@ private:
      * moves the shards of a large query in parallel, and a growth rehashes the regions in parallel.
      */
     struct Frozen {
-        std::vector<Slot> slots;    // TSHARDS regions of `cap` slots each
+        /** Raw slot memory: Slot is an implicit-lifetime type, and a slot is empty while h == 0. */
+        struct RawDelete {
+            void operator()(Slot* p) const {
+                ::operator delete(static_cast<void*>(p));
+            }
+        };
+        std::unique_ptr<Slot, RawDelete> slots;  // TSHARDS regions of `cap` slots each
         std::size_t cap = 0;        // slots per region (power of two; 0 = empty)
         std::size_t n = 0;          // claims in all regions
         std::vector<uint32_t> cnt;  // claims per region
@@ -1094,7 +1100,7 @@ private:
                 return false;
             }
             const std::size_t mask = cap - 1;
-            const Slot* r = slots.data() + region(h) * cap;
+            const Slot* r = slots.get() + region(h) * cap;
             std::size_t i = static_cast<std::size_t>(h) & mask;
             while (r[i].h != 0) {
                 if (r[i].h == h && r[i].k == k) {
@@ -1107,7 +1113,7 @@ private:
         /** Inserts into region t (h maps to t); the region has room. */
         void put(std::size_t t, const Key& k, uint64_t h) {
             const std::size_t mask = cap - 1;
-            Slot* r = slots.data() + t * cap;
+            Slot* r = slots.get() + t * cap;
             std::size_t i = static_cast<std::size_t>(h) & mask;
             while (r[i].h != 0) {
                 i = (i + 1) & mask;
@@ -1116,28 +1122,39 @@ private:
             r[i].k = k;
             cnt[t]++;
         }
-        /** Regions of c slots each; the claims are rehashed region by region, in parallel if par. */
+        /**
+         * Regions of c slots each; the claims are rehashed region by region, in parallel if par.
+         * Every region is emptied (h = 0) by the thread that refills it: a serial fill of the
+         * new array (TSHARDS x c slots) kept the other threads waiting while the table grew
+         * (spring-2objH, 64 threads: about 0.45 s of the main thread alone). A big new array
+         * is emptied in parallel even when there are few claims to move (env
+         * SOUFFLE_BATCH_SKIP_FREEZE_SERIAL=1: one serial fill, as before).
+         */
         void resize(std::size_t c, bool par) {
-            std::vector<Slot> old;
-            old.swap(slots);
+            std::unique_ptr<Slot, RawDelete> old(std::move(slots));
             const std::size_t oc = cap;
-            slots.assign(TSHARDS * c, Slot{0, Key{}});
+            slots.reset(static_cast<Slot*>(::operator new(TSHARDS * c * sizeof(Slot))));
             cap = c;
             if (cnt.empty()) {
                 cnt.assign(TSHARDS, 0);
             }
-            if (oc == 0) {
-                return;
-            }
             auto move = [&](std::size_t t) {
+                Slot* r = slots.get() + t * c;
+                for (std::size_t i = 0; i < c; i++) {
+                    r[i].h = 0;
+                }
                 cnt[t] = 0;
+                if (oc == 0) {
+                    return;
+                }
                 for (std::size_t i = t * oc; i < (t + 1) * oc; i++) {
-                    if (old[i].h != 0) {
-                        put(t, old[i].k, old[i].h);
+                    if (old.get()[i].h != 0) {
+                        put(t, old.get()[i].k, old.get()[i].h);
                     }
                 }
             };
-            if (par) {
+            const bool parFill = !serialFill() && teamAvailable() && TSHARDS * c * sizeof(Slot) >= (std::size_t(4) << 20);
+            if (par || parFill) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 16) num_threads(roundTeam())
 #endif
@@ -1150,8 +1167,15 @@ private:
                 }
             }
         }
+        static bool serialFill() {
+            static const bool v = [] {
+                const char* e = std::getenv("SOUFFLE_BATCH_SKIP_FREEZE_SERIAL");
+                return e != nullptr && std::string(e) == "1";
+            }();
+            return v;
+        }
         void reset() {
-            std::vector<Slot>().swap(slots);
+            slots.reset();
             std::vector<uint32_t>().swap(cnt);
             cap = 0;
             n = 0;
