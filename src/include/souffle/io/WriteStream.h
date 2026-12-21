@@ -99,6 +99,15 @@ public:
      * the IO pool and written in order by a writer thread. Used by AsyncIO::streamBegin().
      */
 
+    /** Env SOUFFLE_STREAM_JOIN=1: copy a streamed part per chunk and join the short blocks after (old way). */
+    static bool joinAfterCopy() {
+        static const bool v = [] {
+            const char* e = std::getenv("SOUFFLE_STREAM_JOIN");
+            return e != nullptr && std::string(e) == "1";
+        }();
+        return v;
+    }
+
     /** True if this stream can be written in parts (a block format, not a size summary). */
     bool streamable() const {
         return !summary && arity > 0 && blockRows() > 0;
@@ -150,17 +159,52 @@ public:
         if constexpr (HasPartition<T>::value) {
 #ifdef _OPENMP
             auto chunks = relation.partition();
-            if (chunks.size() >= 4 && omp_get_max_threads() > 1 && !omp_in_parallel()) {
-                std::vector<std::vector<std::shared_ptr<Block>>> chunkBlocks(chunks.size());
+            // groups of neighbouring chunks, each copied by one thread into full blocks (a partial
+            // block carries over from one chunk to the next), about four blocks per group, so only
+            // the last block of a group can be short and the join below copies little. Joining the
+            // short blocks of every chunk copied most of a round's tuples a second time, on this
+            // thread alone while the team waited (spring-2objH, 64 threads: about 0.5 s); one group
+            // per chunk with no join made many small blocks (a format and a write each). Env
+            // SOUFFLE_STREAM_JOIN=1: one group per chunk, as before.
+            std::size_t G = chunks.size();
+            if (!joinAfterCopy()) {
+                std::size_t n = 0;
+                if constexpr (HasSize<T>::value) {
+                    n = static_cast<std::size_t>(relation.size());
+                }
+                const std::size_t team = static_cast<std::size_t>(std::max(1, souffle::roundTeam()));
+                G = std::min(chunks.size(), std::min(2 * team, n / (4 * std::max<std::size_t>(1, rowsPerBlock))));
+            }
+            if (G >= (joinAfterCopy() ? 4 : 2) && omp_get_max_threads() > 1 && !omp_in_parallel()) {
+                std::vector<std::vector<std::shared_ptr<Block>>> groupBlocks(G);
                 // the team of the current round: a team of another size makes libgomp end and
                 // start threads, here and again at the next region of the round (RoundTeam.h)
 #pragma omp parallel for schedule(dynamic, 1) num_threads(souffle::roundTeam())
-                for (std::size_t c = 0; c < chunks.size(); ++c) {
-                    copyRange(chunks[c], chunkBlocks[c]);
+                for (std::size_t g = 0; g < G; ++g) {
+                    const std::size_t lo = g * chunks.size() / G;
+                    const std::size_t hi = (g + 1) * chunks.size() / G;
+                    auto& out = groupBlocks[g];
+                    std::shared_ptr<Block> block;
+                    for (std::size_t c = lo; c < hi; ++c) {
+                        for (const auto& tuple : chunks[c]) {
+                            if (!block) {
+                                block = std::make_shared<Block>();
+                            }
+                            const RamDomain* data = tupleData(tuple);
+                            block->data.insert(block->data.end(), data, data + arity);
+                            if (++block->rows == rowsPerBlock) {
+                                out.push_back(std::move(block));
+                                block.reset();
+                            }
+                        }
+                    }
+                    if (block) {
+                        out.push_back(std::move(block));
+                    }
                 }
                 // join small neighbouring blocks
                 std::shared_ptr<Block> acc;
-                for (auto& blocks : chunkBlocks) {
+                for (auto& blocks : groupBlocks) {
                     for (auto& block : blocks) {
                         if (acc && acc->rows + block->rows <= rowsPerBlock) {
                             acc->data.insert(acc->data.end(), block->data.begin(), block->data.end());
@@ -307,6 +351,10 @@ protected:
     struct HasPartition : std::false_type {};
     template <typename S>
     struct HasPartition<S, std::void_t<decltype(std::declval<const S&>().partition())>> : std::true_type {};
+    template <typename S, typename = void>
+    struct HasSize : std::false_type {};
+    template <typename S>
+    struct HasSize<S, std::void_t<decltype(std::declval<const S&>().size())>> : std::true_type {};
 
     /** State of a stream written in parts (streamStart()). */
     struct StreamState {
