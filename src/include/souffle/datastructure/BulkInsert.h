@@ -38,6 +38,7 @@
 #include "souffle/datastructure/DupFilter.h"
 #include "souffle/datastructure/HeadCheck.h"
 #include "souffle/utility/ParallelUtil.h"
+#include "souffle/utility/Reaper.h"
 #include "souffle/datastructure/HybridTraits.h"
 #include <algorithm>
 #include <atomic>
@@ -2446,6 +2447,7 @@ public:
 private:
     void runOps() {
         Times::Scope timeScope(Times::Clear);
+        reaper::Scope reaperScope;  // big B-trees cleared here are freed in the background
         const int T = std::min(maxThreads(), roundTeam());
         if (ops.size() < 2 || T < 2 || !enabled()) {
             for (auto& op : ops) {

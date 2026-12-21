@@ -26,12 +26,14 @@
 #include "souffle/utility/ContainerUtil.h"
 #include "souffle/utility/MiscUtil.h"
 #include "souffle/utility/ParallelUtil.h"
+#include "souffle/utility/Reaper.h"
 #include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <functional>
 #include <iterator>
 #include <cstdlib>
 #include <string>
@@ -2279,6 +2281,15 @@ public:
      * Clears this tree.
      */
     void clear() {
+        if (root != nullptr && reaper::inScope() && root->isInner() && root->getChild(0)->isInner() &&
+                root->getChild(0)->getChild(0)->isInner()) {
+            // inside a ClearGroup: a big tree's nodes are deleted by the reaper threads (Reaper.h)
+            postToReaper(static_cast<inner_node*>(root));
+            root = nullptr;
+            leftmost = nullptr;
+            count.store(0, std::memory_order_relaxed);
+            return;
+        }
         if (root != nullptr) {
             if (root->isLeaf()) {
                 delete static_cast<leaf_node*>(root);
@@ -2420,6 +2431,19 @@ public:
      * is freed by the tasks of a parallel region of its own (env SOUFFLE_PAR_CLEAR=0: off).
      */
     void clearParallel() {
+        if (reaper::inScope()) {
+            clear();  // posts a big tree to the reaper
+            return;
+        }
+        if (root != nullptr && reaper::anyPurge() && root->isInner() && root->getChild(0)->isInner() &&
+                root->getChild(0)->getChild(0)->isInner()) {
+            // a purge outside a ClearGroup (e.g. of a relation no later statement reads)
+            postToReaper(static_cast<inner_node*>(root));
+            root = nullptr;
+            leftmost = nullptr;
+            count.store(0, std::memory_order_relaxed);
+            return;
+        }
 #ifdef _OPENMP
         if (root != nullptr && !omp_in_parallel() && root->isInner() && root->getChild(0)->isInner() &&
                 root->getChild(0)->getChild(0)->isInner() && parallelClearOn() && omp_get_max_threads() > 1) {
@@ -2569,6 +2593,31 @@ private:
      * levels gave a few hundred tasks for a tree of a billion tuples: the last ones kept the team
      * waiting).
      */
+    /** Detach the subtrees two levels below n and post their deletes to the reaper; n and its children go too. */
+    static void postToReaper(inner_node* n) {
+        std::vector<std::function<void()>> items;
+        const unsigned k = n->numElements + 1;
+        for (unsigned i = 0; i < k; ++i) {
+            auto* c = static_cast<inner_node*>(n->children[i]);
+            n->children[i] = nullptr;
+            const unsigned kc = c->numElements + 1;
+            for (unsigned j = 0; j < kc; ++j) {
+                node* g = c->children[j];
+                c->children[j] = nullptr;
+                items.emplace_back([g] {
+                    if (g->isLeaf()) {
+                        delete static_cast<leaf_node*>(g);
+                    } else {
+                        delete static_cast<inner_node*>(g);
+                    }
+                });
+            }
+            items.emplace_back([c] { delete c; });
+        }
+        items.emplace_back([n] { delete n; });
+        reaper::Reaper::get().post(std::move(items));
+    }
+
     static void freeInner(inner_node* n, int depth) {
 #ifdef _OPENMP
         if (depth < 3 && omp_in_parallel() && n->getChild(0)->isInner()) {
