@@ -1445,7 +1445,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 out << "const std::size_t bsNB = souffle::batchskip::bucketsFor(" << relSizeExpr(outerName)
                     << ", bsNT);\n";
                 out << "std::vector<std::vector<" << rowT << ">> bsBk(bsNT * bsNB);\n";
-                out << "std::vector<" << rowT << "> bsAll;\n";
+                out << "souffle::batchskip::RowBuf<" << rowT << "> bsAll;\n";
                 out << "std::vector<std::size_t> bsOff(bsNB + 1, 0);\n";
                 out << "std::vector<std::vector<souffle::batchskip::GroupTask>> bsGT(bsNT);\n";
                 out << "std::vector<souffle::batchskip::SliceTask> bsTasks;\n";

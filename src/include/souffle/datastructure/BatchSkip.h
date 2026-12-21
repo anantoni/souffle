@@ -69,9 +69,42 @@
 #include <unordered_set>
 #include <string>
 #include <unordered_map>
+#include <new>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace souffle::batchskip {
+
+/** Allocator that leaves trivially constructible values uninitialised on resize(). */
+template <class T>
+struct NoInitAlloc : std::allocator<T> {
+    template <class U>
+    struct rebind {
+        using other = NoInitAlloc<U>;
+    };
+    NoInitAlloc() = default;
+    template <class U>
+    NoInitAlloc(const NoInitAlloc<U>&) noexcept {}
+    template <class U>
+    void construct(U* p) noexcept(std::is_nothrow_default_constructible<U>::value) {
+        ::new (static_cast<void*>(p)) U;
+    }
+    template <class U, class... A>
+    void construct(U* p, A&&... a) {
+        ::new (static_cast<void*>(p)) U(std::forward<A>(a)...);
+    }
+};
+
+/**
+ * The gathered rows of a batch-skip query. The buffer is sized inside an omp single that the whole
+ * team waits for, and every row is written by the parallel copy that follows: no zero fill there
+ * (it held the team up to ~0.1 s per call on big deltas), and the pages are first touched by the
+ * threads that copy into them.
+ */
+template <class Row>
+using RowBuf = std::vector<Row, NoInitAlloc<Row>>;
+
 
 inline uint64_t mix64(uint64_t x) {
     x += 0x9e3779b97f4a7c15ULL;
