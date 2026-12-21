@@ -1449,6 +1449,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 out << "std::vector<std::size_t> bsOff(bsNB + 1, 0);\n";
                 out << "std::vector<std::vector<souffle::batchskip::GroupTask>> bsGT(bsNT);\n";
                 out << "std::vector<souffle::batchskip::SliceTask> bsTasks;\n";
+                out << "souffle::batchskip::ClaimDecisions bsDec;\n";
                 out << "BS_PROF(const uint64_t bsR0 = souffle::batchskip::nowNs();)\n";
                 out << "PARALLEL_START_IF(bsNB > 1 && souffle::parallelWorthIt(part))\n";
                 out << preambleSS.str();
@@ -1510,7 +1511,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 out << "} catch(std::exception &e) { signalHandler->error(e.what());}\n";
                 out << "}\n";
                 out << "\n#ifdef _OPENMP\n#pragma omp single\n#endif\n{\n";
-                out << "souffle::batchskip::planSlices(bsGT, bsTasks, bsNT);\n}\n";
+                out << "souffle::batchskip::planSlices(bsGT, bsTasks, bsNT, &bsDec);\n}\n";
                 out << "BS_PROF(if (bsTid == 0) { " << F << ".prof.prepNs += souffle::batchskip::nowNs() - bsR0; })\n";
                 out << "pfor_nowait(std::size_t bsk = 0; bsk < bsTasks.size(); bsk++) {\n";
                 out << "try{\n";
@@ -1529,7 +1530,10 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                     emitConjunction(m.innerGates, out);
                     out << ")) continue;\n";
                 }
-                out << "if (" << F << ".active()) {\n";
+                // a row piece of a split group (role 2) waits for the claim of its leader (role 1)
+                out << "if (bsTask.role == 2) {\n";
+                out << "if (!souffle::batchskip::awaitClaim(bsDec, bsTask)) continue;\n";
+                out << "} else if (" << F << ".active()) {\n";
                 out << "if (!bsHave) {\n";
                 out << "BS_PROF(const uint64_t bsI0 = souffle::batchskip::nowNs();)\n";
                 out << "if (" << F << ".fpMode()) {\n";
@@ -1550,10 +1554,11 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 out << "BS_PROF(const uint64_t bsC0 = souffle::batchskip::nowNs();)\n";
                 out << "const bool bsClaimed = " << F << ".claim(bsl, " << keyT << tupleOf("env1", m.keyCols)
                     << ", bsRef, bsN);\n";
+                out << "souffle::batchskip::postClaim(bsDec, bsTask, bsClaimed);\n";
                 out << "BS_PROF(bsl.st.claimNs += souffle::batchskip::nowNs() - bsC0;)\n";
                 out << "if (!bsClaimed) continue;\n";
-                out << "}\n";
-                out << "for (std::size_t bsi = bsB; bsi < bsE; bsi++) {\n";
+                out << "} else {\nsouffle::batchskip::postClaim(bsDec, bsTask, true);\n}\n";
+                out << "for (std::size_t bsi = bsTask.rb; bsi < bsTask.re; bsi++) {\n";
                 out << "const auto& env0 = bsAll[bsi];\n";
                 if (!m.betweenElement.empty()) {
                     out << "if(";

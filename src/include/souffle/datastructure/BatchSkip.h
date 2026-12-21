@@ -71,6 +71,7 @@
 #include <string>
 #include <unordered_map>
 #include <new>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -336,17 +337,86 @@ struct GroupTask {
     std::size_t b, e, n;
 };
 
-/** Work item: edges with ordinals [lo, hi) of the route group with rows [b, e). */
+/**
+ * Work item: edges with ordinals [lo, hi) of the route group with rows [b, e), run on the rows
+ * [rb, re). role 0: the item claims its own edges (rb, re = b, e). A group split by rows as well
+ * has one edge per item: the item with the first rows (role 1, the leader) claims the edge and posts
+ * the decision in slot dec of the query's ClaimDecisions, the items with the other rows (role 2)
+ * wait for it, so the edge is claimed once and its rows run in all pieces or in none.
+ */
 struct SliceTask {
     std::size_t b, e, lo, hi;
+    std::size_t rb, re;
+    uint32_t role, dec;
 };
+
+/** The claim decisions of the leaders of row-split items of one query (0 = pending, 1 = run, 2 = skip). */
+struct ClaimDecisions {
+    std::unique_ptr<std::atomic<uint8_t>[]> d;
+    void reset(std::size_t n) {
+        d.reset();
+        if (n == 0) {
+            return;
+        }
+        d = std::make_unique<std::atomic<uint8_t>[]>(n);
+        for (std::size_t i = 0; i < n; i++) {
+            d[i].store(0, std::memory_order_relaxed);
+        }
+    }
+};
+
+/** A leader posts its claim decision. */
+inline void postClaim(ClaimDecisions& cd, const SliceTask& t, bool run) {
+    if (t.role == 1) {
+        cd.d[t.dec].store(run ? 1 : 2, std::memory_order_release);
+    }
+}
+
+/**
+ * A follower waits for its leader's decision. The leader comes earlier in the dynamic loop, which
+ * hands out items in order, so a running thread already holds it and posts without waiting itself.
+ */
+inline bool awaitClaim(const ClaimDecisions& cd, const SliceTask& t) {
+    uint8_t v;
+    std::size_t spins = 0;
+    while ((v = cd.d[t.dec].load(std::memory_order_acquire)) == 0) {
+        if (++spins < 4096) {
+#if defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#endif
+        } else {
+            std::this_thread::yield();
+        }
+    }
+    return v == 1;
+}
+
+/**
+ * SOUFFLE_BATCH_SKIP_ROW_SPLIT=0: no row pieces (a group's items partition its edges only, as before).
+ * Otherwise a heavy group with fewer edges than the pieces its weight asks for is split by rows too,
+ * into pieces of at least SOUFFLE_BATCH_SKIP_ROW_PIECE rows (default 32). kafka-ci, 64 threads:
+ * payload-delta queries of a few route groups of thousands of rows and one edge each ran on one
+ * thread per group (part_1080: 1.06 s of wall on 4.9 thread-s of work).
+ */
+inline std::size_t rowPieceMin() {
+    static const std::size_t v = [] {
+        const char* e = std::getenv("SOUFFLE_BATCH_SKIP_ROW_SPLIT");
+        if (e != nullptr && std::strcmp(e, "0") == 0) {
+            return std::size_t(0);
+        }
+        const char* p = std::getenv("SOUFFLE_BATCH_SKIP_ROW_PIECE");
+        return p != nullptr ? std::max<std::size_t>(1, std::strtoull(p, nullptr, 10)) : std::size_t(32);
+    }();
+    return v;
+}
 
 /**
  * Split route groups into work items of about equal weight (rows x edges), so that one heavy group
- * does not hold up a parallel loop. A group's slices partition its edges.
+ * does not hold up a parallel loop. A group's slices partition its edges; a heavy group with few
+ * edges is also split by rows (see SliceTask, rowPieceMin).
  */
 inline void planSlices(const std::vector<std::vector<GroupTask>>& groups, std::vector<SliceTask>& tasks,
-        std::size_t threads) {
+        std::size_t threads, ClaimDecisions* decisions = nullptr) {
     tasks.clear();
     uint64_t total = 0;
     for (const auto& v : groups) {
@@ -355,14 +425,35 @@ inline void planSlices(const std::vector<std::vector<GroupTask>>& groups, std::v
         }
     }
     const uint64_t target = total / (threads * 16 + 1) + 1;
+    const std::size_t pieceMin = decisions != nullptr ? rowPieceMin() : 0;
+    uint32_t nDec = 0;
     for (const auto& v : groups) {
         for (const auto& g : v) {
             const uint64_t w = static_cast<uint64_t>(g.e - g.b) * g.n;
-            const auto k = static_cast<std::size_t>(std::min<uint64_t>(w / target + 1, g.n));
-            for (std::size_t j = 0; j < k; j++) {
-                tasks.push_back(SliceTask{g.b, g.e, j * g.n / k, (j + 1) * g.n / k});
+            const uint64_t want = w / target + 1;
+            const std::size_t rows = g.e - g.b;
+            std::size_t r = 1;
+            if (pieceMin != 0 && want > g.n) {
+                r = static_cast<std::size_t>(std::min<uint64_t>((want + g.n - 1) / g.n, rows / pieceMin));
+            }
+            if (r <= 1) {
+                const auto k = static_cast<std::size_t>(std::min<uint64_t>(want, g.n));
+                for (std::size_t j = 0; j < k; j++) {
+                    tasks.push_back(SliceTask{g.b, g.e, j * g.n / k, (j + 1) * g.n / k, g.b, g.e, 0, 0});
+                }
+                continue;
+            }
+            for (std::size_t j = 0; j < g.n; j++) {
+                const uint32_t d = nDec++;
+                for (std::size_t p = 0; p < r; p++) {
+                    tasks.push_back(SliceTask{g.b, g.e, j, j + 1, g.b + p * rows / r, g.b + (p + 1) * rows / r,
+                            p == 0 ? 1u : 2u, d});
+                }
             }
         }
+    }
+    if (decisions != nullptr) {
+        decisions->reset(nDec);
     }
 }
 
