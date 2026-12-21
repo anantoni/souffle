@@ -2503,8 +2503,54 @@ private:
         spareInners.push_back(n);
     }
 
-    /** Frees the spare nodes (their content is stale: an inner node's children are not its own). */
+    /** Spare nodes from which freeSpares() deletes them by tasks inside a parallel region (env SOUFFLE_SPARE_FREE_PAR, 0 = never). */
+    static std::size_t spareFreeParMin() {
+        static const std::size_t v = [] {
+            const char* e = std::getenv("SOUFFLE_SPARE_FREE_PAR");
+            return e ? static_cast<std::size_t>(std::strtoull(e, nullptr, 10)) : std::size_t(32768);
+        }();
+        return v;
+    }
+
+    /**
+     * Frees the spare nodes (their content is stale: an inner node's children are not its own).
+     * Many spare nodes (those of a big delta that the next, smaller rounds did not reuse) are
+     * deleted by the tasks of a task loop when this runs inside a parallel region (a task of a
+     * souffle::bulk::ClearGroup): one thread deleting tens of millions of nodes held up the team
+     * for more than a second.
+     */
     void freeSpares() {
+#ifdef _OPENMP
+        const std::size_t nl = spareLeaves.size();
+        const std::size_t ni = spareInners.size();
+        const std::size_t parMin = spareFreeParMin();
+        if (parMin != 0 && nl + ni >= parMin && omp_in_parallel() && omp_get_num_threads() > 1) {
+            constexpr std::size_t G = 4096;
+            const std::size_t nbl = (nl + G - 1) / G;
+            const std::size_t nbi = (ni + G - 1) / G;
+#pragma omp taskloop default(shared) num_tasks(boundedTasks(nbl + nbi))
+            for (std::size_t b = 0; b < nbl + nbi; ++b) {
+                if (b < nbl) {
+                    const std::size_t hi = std::min(nl, (b + 1) * G);
+                    for (std::size_t i = b * G; i < hi; ++i) {
+                        delete spareLeaves[i];
+                    }
+                } else {
+                    const std::size_t lo = (b - nbl) * G;
+                    const std::size_t hi = std::min(ni, lo + G);
+                    for (std::size_t i = lo; i < hi; ++i) {
+                        inner_node* in = spareInners[i];
+                        in->numElements = 0;
+                        in->children[0] = nullptr;
+                        delete in;
+                    }
+                }
+            }
+            std::vector<leaf_node*>().swap(spareLeaves);
+            std::vector<inner_node*>().swap(spareInners);
+            return;
+        }
+#endif
         for (leaf_node* l : spareLeaves) {
             delete l;
         }
