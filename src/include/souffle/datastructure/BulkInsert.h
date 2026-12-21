@@ -137,9 +137,42 @@ inline std::size_t rangeMinTuples() {
     return v;
 }
 
+/**
+ * Most key ranges per thread of a big partitioned insert (env SOUFFLE_BULK_BIG_SPLIT, default 8;
+ * at most rangesPerThread(): off). The ranges of one insert are sized by a sample, so they differ
+ * (on kafka-ci the master phase of a flush of 1.47G tuples in 128 ranges: average range 1.07 s,
+ * longest 1.48 s, 46 of 64 threads busy): with 2 ranges per thread the phase waits for the
+ * threads that drew the big ones. An insert of n tuples by T threads uses n / (T * m) ranges per
+ * thread, between rangesPerThread() and this, with m = SOUFFLE_BULK_BIG_RANGE (default 131072
+ * tuples): more ranges cost more bucketing (a deeper splitter search, more bucket vectors), so
+ * only inserts of many millions of tuples get them.
+ */
+inline std::size_t bigRangeMinTuples() {
+    static const std::size_t v = [] {
+        const char* e = std::getenv("SOUFFLE_BULK_BIG_RANGE");
+        const std::size_t k = e ? static_cast<std::size_t>(std::strtoull(e, nullptr, 10)) : 131072;
+        return std::max<std::size_t>(k, 1024);
+    }();
+    return v;
+}
+
+/** SOUFFLE_BULK_BIG_SPLIT: see bigRangeMinTuples(). */
+inline std::size_t bigRangesPerThread() {
+    static const std::size_t v = [] {
+        const char* e = std::getenv("SOUFFLE_BULK_BIG_SPLIT");
+        const std::size_t k = e ? static_cast<std::size_t>(std::strtoull(e, nullptr, 10)) : 8;
+        return std::min<std::size_t>(k, 64);
+    }();
+    return v;
+}
+
 /** Key ranges of a partitioned insert of n tuples (n = 0: unknown) by T threads. */
 inline std::size_t rangeCount(std::size_t T, std::size_t n) {
-    const std::size_t full = std::max<std::size_t>(1, T * rangesPerThread());
+    std::size_t per = rangesPerThread();
+    if (n != 0 && T != 0 && bigRangesPerThread() > per) {
+        per = std::max(per, std::min(bigRangesPerThread(), n / (T * bigRangeMinTuples())));
+    }
+    const std::size_t full = std::max<std::size_t>(1, T * per);
     const std::size_t r = rangeMinTuples();
     if (r == 0 || n == 0) {
         return full;
@@ -944,6 +977,15 @@ inline std::size_t samplePos(std::size_t b, std::size_t stride, std::size_t size
     return b + static_cast<std::size_t>(z % len);
 }
 
+/**
+ * Sample tuples per key range: 64, and 256 when the ranges average 1M tuples or more (the
+ * spread of the range sizes shrinks with the square root of the sample; a sort of 256 x P
+ * tuples is nothing next to ranges of 1M).
+ */
+inline std::size_t samplesPerRange(std::size_t n, std::size_t P) {
+    return P != 0 && n / P >= (std::size_t(1) << 20) ? 256 : 64;
+}
+
 /** P-1 splitters in comparator order, sampled from the lanes. */
 template <class Tuple, class Cmp>
 void sampleSplitters(std::vector<Tuple>& split, const Lanes<Tuple>& src, std::size_t P, const Cmp& cmp) {
@@ -952,7 +994,7 @@ void sampleSplitters(std::vector<Tuple>& split, const Lanes<Tuple>& src, std::si
         n += lane.v.size();
     }
     std::vector<Tuple> sample;
-    const std::size_t stride = std::max<std::size_t>(1, n / (64 * P));
+    const std::size_t stride = std::max<std::size_t>(1, n / (samplesPerRange(n, P) * P));
     std::uint64_t seed = 0;
     for (const auto& lane : src) {
         const auto& v = lane.v;
@@ -976,7 +1018,7 @@ template <class Tuple, class Cmp>
 void sampleSplitters(std::vector<Tuple>& split, const ChunkList<Tuple>& src, std::size_t P, const Cmp& cmp) {
     const std::size_t n = src.size();
     std::vector<Tuple> sample;
-    const std::size_t stride = std::max<std::size_t>(1, n / (64 * P));
+    const std::size_t stride = std::max<std::size_t>(1, n / (samplesPerRange(n, P) * P));
     std::uint64_t seed = 0;
     for (const auto& v : src.v) {
         ++seed;
@@ -1992,6 +2034,9 @@ void partitionedInsertTasked(
 
 }  // namespace detail
 
+template <class Rel>
+void purgeKeepNodes(Rel& rel);
+
 /**
  * Independent flushes and merges, run at the same time. The synthesiser groups operations
  * that write different relations and read no relation another one writes. run() starts one
@@ -2108,6 +2153,23 @@ public:
             }
             dup::endMerge(dst, src);
         });
+    }
+
+    /**
+     * A clear that keeps the nodes for the next bulk load (purgeKeepNodes), as one more task:
+     * the synthesiser moves the clear of a @new relation after its swap here, as a clear of the
+     * @delta relation before the swap, so it runs while the merges run instead of in a
+     * ClearGroup region of its own.
+     */
+    template <class Rel>
+    void clearKeepNodes(Rel& rel) {
+        info.push_back(Info{'C', &rel, 0, 1});
+        if constexpr (detail::HasSize<Rel>::value) {
+            sizes.push_back([&rel]() { return static_cast<std::size_t>(rel.size()); });
+        } else {
+            sizes.push_back(nullptr);
+        }
+        ops.push_back([&rel](bool /* tasked */, OpTimes::Stat* /* st */) { purgeKeepNodes(rel); });
     }
 
     /** Run all operations; must be called outside of a parallel region. */

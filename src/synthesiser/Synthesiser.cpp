@@ -2719,13 +2719,83 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 emitKept(kept, out);
                 return;
             }
+            // clears of @new relations that follow their swap with the @delta relation: clearing
+            // the @delta relation before the swap is the same, and it can then run as a task of
+            // the merge group (instead of a ClearGroup region of its own after the swaps)
+            std::vector<std::string> groupClears;
+            if (clearsInMergeGroupOn()) {
+                for (std::size_t a = 0; a < kept.size(); a++) {
+                    const auto* clear = as<Clear>(kept[a].first);
+                    if (clear == nullptr) {
+                        continue;
+                    }
+                    const std::string& n = clear->getRelation();
+                    const auto* rel = synthesiser.lookup(n);
+                    if (n.rfind("@new_", 0) != 0 || !rel->isTemp() || !bulkCapable(*rel)) {
+                        continue;
+                    }
+                    // the swap of n before the clear, and nothing else on n in between
+                    std::optional<std::size_t> sw;
+                    bool ok = true;
+                    for (std::size_t b = a; b-- > 0;) {
+                        const auto* swap = as<Swap>(kept[b].first);
+                        if (swap != nullptr && (swap->getFirstRelation() == n || swap->getSecondRelation() == n)) {
+                            sw = b;
+                            break;
+                        }
+                        if (kept[b].second.reads.count(n) > 0 || kept[b].second.writes.count(n) > 0) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok || !sw) {
+                        continue;
+                    }
+                    const auto* swap = as<Swap>(kept[*sw].first);
+                    const std::string d =
+                            swap->getFirstRelation() == n ? swap->getSecondRelation() : swap->getFirstRelation();
+                    if (d.rfind("@delta_", 0) != 0) {
+                        continue;
+                    }
+                    // the @delta relation is untouched by the merges and by the statements before the swap
+                    RunAccess dAcc;
+                    dAcc.writes.insert(d);
+                    for (const auto& g : group) {
+                        ok = ok && !conflict(dAcc, g);
+                    }
+                    for (std::size_t b = 0; b < *sw && ok; b++) {
+                        ok = !conflict(dAcc, kept[b].second);
+                    }
+                    if (!ok) {
+                        continue;
+                    }
+                    groupClears.push_back(synthesiser.getRelationName(synthesiser.lookup(d)));
+                    kept.erase(kept.begin() + static_cast<std::ptrdiff_t>(a));
+                    a--;
+                }
+            }
             synthesiser.currentClass->addInclude("\"souffle/datastructure/BulkInsert.h\"");
             out << "{\nsouffle::bulk::Group bulkGroup(souffle::bulk::Group::Merges);\n";
             for (const auto& g : group) {
                 out << "bulkGroup.merge(*" << g.merge->first << ", *" << g.merge->second << ");\n";
             }
+            for (const auto& c : groupClears) {
+                out << "bulkGroup.clearKeepNodes(*" << c << ");\n";
+            }
             out << "bulkGroup.run();\n}\n";
             emitKept(kept, out);
+        }
+
+        /**
+         * Env SOUFFLE_CLEAR_IN_MERGE_GROUP=0 at compile time: the clears of a merge run stay after
+         * the swaps (in a ClearGroup), as before.
+         */
+        static bool clearsInMergeGroupOn() {
+            static const bool on = [] {
+                const char* e = std::getenv("SOUFFLE_CLEAR_IN_MERGE_GROUP");
+                return e == nullptr || std::string(e) != "0";
+            }();
+            return on;
         }
 
         /**
