@@ -93,24 +93,6 @@ inline double burstMinBytes() {
     return v;
 }
 
-/** A B-tree index as a merge source for SetLayoutRelation::mergeFrom (size + partition). */
-template <class Ind>
-struct IndSource {
-    const Ind& ind;
-    std::size_t size() const {
-        return ind.size();
-    }
-    auto partition() const {
-        return ind.getChunks(400);
-    }
-    auto begin() const {
-        return ind.begin();
-    }
-    auto end() const {
-        return ind.end();
-    }
-};
-
 /**
  * Iterator over either a B-tree index (BI) or a set layout (SI). One of the two is live,
  * chosen when the range is made; the mode never changes during a scan.

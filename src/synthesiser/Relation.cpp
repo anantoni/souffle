@@ -540,6 +540,9 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
              << join(hkeys, ",") << "}, {" << join(sq, ",") << "}};\n";
         decl << "bool slOn() const { return hyb.sl != nullptr; }\n";
         decl << "static constexpr bool HybFollower = " << (follower ? "true" : "false") << ";\n";
+        // the B-tree master index, for merges from a follower that is not in set layout (plain
+        // B-tree iterators instead of hybrid::Iter; souffle::bulk::merge)
+        decl << "const t_ind_" << masterIndex << "& btIndex() const { return ind_" << masterIndex << "; }\n";
         // leader side of burst set layout (Hybrid.h): whether the relation is in set layout, or will
         // be after a merge of inc more tuples
         decl << "bool slAfter(std::size_t inc) const { return hyb.sl != nullptr || (inc != 0 && hyb.wantSwitch(ind_"

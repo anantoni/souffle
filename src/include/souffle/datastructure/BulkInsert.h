@@ -50,6 +50,7 @@
 #include <cstdlib>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <type_traits>
@@ -1860,6 +1861,15 @@ void flush(Rel& rel, InsertBuffer<Tuple>& buf) {
 template <class Dst, class Src>
 void merge(Dst& dst, const Src& src) {
     requireOutsideParallel("bulk::merge");
+    if constexpr (hybrid::IsFollower<Src>::value) {
+        // a follower that is not in set layout: read its B-tree directly (no hybrid::Iter per tuple)
+        if (!src.slOn()) {
+            using Ind = std::decay_t<decltype(src.btIndex())>;
+            const hybrid::IndSource<Ind> view{src.btIndex()};
+            merge(dst, view);
+            return;
+        }
+    }
     if constexpr (hybrid::IsAdaptive<Dst, Src>::value) {
         // adaptive set layout: the relation may switch now; after the switch it merges itself
         if (dst.hybridMerge(src)) {
@@ -2223,6 +2233,17 @@ public:
 
     template <class Dst, class Src>
     void merge(Dst& dst, const Src& src) {
+        if constexpr (hybrid::IsFollower<Src>::value) {
+            // a follower that is not in set layout: merge from its B-tree (plain iterators); the
+            // view lives as long as the group
+            if (!src.slOn()) {
+                using Ind = std::decay_t<decltype(src.btIndex())>;
+                auto view = std::make_shared<hybrid::IndSource<Ind>>(hybrid::IndSource<Ind>{src.btIndex()});
+                views.push_back(view);
+                merge(dst, *view);
+                return;
+            }
+        }
         if constexpr (hybrid::IsAdaptive<Dst, Src>::value) {
             // adaptive set layout: decided (and, after the switch, merged) now, outside the group
             if (dst.hybridMerge(src)) {
@@ -2438,6 +2459,7 @@ private:
         std::size_t arity, indexes;
     };
     std::vector<std::function<void(bool, OpTimes::Stat*)>> ops;
+    std::vector<std::shared_ptr<void>> views;  // merge sources made by merge() (follower B-tree views)
     std::vector<Info> info;
     std::vector<std::function<std::size_t()>> sizes;  // tuples of each operation (null: unknown)
     bool mergesOnly = false;

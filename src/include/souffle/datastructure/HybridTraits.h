@@ -122,4 +122,22 @@ struct VecSource {
     }
 };
 
+/** A B-tree index as a merge source for SetLayoutRelation::mergeFrom (size + partition). */
+template <class Ind>
+struct IndSource {
+    const Ind& ind;
+    std::size_t size() const {
+        return ind.size();
+    }
+    auto partition() const {
+        return ind.getChunks(400);
+    }
+    auto begin() const {
+        return ind.begin();
+    }
+    auto end() const {
+        return ind.end();
+    }
+};
+
 }  // namespace souffle::hybrid
