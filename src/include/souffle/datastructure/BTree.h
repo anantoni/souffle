@@ -1150,6 +1150,9 @@ protected:
     // or moved with the tree (the copy and move constructors start without any)
     std::vector<leaf_node*> spareLeaves;
     std::vector<inner_node*> spareInners;
+    // leaves of the last trees cleared by clearKeepNodes() (the spare cap, see clearKeepNodes)
+    std::size_t recentLeaves[3] = {0, 0, 0};
+    unsigned recentClears = 0;
 
 public:
     // the maximum number of keys stored per node
@@ -2488,6 +2491,43 @@ public:
         root = nullptr;
         leftmost = nullptr;
         count.store(0, std::memory_order_relaxed);
+        // spare cap: keep at most about the size of the recent rounds (2x the biggest of the last
+        // three clears, at least SOUFFLE_SPARE_CAP_MB of leaves); the nodes of a one-off big round
+        // (a burst) are freed now instead of being held for rounds that never use them.
+        // SOUFFLE_SPARE_CAP=0: keep all (old)
+        const std::size_t nl = spareLeaves.size();
+        if (spareCapOn() && recentClears > 0) {
+            std::size_t m = 0;
+            for (unsigned i = 0; i < std::min(recentClears, 3u); i++) {
+                m = std::max(m, recentLeaves[i]);
+            }
+            const std::size_t capL = std::max(2 * m, spareCapMinLeaves());
+            if (nl > capL) {
+                const std::size_t ni = spareInners.size();
+                const std::size_t capI = std::min(ni, static_cast<std::size_t>(
+                        static_cast<double>(ni) * static_cast<double>(capL) / static_cast<double>(nl)) + 1);
+                freeSpares(capL, capI);
+            }
+        }
+        recentLeaves[recentClears % 3] = nl;
+        recentClears++;
+    }
+
+    static bool spareCapOn() {
+        static const bool on = [] {
+            const char* e = std::getenv("SOUFFLE_SPARE_CAP");
+            return e == nullptr || std::string(e) != "0";
+        }();
+        return on;
+    }
+
+    static std::size_t spareCapMinLeaves() {
+        static const std::size_t v = [] {
+            const char* e = std::getenv("SOUFFLE_SPARE_CAP_MB");
+            const std::size_t mb = e ? static_cast<std::size_t>(std::strtoull(e, nullptr, 10)) : std::size_t(64);
+            return std::max<std::size_t>(1, (mb << 20) / sizeof(leaf_node));
+        }();
+        return v;
     }
 
     /** Bytes of the spare nodes kept by clearKeepNodes() (diagnosis, MemDump.h) */
@@ -2543,10 +2583,12 @@ private:
      * souffle::bulk::ClearGroup): one thread deleting tens of millions of nodes held up the team
      * for more than a second.
      */
-    void freeSpares() {
+    void freeSpares(std::size_t keepL = 0, std::size_t keepI = 0) {
+        const std::size_t l0 = std::min(keepL, spareLeaves.size());
+        const std::size_t i0 = std::min(keepI, spareInners.size());
 #ifdef _OPENMP
-        const std::size_t nl = spareLeaves.size();
-        const std::size_t ni = spareInners.size();
+        const std::size_t nl = spareLeaves.size() - l0;
+        const std::size_t ni = spareInners.size() - i0;
         const std::size_t parMin = spareFreeParMin();
         if (parMin != 0 && nl + ni >= parMin && omp_in_parallel() && omp_get_num_threads() > 1) {
             constexpr std::size_t G = 4096;
@@ -2555,13 +2597,13 @@ private:
 #pragma omp taskloop default(shared) num_tasks(boundedTasks(nbl + nbi))
             for (std::size_t b = 0; b < nbl + nbi; ++b) {
                 if (b < nbl) {
-                    const std::size_t hi = std::min(nl, (b + 1) * G);
-                    for (std::size_t i = b * G; i < hi; ++i) {
+                    const std::size_t hi = l0 + std::min(nl, (b + 1) * G);
+                    for (std::size_t i = l0 + b * G; i < hi; ++i) {
                         delete spareLeaves[i];
                     }
                 } else {
-                    const std::size_t lo = (b - nbl) * G;
-                    const std::size_t hi = std::min(ni, lo + G);
+                    const std::size_t lo = i0 + (b - nbl) * G;
+                    const std::size_t hi = std::min(i0 + ni, lo + G);
                     for (std::size_t i = lo; i < hi; ++i) {
                         inner_node* in = spareInners[i];
                         in->numElements = 0;
@@ -2570,21 +2612,36 @@ private:
                     }
                 }
             }
-            std::vector<leaf_node*>().swap(spareLeaves);
-            std::vector<inner_node*>().swap(spareInners);
+            trimSpareVectors(l0, i0);
             return;
         }
 #endif
-        for (leaf_node* l : spareLeaves) {
-            delete l;
+        for (std::size_t i = l0; i < spareLeaves.size(); ++i) {
+            delete spareLeaves[i];
         }
-        for (inner_node* in : spareInners) {
+        for (std::size_t i = i0; i < spareInners.size(); ++i) {
+            inner_node* in = spareInners[i];
             in->numElements = 0;
             in->children[0] = nullptr;
             delete in;
         }
-        std::vector<leaf_node*>().swap(spareLeaves);
-        std::vector<inner_node*>().swap(spareInners);
+        trimSpareVectors(l0, i0);
+    }
+
+    /** Keep the first l0 spare leaves and i0 spare inner nodes (the rest were deleted). */
+    void trimSpareVectors(std::size_t l0, std::size_t i0) {
+        if (l0 == 0) {
+            std::vector<leaf_node*>().swap(spareLeaves);
+        } else {
+            spareLeaves.resize(l0);
+            spareLeaves.shrink_to_fit();
+        }
+        if (i0 == 0) {
+            std::vector<inner_node*>().swap(spareInners);
+        } else {
+            spareInners.resize(i0);
+            spareInners.shrink_to_fit();
+        }
     }
 
     /**

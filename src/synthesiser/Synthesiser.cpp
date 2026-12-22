@@ -5379,6 +5379,21 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
     const Program& prog = translationUnit.getProgram();
     auto& idxAnalysis = translationUnit.getAnalysis<IndexAnalysis>();
     splitOutput = db.isSplit();
+    // adaptive main relations (leaders of the burst set layout of their @new/@delta relations)
+    {
+        auto& leaders = Relation::hybridLeaders();
+        leaders.clear();
+        for (auto rel : prog.getRelations()) {
+            if (rel->getName().empty() || rel->getName()[0] == '@') {
+                continue;
+            }
+            auto synRel = Relation::getSynthesiserRelation(*rel, idxAnalysis.getIndexSelection(rel->getName()));
+            const auto* dr = dynamic_cast<const DirectRelation*>(synRel.get());
+            if (dr != nullptr && dr->isHybrid()) {
+                leaders[rel->getName()] = rel->getLayoutKeys();
+            }
+        }
+    }
     Relation::probeMemoCode() = glb.config().has("probe-memo") && !glb.config().has("profile") &&
                                 !glb.config().has("provenance");
     // ---------------------------------------------------------------
@@ -5987,6 +6002,18 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
 )_";
     if (glb.config().has("verbose")) {
         runFunction.body() << "signalHandler->enableLogging();\n";
+    }
+
+    // burst set layout (Hybrid.h): each follower (@new/@delta of an adaptive relation) asks its
+    // leader whether a big flush or merge goes straight into set layout
+    for (auto rel : prog.getRelations()) {
+        auto synRel = Relation::getSynthesiserRelation(*rel, idxAnalysis.getIndexSelection(rel->getName()));
+        const auto* dr = dynamic_cast<const DirectRelation*>(synRel.get());
+        if (dr == nullptr || !dr->isFollower()) {
+            continue;
+        }
+        runFunction.body() << getRelationName(*rel) << "->hybFollow(*"
+                           << getRelationName(lookup(DirectRelation::leaderName(rel->getName()))) << ");\n";
     }
 
     // live run data (LiveStats.h): sizes of the relations with an O(1) size(), sampled by a

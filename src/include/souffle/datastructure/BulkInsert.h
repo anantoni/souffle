@@ -1727,6 +1727,84 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part, std::siz
 
 }  // namespace detail
 
+namespace detail {
+
+/** The B-tree part of flush(): insert the (drained) lanes into rel and empty them. */
+template <class Rel, class Tuple>
+void flushLanes(Rel& rel, Lanes<Tuple>& lanes) {
+    std::size_t n = 0;
+    for (const auto& l : lanes) {
+        n += l.v.size();
+    }
+    if (n == 0) {
+        return;
+    }
+    dup::touch(rel);
+    if (n < std::max<std::size_t>(minParallelTuples(), 2)) {
+        auto ctx = rel.createContext();
+        for (auto& l : lanes) {
+            for (const Tuple& x : l.v) {
+                rel.insert(x, ctx);
+            }
+            l.v.clear();
+        }
+        return;
+    }
+    partitionedInsert(rel, lanes, static_cast<const std::vector<std::vector<Tuple>>*>(nullptr));
+}
+
+/**
+ * Burst set layout (Hybrid.h): a flush into a follower (@new/@delta of an adaptive relation) that is
+ * big while the leader is in, or will switch to, set layout loads the lanes straight into a set
+ * layout of the follower: no buckets, sorted runs or B-tree. Outside a parallel region only (the
+ * set-layout fill runs its own parallel loops). Returns false if the flush is left to the caller
+ * (nothing done); true if the buffer was flushed here (as set layout, or as B-tree if the drained
+ * lanes turned out smaller than the estimate).
+ */
+template <class Rel, class Tuple>
+bool burstFlush(Rel& rel, InsertBuffer<Tuple>& buf) {
+    if constexpr (hybrid::IsFollower<Rel>::value) {
+        if (!outsideParallel()) {
+            return false;
+        }
+        if (!rel.slOn() && !rel.wantBurst(buf.sizeEstimate())) {
+            return false;
+        }
+        Times::Scope timeScope(Times::Flush);
+        buf.drainAll(false);
+        auto& lanes = buf.getLanes();
+        std::size_t n = 0;
+        for (const auto& l : lanes) {
+            n += l.v.size();
+        }
+        if (n == 0) {
+            return true;
+        }
+        if (!rel.wantBurst(n)) {
+            flushLanes(rel, lanes);
+            return true;
+        }
+        dup::touch(rel);
+        {
+            hybrid::VecSource<Tuple> src;
+            for (const auto& l : lanes) {
+                src.add(l.v);
+            }
+            rel.burstFill(src);
+        }
+        for (auto& l : lanes) {
+            releaseLane(l.v);
+        }
+        return true;
+    } else {
+        (void)rel;
+        (void)buf;
+        return false;
+    }
+}
+
+}  // namespace detail
+
 /**
  * Insert the buffered tuples into rel and empty the buffer. Small batches are inserted
  * by the calling thread. Must be called outside of a parallel region.
@@ -1734,6 +1812,9 @@ void partitionedInsert(Rel& rel, Lanes<Tuple>& lanes, const Part* part, std::siz
 template <class Rel, class Tuple>
 void flush(Rel& rel, InsertBuffer<Tuple>& buf) {
     requireOutsideParallel("bulk::flush");
+    if (detail::burstFlush(rel, buf)) {
+        return;
+    }
     Times::Scope timeScope(Times::Flush);
     buf.drainAll(false);
     auto& lanes = buf.getLanes();
@@ -2086,6 +2167,10 @@ public:
 
     template <class Rel, class Tuple>
     void flush(Rel& rel, InsertBuffer<Tuple>& buf) {
+        // burst set layout: done now, outside the group (the group's operations are independent)
+        if (detail::burstFlush(rel, buf)) {
+            return;
+        }
         hasFlush = true;
         info.push_back(Info{'F', &buf, sizeof(Tuple) / sizeof(RamDomain), Rel::BulkIndexCount});
         sizes.push_back([&buf]() { return buf.sizeEstimate(); });

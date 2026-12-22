@@ -208,6 +208,38 @@ void DirectRelation::computeIndices() {
     }
     computedIndices = inds;
     hybrid = computeHybrid();
+    if (hybrid) {
+        hkeys = relation.getLayoutKeys();
+    } else {
+        // a @new/@delta relation of an adaptive main relation: a follower (Hybrid.h, burst set
+        // layout), when it has plain set semantics and only equality searches;
+        // SOUFFLE_SETLAYOUT_FOLLOWERS=0 (compile time): plain B-trees as before
+        const char* fe = std::getenv("SOUFFLE_SETLAYOUT_FOLLOWERS");
+        const std::string lead = leaderName(relation.getName());
+        auto it = hybridLeaders().find(lead);
+        if (!(fe != nullptr && std::string(fe) == "0") && !lead.empty() && it != hybridLeaders().end() &&
+                supportsBulkInsert() && !frozenLookup && it->second.size() < getArity()) {
+            bool eqOnly = true;
+            for (const auto& search : indexSelection.getSearches()) {
+                for (std::size_t c = 0; c < getArity(); c++) {
+                    if (search[c] == analysis::AttributeConstraint::Inequal) eqOnly = false;
+                }
+            }
+            if (eqOnly) {
+                hybrid = true;
+                follower = true;
+                hkeys = it->second;
+            }
+        }
+    }
+}
+
+std::string DirectRelation::leaderName(const std::string& name) {
+    for (const char* p : {"@new_", "@delta_"}) {
+        const std::string pre(p);
+        if (name.compare(0, pre.size(), pre) == 0) return name.substr(pre.size());
+    }
+    return "";
 }
 
 bool DirectRelation::computeHybrid() const {
@@ -266,7 +298,9 @@ std::string DirectRelation::getTypeNamespace() {
 
     if (hybrid) {
         // one type per adaptive relation (its name and keys go into the set layout)
-        res << "__h_k" << join(relation.getLayoutKeys(), "_") << "__" << relation.getName();
+        // followers: one type for @new and @delta (swapped), named by the leader
+        res << "__h_k" << join(hkeys, "_") << "__"
+            << (follower ? "follow_" + leaderName(relation.getName()) : relation.getName());
         return uniqueCppIdent(res.str());
     }
     return res.str();
@@ -501,11 +535,41 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
             ss << search;
             sq.push_back("\"" + ss.str() + "\"");
         }
-        decl << "souffle::hybrid::Holder<t_sl> hyb{\"" << relation.getName() << "\", {"
-             << join(relation.getLayoutKeys(), ",") << "}, {" << join(sq, ",") << "}};\n";
+        decl << "souffle::hybrid::Holder<t_sl> hyb{\""
+             << (follower ? "@burst_" + leaderName(relation.getName()) : relation.getName()) << "\", {"
+             << join(hkeys, ",") << "}, {" << join(sq, ",") << "}};\n";
         decl << "bool slOn() const { return hyb.sl != nullptr; }\n";
+        decl << "static constexpr bool HybFollower = " << (follower ? "true" : "false") << ";\n";
+        // leader side of burst set layout (Hybrid.h): whether the relation is in set layout, or will
+        // be after a merge of inc more tuples
+        decl << "bool slAfter(std::size_t inc) const { return hyb.sl != nullptr || (inc != 0 && hyb.wantSwitch(ind_"
+             << masterIndex << ".size() + inc, " << arity << ", " << numIndexes << ")); }\n";
+        // follower side: the leader is asked before a big flush or merge into this relation
+        decl << "template <class L> void hybFollow(const L& l) { hyb.lead = [&l](std::size_t inc) { return l.slAfter(inc); }; }\n";
+        decl << "bool wantBurst(std::size_t n) const { return hyb.sl != nullptr || hyb.wantBurst(n, " << arity
+             << "); }\n";
+        // load src (and any tuples already in the B-trees) into set layout; the B-trees are freed
+        decl << "template <class Src> void burstFill(const Src& src) {\n";
+        decl << "if (hyb.sl != nullptr) { hyb.merge(src); return; }\n";
+        decl << "if (ind_" << masterIndex << ".empty()) { hyb.fill(src); } else { hyb.fill(souffle::hybrid::IndSource<t_ind_"
+             << masterIndex << ">{ind_" << masterIndex << "}, src); }\n";
+        for (std::size_t i = 0; i < numIndexes; i++) {
+            decl << "ind_" << i << ".clearParallel();\n";
+        }
+        if (dupSet) decl << "dupSet.clear();\n";
+        if (frozenLookup) decl << "frozen.drop();\n";
+        decl << "}\n";
         // the switch rule and the merge after the switch (Hybrid.h); called by souffle::bulk::merge
         decl << "template <class Src> bool hybridMerge(const Src& src) {\n";
+        if (follower) {
+            // a follower goes to set layout for a merge only as a burst (its leader decides)
+            decl << "if (hyb.sl == nullptr) {\n";
+            decl << "const std::size_t inc = static_cast<std::size_t>(src.size());\n";
+            decl << "if (inc == 0 || !hyb.wantBurst(inc, " << arity << ")) return false;\n";
+            decl << "}\n";
+            decl << "burstFill(src);\n";
+            decl << "return true;\n}\n";
+        } else {
         decl << "if (hyb.sl == nullptr) {\n";
         decl << "const std::size_t inc = static_cast<std::size_t>(src.size());\n";
         decl << "if (inc == 0 || !hyb.wantSwitch(ind_" << masterIndex << ".size() + inc, " << arity << ", "
@@ -523,6 +587,7 @@ void DirectRelation::generateTypeStruct(GenDb& db) {
         decl << "return true;\n}\n";
         decl << "hyb.merge(src);\n";
         decl << "return true;\n}\n";
+        }
     } else {
         decl << "using iterator = t_ind_" << masterIndex << "::iterator;\n";
     }

@@ -31,6 +31,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
+#include <iterator>
 #include <memory>
 #include <new>
 #include <string>
@@ -64,6 +66,30 @@ inline void releaseFreed() {
 inline bool logOn() {
     static const bool v = std::getenv("SOUFFLE_SETLAYOUT_SWITCH_LOG") != nullptr ||
                           std::getenv("SOUFFLE_SETLAYOUT_TIMES") != nullptr;
+    return v;
+}
+
+/**
+ * Burst set layout (followers). The @new and @delta relations of an adaptive relation are
+ * followers: a flush or merge into one that is big (>= SOUFFLE_BURST_SL_MIN_MB of raw tuples,
+ * default 1024) while its leader (the main relation) is in set layout, or will switch to it at the
+ * merge of these tuples, loads the tuples straight into a set layout of the follower instead of
+ * building a B-tree (lanes -> buckets -> sorted runs -> tree). The follower drops it at its next
+ * purge. SOUFFLE_BURST_SL=0: off (followers stay B-trees).
+ */
+inline bool burstOn() {
+    static const bool v = []() {
+        const char* e = std::getenv("SOUFFLE_BURST_SL");
+        return e == nullptr || std::string(e) != "0";
+    }();
+    return v;
+}
+
+inline double burstMinBytes() {
+    static const double v = []() {
+        const char* e = std::getenv("SOUFFLE_BURST_SL_MIN_MB");
+        return (e == nullptr ? 1024.0 : std::strtod(e, nullptr)) * (1ull << 20);
+    }();
     return v;
 }
 
@@ -182,6 +208,8 @@ struct Holder {
     std::vector<std::size_t> keys;
     std::vector<std::string> searches;
     std::size_t switches = 0;
+    /** Followers: the leader's answer to "in set layout after a merge of inc more tuples?" */
+    std::function<bool(std::size_t)> lead;
 
     Holder(const char* name, std::vector<std::size_t> keys, std::vector<std::string> searches)
             : name(name), keys(std::move(keys)), searches(std::move(searches)) {}
@@ -217,6 +245,28 @@ struct Holder {
             std::fprintf(stderr,
                     "setlayout-switch %s tuples %zu incoming %zu orders %zu convert+merge %.3f s\n", name,
                     n, inc, orders, s);
+        }
+    }
+
+    /** A follower's burst rule: n tuples of `arity` columns, big, and the leader in (or going to) set layout. */
+    bool wantBurst(std::size_t n, std::size_t arity) const {
+        if (!burstOn() || !lead) return false;
+        if (static_cast<double>(n) * static_cast<double>(arity) * sizeof(RamDomain) < burstMinBytes()) return false;
+        return lead(n);
+    }
+
+    /** Make the set layout of a follower from the sources (all keys frozen at once); logs. */
+    template <class... Srcs>
+    void fill(const Srcs&... srcs) {
+        const auto t0 = std::chrono::steady_clock::now();
+        sl = std::make_unique<SL>(name, keys, searches);
+        sl->fillFrozen(srcs...);
+        switches++;
+        if (logOn()) {
+            const double s =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            std::fprintf(stderr, "setlayout-burst %s incoming %zu tuples %zu fill %.3f s\n", name,
+                    (static_cast<std::size_t>(srcs.size()) + ...), sl->size(), s);
         }
     }
 

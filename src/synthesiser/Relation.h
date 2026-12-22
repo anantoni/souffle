@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <memory>
 #include <ostream>
+#include <map>
 #include <set>
 #include <string>
 #include <unordered_set>
@@ -82,6 +83,16 @@ public:
      */
     static std::set<std::string>& frozenLookupNames() {
         static std::set<std::string> names;
+        return names;
+    }
+
+    /**
+     * Adaptive (hybrid) main relations and their set-layout key columns, by relation name. Filled by
+     * the Synthesiser before code generation; their @new/@delta relations become followers
+     * (DirectRelation::computeHybrid): they load a burst straight into set layout (Hybrid.h).
+     */
+    static std::map<std::string, std::vector<std::size_t>>& hybridLeaders() {
+        static std::map<std::string, std::vector<std::size_t>> names;
         return names;
     }
 
@@ -187,11 +198,20 @@ private:
     const bool hasErase;
     const bool frozenLookup;
     bool hybrid = false;
+    /** A hybrid @new/@delta relation of an adaptive main relation (follows its leader's layout). */
+    bool follower = false;
+    /** Set-layout key columns of a hybrid relation (its own, or its leader's for a follower). */
+    std::vector<std::size_t> hkeys;
 
 public:
     bool isHybrid() const {
         return hybrid;
     }
+    bool isFollower() const {
+        return follower;
+    }
+    /** Name of the leader of a follower (the main relation), else "". */
+    static std::string leaderName(const std::string& name);
 };
 
 class IndirectRelation : public Relation {
