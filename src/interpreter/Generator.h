@@ -366,6 +366,8 @@ private:
     std::unordered_map<std::string, std::size_t> relTable;
     /** name / relation mapping */
     std::unordered_map<std::string, const ram::Relation*> relationMap;
+    /** Key sets of the choice-domain relations with claim-form inserts, by relation name */
+    std::unordered_map<std::string, std::shared_ptr<GuardedInsert::ClaimSet>> claimSets;
     /** ordering context */
     OrderingContext orderingContext = OrderingContext(*this);
     /** Reference to the engine instance */

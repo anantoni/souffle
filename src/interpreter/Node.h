@@ -37,7 +37,9 @@
 #include <cassert>
 #include <cstddef>
 #include <memory>
+#include <mutex>
 #include <regex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -850,9 +852,36 @@ public:
  */
 class GuardedInsert : public Insert, public ConditionalOperation {
 public:
+    /** Key set of a choice-domain relation (claim form): the keys of all its inserted tuples */
+    struct ClaimSet {
+        std::mutex lock;
+        std::set<std::vector<RamDomain>> keys;
+    };
+
     GuardedInsert(enum NodeType ty, const ram::Node* sdw, RelationHandle* relHandle,
-            SuperInstruction superInst, Own<Node> condition)
-            : Insert(ty, sdw, relHandle, std::move(superInst)), ConditionalOperation(std::move(condition)) {}
+            SuperInstruction superInst, Own<Node> condition, std::shared_ptr<ClaimSet> claimSet = nullptr,
+            std::vector<std::size_t> claimKeys = {})
+            : Insert(ty, sdw, relHandle, std::move(superInst)), ConditionalOperation(std::move(condition)),
+              claimSet(std::move(claimSet)), claimKeys(std::move(claimKeys)) {}
+
+    /** Claim form: add the key of the tuple to the key set; true if it was not there */
+    template <typename T>
+    bool claim(const T& tuple) const {
+        if (claimSet == nullptr) {
+            return true;
+        }
+        std::vector<RamDomain> key;
+        key.reserve(claimKeys.size());
+        for (std::size_t k : claimKeys) {
+            key.push_back(tuple[k]);
+        }
+        std::lock_guard<std::mutex> guard(claimSet->lock);
+        return claimSet->keys.insert(std::move(key)).second;
+    }
+
+private:
+    std::shared_ptr<ClaimSet> claimSet;
+    std::vector<std::size_t> claimKeys;
 };
 
 /**

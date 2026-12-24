@@ -39,8 +39,8 @@ bool ParallelTransformer::parallelizeOperations(Program& program) {
     // parallelize the most outer loop only
     // most outer loops can be scan/if-exists/indexScan/indexIfExists
     forEachQuery(program, [&](Query& query) {
-        // guardedInsert cannot be parallelized
-        if (visitExists(query, [&](const GuardedInsert&) { return true; })) return;
+        // a guardedInsert cannot be parallelized, unless it is in claim form (atomic key check)
+        if (visitExists(query, [&](const GuardedInsert& gi) { return !gi.isClaim(); })) return;
         // erase cannot be parallelized
         if (visitExists(query, [&](const Erase&) { return true; })) return;
 

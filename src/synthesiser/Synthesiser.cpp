@@ -624,7 +624,10 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
                 const Node& node, std::set<std::string>& reads, std::set<std::string>& inserts, bool& nested) {
             visit(node, [&](const Node& n) {
                 if (const auto* ins = as<Insert>(n)) {
-                    if (isA<GuardedInsert>(ins)) {
+                    // a guarded insert reads its relation (existence checks), unless it is in
+                    // claim form: that one checks its key set only, which is safe to share
+                    const auto* gi = as<GuardedInsert>(ins);
+                    if (gi != nullptr && !gi->isClaim()) {
                         reads.insert(ins->getRelation());
                     } else {
                         inserts.insert(ins->getRelation());
@@ -707,7 +710,8 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             }
             for (std::size_t i = 0; i < exitPos; i++) {
                 visit(*body[i], [&](const Insert& ins) {
-                    if (!isA<GuardedInsert>(&ins) && contains(buffered, ins.getRelation())) {
+                    const auto* gi = as<GuardedInsert>(&ins);
+                    if ((gi == nullptr || gi->isClaim()) && contains(buffered, ins.getRelation())) {
                         bufferedInserts[&ins] = "buf_" + synthesiser.getRelationName(synthesiser.lookup(ins.getRelation()));
                     }
                 });
@@ -797,7 +801,8 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             for (std::size_t i = 0; i < exitPos; i++) {
                 visit(*body[i], [&](const Filter& filter) {
                     const auto* ins = as<Insert>(&filter.getOperation());
-                    if (ins == nullptr || bufferedInserts.count(ins) == 0) {
+                    // not a guarded insert: a checked push would skip its guard
+                    if (ins == nullptr || isA<GuardedInsert>(ins) || bufferedInserts.count(ins) == 0) {
                         return;
                     }
                     const auto values = ins->getValues();
@@ -2152,7 +2157,7 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             visit(*query, [&](const Node& n) {
                 if (isA<Erase>(n)) {
                     reason = "erase";
-                } else if (isA<GuardedInsert>(n)) {
+                } else if (const auto* gi = as<GuardedInsert>(n); gi != nullptr && !gi->isClaim()) {
                     reason = "guarded insert";
                 } else if (isA<AutoIncrement>(n)) {
                     reason = "auto-increment";
@@ -4400,9 +4405,27 @@ void Synthesiser::emitCode(std::ostream& out, const Statement& stmt) {
             out << "Tuple<RamDomain," << arity << "> tuple{{" << join(guardedInsert.getValues(), ",", rec)
                 << "}};\n";
 
-            // insert tuple
-            out << relName << "->"
-                << "insert(tuple," << ctxName << ");\n";
+            if (guardedInsert.isClaim()) {
+                // claim form: insert only if this insert is the first to add the key to the key
+                // set of the relation (atomic, so the query may run in parallel)
+                const auto& keys = guardedInsert.getClaimKeys();
+                out << "if (" << synthesiser.choiceKeySetName(guardedInsert.getClaimSet()) << ".insert(Tuple<RamDomain,"
+                    << keys.size() << ">{{"
+                    << join(keys, ",", [](auto& os, std::size_t k) { os << "tuple[" << k << "]"; })
+                    << "}})) {\n";
+            }
+
+            // insert tuple (into this thread's insert buffer if the loop buffers the relation)
+            if (auto it = bufferedInserts.find(&guardedInsert); it != bufferedInserts.end()) {
+                out << it->second << ".push(tuple);\n";
+            } else {
+                out << relName << "->"
+                    << "insert(tuple," << ctxName << ");\n";
+            }
+
+            if (guardedInsert.isClaim()) {
+                out << "}\n";
+            }
 
             // end of conseq body.
             out << "}\n";
@@ -5379,6 +5402,28 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
     const Program& prog = translationUnit.getProgram();
     auto& idxAnalysis = translationUnit.getAnalysis<IndexAnalysis>();
     splitOutput = db.isSplit();
+    // the key set of a choice-domain relation lives in the class of the one subroutine that holds
+    // all its claim-form inserts (the stratum of the relation)
+    {
+        std::map<std::string, std::set<std::string>> claimSubs;
+        for (const auto& sub : prog.getSubroutines()) {
+            visit(*sub.second, [&](const GuardedInsert& gi) {
+                if (gi.isClaim()) {
+                    claimSubs[gi.getClaimSet()].insert(sub.first);
+                }
+            });
+        }
+        visit(prog.getMain(), [&](const GuardedInsert& gi) {
+            if (gi.isClaim()) {
+                fatal("choice-domain insert into %s outside of a subroutine", gi.getRelation());
+            }
+        });
+        for (const auto& [set, subs] : claimSubs) {
+            if (subs.size() > 1) {
+                fatal("choice-domain inserts into %s in %d subroutines", set, subs.size());
+            }
+        }
+    }
     // adaptive main relations (leaders of the burst set layout of their @new/@delta relations)
     {
         auto& leaders = Relation::hybridLeaders();
@@ -5781,6 +5826,21 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
         }
         SubroutineUsingStdRegex = false;
         SubroutineUsingSubstr = false;
+        // key sets of the choice-domain relations whose claim-form inserts are in this subroutine:
+        // fields of its class, emptied when it ends (no claim on them is made after that)
+        std::map<std::string, std::size_t> claimSets;
+        visit(*sub.second, [&](const GuardedInsert& gi) {
+            if (gi.isClaim()) {
+                claimSets[gi.getClaimSet()] = gi.getClaimKeys().size();
+            }
+        });
+        if (!claimSets.empty()) {
+            gen.addInclude("\"souffle/datastructure/BTree.h\"");
+        }
+        for (const auto& [set, k] : claimSets) {
+            gen.addField("souffle::btree_set<Tuple<RamDomain," + std::to_string(k) + ">>",
+                    choiceKeySetName(set), Visibility::Private);
+        }
         // frozen lookups: drop for the relations this subroutine writes, seal for the final ones it reads
         for (const auto& r : frozenDropIn[sub.first]) {
             run.body() << getRelationName(lookup(r)) << "->frozenDrop();\n";
@@ -5794,6 +5854,11 @@ void Synthesiser::generateCode(GenDb& db, const std::string& id, bool& withShare
         outlineParts = splitOutput && !needLock;
         emitCode(run.body(), *sub.second);
         outlineParts = false;
+        if (!needLock) {
+            for (const auto& [set, k] : claimSets) {
+                run.body() << choiceKeySetName(set) << ".clear();\n";
+            }
+        }
         // issue end of subroutine
         UsingStdRegex |= SubroutineUsingStdRegex;
 

@@ -52,6 +52,9 @@
 #include "ram/EstimateJoinSize.h"
 #include "ram/ExistenceCheck.h"
 #include "ram/Filter.h"
+#include "ram/True.h"
+#include "RelationTag.h"
+#include "ast/FunctionalConstraint.h"
 #include "ram/FloatConstant.h"
 #include "ram/GuardedInsert.h"
 #include "ram/Insert.h"
@@ -71,6 +74,7 @@
 #include "ram/utility/Utils.h"
 #include "souffle/TypeAttribute.h"
 #include "souffle/utility/StringUtil.h"
+#include <cstdlib>
 #include <map>
 #include <optional>
 #include <set>
@@ -243,7 +247,12 @@ Own<ram::Operation> ClauseTranslator::createInsertion(const ast::Clause& clause)
                 mk<ram::Insert>(headRelationName, std::move(values)));
     }
 
-    // Relations with functional dependency constraints
+    // Relations with functional dependency constraints: claim form if possible (parallel)
+    if (auto claimKeys = getClaimKeys(clause)) {
+        const auto* relation = context.getProgram()->getRelation(clause);
+        return mk<ram::GuardedInsert>(headRelationName, std::move(values), mk<ram::True>(),
+                getConcreteRelationName(relation->getQualifiedName()), std::move(*claimKeys));
+    }
     if (auto guardedConditions = getFunctionalDependencies(clause)) {
         return mk<ram::GuardedInsert>(headRelationName, std::move(values), std::move(guardedConditions));
     }
@@ -631,6 +640,50 @@ Own<ram::Operation> ClauseTranslator::addConstantConstraints(
     }
 
     return op;
+}
+
+std::optional<std::vector<std::size_t>> ClauseTranslator::getClaimKeys(const ast::Clause& clause) const {
+    const auto* relation = context.getProgram()->getRelation(clause);
+    if (relation->getFunctionalDependencies().empty()) {
+        return std::nullopt;
+    }
+    // SOUFFLE_CHOICE_CLAIM=0 at compile time keeps the condition form (serial queries)
+    if (const char* env = std::getenv("SOUFFLE_CHOICE_CLAIM"); env != nullptr && std::string(env) == "0") {
+        return std::nullopt;
+    }
+    // The key set must see every tuple of the relation: no loaded tuples, no size limit, no
+    // subsumption (which deletes tuples), plain B-tree representations only.
+    const auto& name = relation->getQualifiedName();
+    auto repr = relation->getRepresentation();
+    if (!context.getLoadDirectives(name).empty() || context.hasSizeLimit(relation) ||
+            context.hasSubsumptiveClause(name) ||
+            (repr != RelationRepresentation::DEFAULT && repr != RelationRepresentation::BTREE)) {
+        return std::nullopt;
+    }
+    // exactly one distinct key (with several keys, claiming them one by one is not atomic)
+    const ast::FunctionalConstraint* key = nullptr;
+    for (const auto* fd : relation->getFunctionalDependencies()) {
+        if (key == nullptr) {
+            key = fd;
+        } else if (!key->equivalentConstraint(*fd)) {
+            return std::nullopt;
+        }
+    }
+    std::set<std::string> keyNames;
+    for (const auto* k : key->getKeys()) {
+        keyNames.insert(k->getName());
+    }
+    std::vector<std::size_t> cols;
+    const auto& attributes = relation->getAttributes();
+    for (std::size_t i = 0; i < attributes.size(); ++i) {
+        if (contains(keyNames, attributes[i]->getName())) {
+            cols.push_back(i);
+        }
+    }
+    if (cols.empty()) {
+        return std::nullopt;
+    }
+    return cols;
 }
 
 Own<ram::Condition> ClauseTranslator::getFunctionalDependencies(const ast::Clause& clause) const {

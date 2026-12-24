@@ -2352,6 +2352,11 @@ RamDomain Engine::evalGuardedInsert(Rel& rel, const GuardedInsert& shadow, Conte
         tuple[expr.first] = execute(expr.second.get(), ctxt);
     }
 
+    // claim form: only the first insert of a key goes in
+    if (!shadow.claim(tuple)) {
+        return true;
+    }
+
     // insert in target relation
     rel.insert(tuple);
     return true;

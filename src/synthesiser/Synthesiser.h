@@ -135,6 +135,11 @@ protected:
     const std::string getRelationName(const ram::Relation& rel);
     const std::string getRelationName(const ram::Relation* rel);
 
+    /** Name of the key-set field of a choice-domain relation (claim-form guarded inserts) */
+    const std::string choiceKeySetName(const std::string& relName) {
+        return "choiceKeys_" + convertRamIdent(relName);
+    }
+
     /** Get context name */
     const std::string getOpContextName(const ram::Relation& rel);
 

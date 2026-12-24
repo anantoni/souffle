@@ -20,6 +20,7 @@
 #include "souffle/RamTypes.h"
 #include "souffle/utility/ContainerUtil.h"
 #include <optional>
+#include <vector>
 #include <map>
 #include <vector>
 
@@ -127,6 +128,9 @@ protected:
     Own<ram::Operation> addEqualityCheck(
             Own<ram::Operation> op, Own<ram::Expression> lhs, Own<ram::Expression> rhs, bool isFloat) const;
     Own<ram::Condition> getFunctionalDependencies(const ast::Clause& clause) const;
+
+    /** Key columns of the claim form of a choice-domain insert, or nothing if not possible */
+    std::optional<std::vector<std::size_t>> getClaimKeys(const ast::Clause& clause) const;
 
     /** Constant translation */
     Own<ram::Expression> translateConstant(const ast::Constant& constant) const;

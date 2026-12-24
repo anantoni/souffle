@@ -498,7 +498,16 @@ NodePtr NodeGenerator::visit_(type_identity<ram::GuardedInsert>, const ram::Guar
     auto rel = getRelationHandle(relId);
     NodeType type = constructNodeType(global, "GuardedInsert", lookup(guardedInsert.getRelation()));
     auto condition = guardedInsert.getCondition();
-    return mk<GuardedInsert>(type, &guardedInsert, rel, std::move(superOp), dispatch(*condition));
+    std::shared_ptr<GuardedInsert::ClaimSet> claimSet;
+    if (guardedInsert.isClaim()) {
+        auto& cs = claimSets[guardedInsert.getClaimSet()];
+        if (cs == nullptr) {
+            cs = std::make_shared<GuardedInsert::ClaimSet>();
+        }
+        claimSet = cs;
+    }
+    return mk<GuardedInsert>(type, &guardedInsert, rel, std::move(superOp), dispatch(*condition),
+            std::move(claimSet), guardedInsert.getClaimKeys());
 }
 
 NodePtr NodeGenerator::visit_(type_identity<ram::Insert>, const ram::Insert& insert) {
